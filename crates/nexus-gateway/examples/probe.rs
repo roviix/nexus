@@ -147,8 +147,10 @@ async fn main() {
             let _ = std::io::stdout().flush();
         }
         Delta::Thinking(t) => eprint!("\x1b[2m{t}\x1b[0m"),
-        // Cursor 后端不发这两种（只有 ChatGPT 透传会）。
-        Delta::Raw { .. }
+        // 这里只显示正文和思考。
+        Delta::ToolStart { .. }
+        | Delta::ToolArguments { .. }
+        | Delta::Raw { .. }
         | Delta::Headers(_)
         | Delta::ThinkingSignature(_)
         | Delta::RedactedThinking(_) => {}

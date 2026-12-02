@@ -327,12 +327,30 @@ async fn translate(
     let tools = tuned.tools;
     let resp = send(target, &url, &body, &[], &tuned.extra_headers).await?;
     let mut acc = Acc::new(started);
+    if target.format == ApiFormat::Anthropic
+        && request
+            .raw_inbound
+            .as_ref()
+            .is_some_and(|r| r.stream && r.dialect == Dialect::OpenAiChat)
+    {
+        acc.chat_tool_names = Some(tools.clone());
+    }
     let mut dec = SseDecoder::default();
     let mut resp = resp;
     // 要的是流，有的中转却一口气回整段 JSON。看第一个非空白字节认形状。
     let mut shape: Option<bool> = None;
     let mut whole = Vec::new();
     let mut events = 0usize;
+    let mut apply_sse = |ev: crate::sse::SseEvent, acc: &mut Acc| -> Result<(), UpstreamError> {
+        apply_event(target.format, &ev.event, &ev.data, acc, on_delta);
+        // 工具槽可能已被客户端过滤。让 relay 按实际写出的帧决定这次错误能否换号。
+        if acc.chat_tool_names.is_some() && !acc.tools.is_empty() {
+            if let Some((kind, status, message)) = acc.error.take() {
+                return Err(UpstreamError::new(kind, status, message));
+            }
+        }
+        Ok(())
+    };
     let mut head = Vec::new();
     loop {
         let chunk = resp.chunk(target).await?;
@@ -349,7 +367,7 @@ async fn translate(
             Some(true) => {
                 for ev in dec.push(&bytes) {
                     events += 1;
-                    apply_event(target.format, &ev.event, &ev.data, &mut acc, on_delta);
+                    apply_sse(ev, &mut acc)?;
                 }
             }
             _ => whole.extend_from_slice(&bytes),
@@ -358,7 +376,7 @@ async fn translate(
     if shape == Some(true) {
         for ev in dec.finish() {
             events += 1;
-            apply_event(target.format, &ev.event, &ev.data, &mut acc, on_delta);
+            apply_sse(ev, &mut acc)?;
         }
     } else if let Ok(v) = serde_json::from_slice::<Value>(&whole) {
         events += 1;
@@ -1524,6 +1542,8 @@ struct Acc {
     thinking_signature: Option<String>,
     redacted_thinking: Option<String>,
     tools: Vec<ToolAcc>,
+    /// 仅 Anthropic SSE → Chat 流启用，首帧与最终结果用同一份 OAuth 工具名映射。
+    chat_tool_names: Option<ToolMap>,
     usage: Usage,
     usage_measured: bool,
     finish: FinishReason,
@@ -1546,6 +1566,7 @@ impl Acc {
             thinking_signature: None,
             redacted_thinking: None,
             tools: Vec::new(),
+            chat_tool_names: None,
             usage: Usage::default(),
             usage_measured: false,
             finish: FinishReason::Stop,
@@ -1746,12 +1767,27 @@ fn apply_anthropic(event: &str, v: &Value, acc: &mut Acc, on_delta: &mut dyn FnM
                         .get("index")
                         .and_then(Value::as_u64)
                         .unwrap_or(acc.tools.len() as u64) as usize;
+                    let name = block.and_then(|b| b.get("name")).and_then(Value::as_str);
+                    let chat_name = acc
+                        .chat_tool_names
+                        .as_ref()
+                        .and_then(|map| name.map(|n| map.restore(n)));
                     let slot = acc.tool_slot(index);
                     if let Some(id) = block.and_then(|b| b.get("id")).and_then(Value::as_str) {
                         slot.id = id.to_string();
                     }
-                    if let Some(name) = block.and_then(|b| b.get("name")).and_then(Value::as_str) {
+                    if let Some(name) = name {
                         slot.name = name.to_string();
+                    }
+                    if let Some(name) = chat_name {
+                        if slot.id.is_empty() {
+                            slot.id = crate::inbound::random_id("call");
+                        }
+                        on_delta(Delta::ToolStart {
+                            block_index: index,
+                            id: slot.id.clone(),
+                            name,
+                        });
                     }
                     acc.tool_index = Some(index);
                 }
@@ -1810,10 +1846,38 @@ fn apply_anthropic(event: &str, v: &Value, acc: &mut Acc, on_delta: &mut dyn FnM
                             .map(|i| i as usize)
                             .or(acc.tool_index)
                             .unwrap_or(0);
-                        acc.tool_slot(index).arguments.push_str(s);
+                        let chat = acc.chat_tool_names.is_some();
+                        let slot = acc.tool_slot(index);
+                        slot.arguments.push_str(s);
+                        if chat && !s.is_empty() {
+                            on_delta(Delta::ToolArguments {
+                                block_index: index,
+                                fragment: s.to_string(),
+                            });
+                        }
                     }
                 }
                 _ => {}
+            }
+        }
+        "content_block_stop" if acc.chat_tool_names.is_some() => {
+            let index = v
+                .get("index")
+                .and_then(Value::as_u64)
+                .map(|i| i as usize)
+                .or(acc.tool_index);
+            if let Some(index) = index {
+                if let Some(slot) = acc
+                    .tools
+                    .get_mut(index)
+                    .filter(|s| !s.name.is_empty() && s.arguments.is_empty())
+                {
+                    slot.arguments.push_str("{}");
+                    on_delta(Delta::ToolArguments {
+                        block_index: index,
+                        fragment: "{}".into(),
+                    });
+                }
             }
         }
         "message_delta" => {

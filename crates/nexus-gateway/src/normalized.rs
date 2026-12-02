@@ -893,12 +893,20 @@ impl Usage {
 }
 
 /// 流式增量。刻意比任何单一协议都窄：各方言的花样（OpenAI 的 index、Anthropic 的
-/// content_block_start）由序列化层自己补。工具调用不流式下发——Stream 按 `tool_index`
-/// 分片攒 args，攒完整了才交出去，半截 JSON 对客户端没有用。
+/// content_block_start）由序列化层自己补。工具参数片段按上游块下标对位。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Delta {
     Text(String),
     Thinking(String),
+    ToolStart {
+        block_index: usize,
+        id: String,
+        name: String,
+    },
+    ToolArguments {
+        block_index: usize,
+        fragment: String,
+    },
     /// 上游与客户端讲同一种方言时原样透传的一帧（Responses 事件）。序列化层不参与：server
     /// 直接写出去。只有透传后端会发它，而且发了它就不再发 `Text` / `Thinking`。
     Raw {

@@ -12,7 +12,7 @@ use crate::normalized::{
     ToolDef, Usage,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -236,6 +236,12 @@ struct DeclaredTool {
     namespace: Option<String>,
 }
 
+struct StreamedChatTool {
+    id: String,
+    index: usize,
+    sent_bytes: usize,
+}
+
 /// 一次响应的序列化状态。
 pub struct Serializer {
     dialect: Dialect,
@@ -251,6 +257,8 @@ pub struct Serializer {
     /// 上游如果给了签名，关上思考块时用它，不再拿正文哈希占位。
     upstream_thinking_signature: Option<String>,
     sent_text: String,
+    /// 按上游块号记录已下发的调用，与累积结果中的工具顺序一致。
+    chat_tools: BTreeMap<usize, StreamedChatTool>,
     /// 客户端声明过的工具（名字 → 语法 / 命名空间元数据）。不在这里的调用不能回给它——
     /// 它既执行不了，也没法带回结果。
     client_tools: HashMap<String, DeclaredTool>,
@@ -292,6 +300,7 @@ impl Serializer {
             thinking_buf: String::new(),
             upstream_thinking_signature: None,
             sent_text: String::new(),
+            chat_tools: BTreeMap::new(),
             client_tools: client_tools
                 .iter()
                 .map(|t| {
@@ -850,6 +859,44 @@ impl Serializer {
         out
     }
 
+    pub fn chat_tool_start(&mut self, block_index: usize, id: String, name: &str) -> Vec<SseFrame> {
+        let Some(name) = self.resolve_tool_name(name) else {
+            return Vec::new();
+        };
+        let index = self.chat_tools.len();
+        if self.chat_tools.contains_key(&block_index) {
+            return Vec::new();
+        }
+        let mut out = self.open();
+        let call = json!({"index": index, "id": id, "type":"function",
+                          "function": {"name": name, "arguments": ""}});
+        self.chat_tools.insert(
+            block_index,
+            StreamedChatTool {
+                id,
+                index,
+                sent_bytes: 0,
+            },
+        );
+        out.push(SseFrame::json(
+            None,
+            &self.chunk(json!({"tool_calls": [call]}), None, None),
+        ));
+        out
+    }
+
+    pub fn chat_tool_arguments(&mut self, block_index: usize, fragment: &str) -> Vec<SseFrame> {
+        let Some(tool) = self.chat_tools.get_mut(&block_index) else {
+            return Vec::new();
+        };
+        tool.sent_bytes += fragment.len();
+        let call = json!({"index": tool.index, "function": {"arguments": fragment}});
+        vec![SseFrame::json(
+            None,
+            &self.chunk(json!({"tool_calls": [call]}), None, None),
+        )]
+    }
+
     /// 结束流。`completion.text` 是完整正文，这里只补发还没流出去的差额。
     pub fn finish(&mut self, c: &Completion) -> Vec<SseFrame> {
         let mut out = self.open();
@@ -904,20 +951,33 @@ impl Serializer {
                 ));
             }
             Dialect::OpenAiChat => {
-                if !visible_owned.is_empty() {
-                    let calls: Vec<Value> = visible_owned
-                        .iter()
-                        .enumerate()
-                        .map(|(i, call)| {
-                            json!({
-                                "index": i,
-                                "id": if call.id.is_empty() { random_id("call") } else { call.id.clone() },
-                                "type": "function",
-                                "function": { "name": call.name,
-                                              "arguments": if call.arguments.is_empty() { "{}" } else { &call.arguments } },
-                            })
-                        })
-                        .collect();
+                let mut calls = Vec::new();
+                let mut streamed = self.chat_tools.values().peekable();
+                let mut next_index = self.chat_tools.len();
+                for call in &visible_owned {
+                    let args = if call.arguments.is_empty() {
+                        "{}"
+                    } else {
+                        &call.arguments
+                    };
+                    if let Some(tool) = streamed.next_if(|tool| tool.id == call.id) {
+                        if let Some(rest) =
+                            args.get(tool.sent_bytes..).filter(|rest| !rest.is_empty())
+                        {
+                            calls.push(
+                                json!({"index": tool.index, "function": {"arguments": rest}}),
+                            );
+                        }
+                    } else {
+                        calls.push(json!({
+                            "index": next_index,
+                            "id": if call.id.is_empty() { random_id("call") } else { call.id.clone() },
+                            "type": "function", "function": { "name": call.name, "arguments": args },
+                        }));
+                        next_index += 1;
+                    }
+                }
+                if !calls.is_empty() {
                     out.push(SseFrame::json(
                         None,
                         &self.chunk(json!({ "tool_calls": calls }), None, None),

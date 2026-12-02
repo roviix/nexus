@@ -361,15 +361,16 @@ impl StreamProgress {
         s.settled = false;
     }
 
-    fn observe_delta(&self, d: &Delta) {
-        let reaches = reaches_the_client(d);
+    fn mark_emitted(&self) {
         let mut s = self.inner.lock().expect("stream progress");
-        if reaches && !s.emitted {
-            s.emitted = true;
-            if let Some(st) = s.started {
-                s.ttft_ms = Some(st.elapsed().as_millis() as u64);
-            }
+        s.emitted = true;
+        if let Some(st) = s.started {
+            s.ttft_ms = Some(st.elapsed().as_millis() as u64);
         }
+    }
+
+    fn observe_delta(&self, d: &Delta) {
+        let mut s = self.inner.lock().expect("stream progress");
         const MAX_TRACKED_BYTES: usize = 512 * 1024;
         match d {
             Delta::Text(t) | Delta::Thinking(t) | Delta::RedactedThinking(t) => {
@@ -406,7 +407,10 @@ impl StreamProgress {
                     }
                 }
             }
-            Delta::Headers(_) | Delta::ThinkingSignature(_) => {}
+            Delta::Headers(_)
+            | Delta::ThinkingSignature(_)
+            | Delta::ToolStart { .. }
+            | Delta::ToolArguments { .. } => {}
         }
     }
 
@@ -1402,9 +1406,11 @@ async fn handle(
     if !parsed.stream {
         let mut relayed: Vec<(String, String)> = Vec::new();
         let mut sink = |d: Delta| {
+            let emitted = reaches_the_client(&d);
             if let Delta::Headers(h) = d {
                 relayed = h;
             }
+            emitted
         };
         let result = relay(&gw, &ctx, &principal, &request, None, &mut sink).await;
         return match result {
@@ -1462,8 +1468,17 @@ async fn handle(
             let frames = match d {
                 Delta::Headers(h) => {
                     upstream_headers = h;
-                    return;
+                    return false;
                 }
+                Delta::ToolStart {
+                    block_index,
+                    id,
+                    name,
+                } => ser.chat_tool_start(block_index, id, &name),
+                Delta::ToolArguments {
+                    block_index,
+                    fragment,
+                } => ser.chat_tool_arguments(block_index, &fragment),
                 Delta::Text(t) => ser.text(&t),
                 Delta::Thinking(t) => ser.thinking(&t),
                 Delta::ThinkingSignature(sig) => ser.note_thinking_signature(&sig),
@@ -1486,12 +1501,14 @@ async fn handle(
                     }]
                 }
             };
-            if !frames.is_empty() {
+            let emitted = !frames.is_empty();
+            if emitted {
                 if let Some(signal) = early_tx.take() {
                     let _ = signal.send(Early::Started(std::mem::take(&mut upstream_headers)));
                 }
             }
             push(&tx, frames);
+            emitted
         };
         let result = tokio::select! {
             r = relay(&gw, &ctx, &principal, &request, Some(&progress), &mut on_delta) => r,
@@ -1669,7 +1686,7 @@ async fn relay(
     principal: &AuthPrincipal,
     request: &crate::normalized::ChatRequest,
     progress: Option<&Arc<StreamProgress>>,
-    on_delta: &mut (dyn FnMut(Delta) + Send),
+    on_delta: &mut (dyn FnMut(Delta) -> bool + Send),
 ) -> Result<Completion, UpstreamError> {
     let model = ctx.model_label.as_str();
     let mut last: Option<UpstreamError> = None;
@@ -1702,13 +1719,15 @@ async fn relay(
         }
         let mut emitted = false;
         let mut sink = |d: Delta| {
-            if reaches_the_client(&d) {
-                emitted = true;
-            }
             if let Some(p) = progress {
                 p.observe_delta(&d);
             }
-            on_delta(d);
+            if on_delta(d) && !emitted {
+                emitted = true;
+                if let Some(p) = progress {
+                    p.mark_emitted();
+                }
+            }
         };
         let failover_cleaned;
         let effective_req = if attempt > 1 {
@@ -1789,7 +1808,8 @@ pub(crate) fn reaches_the_client(d: &Delta) -> bool {
     match d {
         Delta::Headers(_) | Delta::ThinkingSignature(_) => false,
         Delta::Text(t) | Delta::Thinking(t) | Delta::RedactedThinking(t) => !t.is_empty(),
-        Delta::Raw { .. } => true,
+        Delta::Raw { .. } | Delta::ToolStart { .. } => true,
+        Delta::ToolArguments { fragment, .. } => !fragment.is_empty(),
     }
 }
 
@@ -3322,6 +3342,210 @@ mod tests {
         assert!(text.contains(r#""stop_reason":"end_turn""#));
     }
 
+    // 两个 HTTP 服务都只监听回环地址，走真正的供应商选路。
+    async fn anthropic_gateway(mock: Router, providers: &[&str]) -> String {
+        use crate::provider::{provider_channel, ProviderLane};
+        use nexus_store::key_providers::{self, ApiFormat, AuthField, KeyProviderInput};
+        use nexus_store::{Db, SqliteSecrets};
+
+        async fn localhost(app: Router) -> String {
+            let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(serve(listener, app, std::future::pending()));
+            format!("http://{addr}")
+        }
+
+        let base_url = localhost(mock).await;
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let secrets = Arc::new(SqliteSecrets::new(db.clone()));
+        for &name in providers {
+            key_providers::save(
+                &db,
+                secrets.as_ref(),
+                KeyProviderInput {
+                    id: None,
+                    name: name.into(),
+                    website: None,
+                    base_url: base_url.clone(),
+                    api_format: ApiFormat::Anthropic,
+                    auth_field: AuthField::ApiKey,
+                    models: vec!["m".into()],
+                    enabled: None,
+                    api_key: Some(format!("sk-{name}-test")),
+                },
+            )
+            .unwrap();
+        }
+        let lane = Arc::new(ProviderLane::new(db.clone(), secrets));
+        let provider = provider_channel(lane.clone(), db);
+        let mut gw = Gateway::single(lane, provider.upstream.clone());
+        gw.channels = ChannelRegistry::new(provider).into();
+        localhost(router(Arc::new(gw))).await
+    }
+
+    #[tokio::test]
+    async fn anthropic_chat_tool_frames_arrive_before_upstream_finishes() {
+        use crate::sse::SseDecoder;
+        use std::time::Duration;
+        use tokio::time::timeout;
+        use tokio_stream::wrappers::UnboundedReceiverStream;
+
+        // 测试逐帧放行上游；读到每个工具增量后才给下一段，最后才发 message_stop 和 EOF。
+        let (feed, rx) = mpsc::unbounded_channel::<Result<String, std::convert::Infallible>>();
+        let (ready, connected) = tokio::sync::oneshot::channel();
+        let source = Arc::new(Mutex::new(Some((rx, ready))));
+        let mock = Router::new().route(
+            "/v1/messages",
+            post(move |Json(req): Json<Value>| {
+                let (rx, ready) = source.lock().unwrap().take().unwrap();
+                async move {
+                    assert_eq!(req["stream"], true);
+                    assert_eq!(req["tools"][0]["name"], "read");
+                    ready.send(()).unwrap();
+                    Body::from_stream(UnboundedReceiverStream::new(rx))
+                }
+            }),
+        );
+        let base = anthropic_gateway(mock, &["local"]).await;
+        let (call_tx, mut calls) = mpsc::unbounded_channel();
+        let reader =
+            tokio::spawn(async move {
+                let mut response = http().post(format!("{base}/v1/chat/completions")).json(&json!({
+                "model":"provider/m","stream":true,"messages":[{"role":"user","content":"x"}],
+                "tools":[{"type":"function","function":{"name":"read","parameters":{}}}]
+            })).send().await.unwrap();
+                assert_eq!(response.status(), 200);
+                let mut decoder = SseDecoder::default();
+                let mut events = Vec::new();
+                while let Some(bytes) = response.chunk().await.unwrap() {
+                    for event in decoder.push(&bytes) {
+                        if event.data != "[DONE]" {
+                            let frame: Value = serde_json::from_str(&event.data).unwrap();
+                            if let Some(items) = frame
+                                .pointer("/choices/0/delta/tool_calls")
+                                .and_then(Value::as_array)
+                            {
+                                for item in items {
+                                    call_tx.send(item.clone()).unwrap();
+                                }
+                            }
+                        }
+                        events.push(event.data);
+                    }
+                }
+                events
+            });
+        let wait = Duration::from_secs(3);
+        timeout(wait, connected).await.unwrap().unwrap();
+        let send = |v: Value| {
+            feed.send(Ok(format!(
+                "event: {}\ndata: {v}\n\n",
+                v["type"].as_str().unwrap()
+            )))
+            .unwrap();
+        };
+        let start = |index, id, name| {
+            json!({"type":"content_block_start","index":index,
+            "content_block":{"type":"tool_use","id":id,"name":name,"input":{}}})
+        };
+        let arg = |index, part| {
+            json!({"type":"content_block_delta","index":index,
+            "delta":{"type":"input_json_delta","partial_json":part}})
+        };
+        let stop = |index| json!({"type":"content_block_stop","index":index});
+
+        send(json!({"type":"message_start","message":{"role":"assistant","content":[]}}));
+        send(start(0, "hidden", "undeclared"));
+        send(arg(0, "secret"));
+        send(stop(0));
+        send(start(1, "call_a", "functions.read"));
+        let first = timeout(wait, calls.recv()).await.ok().flatten();
+        send(arg(1, "{\"p\":"));
+        let part1 = timeout(wait, calls.recv()).await.ok().flatten();
+        send(arg(1, "42}"));
+        let part2 = timeout(wait, calls.recv()).await.ok().flatten();
+
+        send(stop(1));
+        // 即使中转复用了可见工具的 ID，未声明工具的参数也只能归到自己的块。
+        send(start(2, "call_a", "undeclared"));
+        send(arg(2, "hidden"));
+        send(stop(2));
+        send(start(3, "", "read"));
+        let second = timeout(wait, calls.recv()).await.ok().flatten();
+        send(arg(3, ""));
+        send(stop(3));
+        let empty_args = timeout(wait, calls.recv()).await.ok().flatten();
+        send(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}));
+        send(json!({"type":"message_stop"}));
+        drop(feed);
+        let events = timeout(wait, reader).await.unwrap().unwrap();
+        let mut tail = Vec::new();
+        while let Some(call) = calls.recv().await {
+            tail.push(call);
+        }
+        assert!(first.is_some() && part1.is_some() && part2.is_some() && second.is_some() && empty_args.is_some(),
+            "while paused: start={first:?}, arg1={part1:?}, arg2={part2:?}, second={second:?}, empty={empty_args:?}; remaining: {tail:?}");
+        assert!(
+            tail.is_empty(),
+            "unexpected tool frames after block stop: {tail:?}"
+        );
+        let first = first.unwrap();
+        assert_eq!(first["index"], 0);
+        assert_eq!(first["type"], "function");
+        assert_eq!(first["id"], "call_a");
+        assert_eq!(first["function"]["name"], "read");
+        assert_eq!(first["function"]["arguments"], "");
+        for (frame, part) in [(part1.unwrap(), "{\"p\":"), (part2.unwrap(), "42}")] {
+            assert_eq!(frame["index"], 0);
+            assert_eq!(frame["function"]["arguments"], part);
+        }
+        let second = second.unwrap();
+        assert_eq!(second["index"], 1);
+        assert_eq!(second["type"], "function");
+        let generated_id = second["id"].as_str().unwrap();
+        assert!(
+            generated_id.starts_with("call_") && generated_id != "call_a" && generated_id.len() > 5
+        );
+        assert_eq!(second["function"]["name"], "read");
+        assert_eq!(second["function"]["arguments"], "");
+        let empty = empty_args.unwrap();
+        assert_eq!(empty["index"], 1);
+        assert_eq!(empty["function"]["arguments"], "{}");
+        assert!(empty["id"].is_null() || empty["id"] == generated_id);
+        assert_eq!(events.last().unwrap(), "[DONE]");
+        let mut reasons = Vec::new();
+        for data in &events[..events.len() - 1] {
+            let frame: Value = serde_json::from_str(data).unwrap();
+            if let Some(reason) = frame["choices"][0]["finish_reason"].as_str() {
+                reasons.push(reason.to_owned());
+            }
+        }
+        assert_eq!(reasons, ["tool_calls"]);
+    }
+
+    #[tokio::test]
+    async fn anthropic_tool_frames_round_trip_in_the_same_dialect() {
+        let wire = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"content\":[]}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"read\",\"input\":{}}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
+        let mock = Router::new().route("/v1/messages", post(move || async move { wire }));
+        let base = anthropic_gateway(mock, &["local"]).await;
+        let response = http().post(format!("{base}/v1/messages")).json(&json!({
+            "model":"provider/m","stream":true,"max_tokens":32,"messages":[{"role":"user","content":"x"}],
+            "tools":[{"name":"read","input_schema":{"type":"object"}}]
+        })).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.text().await.unwrap(),
+            format!(": keepalive\n{wire}")
+        );
+    }
+
     #[tokio::test]
     async fn openai_stream_ends_with_done_and_carries_tool_calls() {
         let call = ToolCall {
@@ -4350,6 +4574,86 @@ mod tests {
         }
         // 过载不是号的错：不换号（换了也一样），备用的那个号一次都没被碰。
         assert_eq!(*up.seen.lock().unwrap(), ["plain@x", "streamed@x"]);
+    }
+
+    async fn tool_then_rate_limit(tool_name: &'static str) -> (String, Vec<String>) {
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let seen = attempts.clone();
+        let mock = Router::new().route(
+            "/v1/messages",
+            post(move |headers: HeaderMap| {
+                let seen = seen.clone();
+                async move {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(headers["x-api-key"].to_str().unwrap().to_string());
+                    let events = if seen.len() == 1 {
+                        vec![
+                            json!({"type":"content_block_start","index":0,"content_block":{
+                                "type":"tool_use","id":"toolu_first","name":tool_name,"input":{}
+                            }}),
+                            json!({"type":"error","error":{
+                                "type":"rate_limit_error","message":"first provider limited"
+                            }}),
+                        ]
+                    } else {
+                        vec![
+                            json!({"type":"content_block_delta","index":0,
+                                "delta":{"type":"text_delta","text":"recovered"}}),
+                            json!({"type":"message_stop"}),
+                        ]
+                    };
+                    let sse: String = events
+                        .iter()
+                        .map(|e| SseFrame::json(e["type"].as_str(), e).to_wire())
+                        .collect();
+                    ([("content-type", "text/event-stream")], sse)
+                }
+            }),
+        );
+        let base = anthropic_gateway(mock, &["first", "second"]).await;
+        let res = http()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&json!({
+                "model":"provider/m","stream":true,"messages":[{"role":"user","content":"go"}],
+                "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let wire = res.text().await.unwrap();
+        let attempts = attempts.lock().unwrap().clone();
+        (wire, attempts)
+    }
+
+    #[tokio::test]
+    async fn anthropic_chat_retries_after_filtered_tool() {
+        let (wire, attempts) = tool_then_rate_limit("undeclared").await;
+        assert_eq!(attempts.len(), 2, "{wire}");
+        assert_ne!(attempts[0], attempts[1]);
+        assert!(wire.contains("recovered"), "{wire}");
+        assert!(
+            !wire.contains("toolu_first") && !wire.contains("first provider limited"),
+            "{wire}"
+        );
+        assert_eq!(wire.matches("data: [DONE]").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn anthropic_chat_error_after_visible_tool_stays_in_band() {
+        let (wire, attempts) = tool_then_rate_limit("lookup").await;
+        assert_eq!(attempts.len(), 1, "{wire}");
+        let start = wire.find("toolu_first").expect("visible tool missing");
+        let error = wire
+            .find("first provider limited")
+            .expect("in-band error missing");
+        assert!(
+            start < error && wire.contains(r#""code":"rate_limit_exceeded""#),
+            "{wire}"
+        );
+        assert!(!wire.contains(r#""finish_reason":"tool_calls""#), "{wire}");
+        assert!(wire.trim_end().ends_with("data: [DONE]"), "{wire}");
+        assert_eq!(wire.matches("data: [DONE]").count(), 1);
     }
 
     async fn spawn_relay(

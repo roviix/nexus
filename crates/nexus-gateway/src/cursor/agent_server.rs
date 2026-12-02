@@ -5141,7 +5141,10 @@ async fn drive_agent_turn(
                         }
                         None
                     }
-                    Delta::Headers(_) | Delta::Raw { .. } => None,
+                    Delta::Headers(_)
+                    | Delta::Raw { .. }
+                    | Delta::ToolStart { .. }
+                    | Delta::ToolArguments { .. } => None,
                 };
 
                 if let Some(frame) = frame_opt {
