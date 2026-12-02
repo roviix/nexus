@@ -548,7 +548,7 @@ impl Upstream for AntigravityUpstream {
             let inner_req = build_request(&model, &resolved);
             let payload = count_tokens_envelope(&model, &inner_req);
 
-            let resp = match self
+            let resp = self
                 .post_v1(
                     RPC_COUNT_TOKENS,
                     &credential.access_token,
@@ -557,35 +557,25 @@ impl Upstream for AntigravityUpstream {
                     false,
                     &credential.label,
                 )
-                .await
-            {
-                Ok(resp) => resp,
-                Err(_) => {
-                    let sum = request
-                        .messages
-                        .iter()
-                        .map(|m| estimate_tokens(&m.text) as u64)
-                        .sum();
-                    return Ok(sum);
-                }
-            };
+                .await?;
 
-            if !resp.status().is_success() {
-                let sum = request
-                    .messages
-                    .iter()
-                    .map(|m| estimate_tokens(&m.text) as u64)
-                    .sum();
-                return Ok(sum);
-            }
-
-            let val: Value = resp.json().await.unwrap_or(Value::Null);
-            let count = val
-                .get("totalTokens")
-                .or_else(|| val.get("response").and_then(|r| r.get("totalTokens")))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            Ok(count)
+            let val: Value = resp.json().await.map_err(|err| {
+                UpstreamError::new(
+                    UpstreamKind::Upstream,
+                    502,
+                    format!("解析 Antigravity countTokens 响应失败：{err}"),
+                )
+            })?;
+            val.get("totalTokens")
+                .or_else(|| val.pointer("/response/totalTokens"))
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    UpstreamError::new(
+                        UpstreamKind::Upstream,
+                        502,
+                        "Antigravity countTokens 响应缺少有效的 totalTokens",
+                    )
+                })
         })
     }
 

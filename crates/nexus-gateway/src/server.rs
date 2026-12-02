@@ -4104,6 +4104,100 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn antigravity_count_tokens_uses_the_full_prompt_when_upstream_cannot_count() {
+        let body = json!({
+            "model": "antigravity/claude-sonnet-4-6",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [{
+                "name": "lookup", "description": "Search the local catalog. ".repeat(20),
+                "input_schema": { "type": "object" }
+            }]
+        });
+        let full = u64::from(estimate_tokens(&count_source(&body)));
+        assert!(full > u64::from(estimate_tokens("hi")));
+
+        let cases = [
+            ("non-2xx", 503, r#"{"totalTokens":999}"#, full),
+            ("missing", 200, "{}", full),
+            ("null", 200, r#"{"totalTokens":null}"#, full),
+            ("string", 200, r#"{"totalTokens":"47"}"#, full),
+            ("negative", 200, r#"{"totalTokens":-1}"#, full),
+            ("fraction", 200, r#"{"totalTokens":1.5}"#, full),
+            ("invalid JSON", 200, "{", full),
+            ("explicit zero", 200, r#"{"totalTokens":0}"#, 0),
+            ("positive", 200, r#"{"totalTokens":421}"#, 421),
+            ("wrapped", 200, r#"{"response":{"totalTokens":137}}"#, 137),
+        ];
+        let replies = Arc::new(Mutex::new(cases.into_iter()));
+        let mock = Router::new().route(
+            "/v1internal:countTokens",
+            post(move || {
+                let (_, code, data, _) = replies.lock().unwrap().next().unwrap();
+                async move {
+                    (
+                        StatusCode::from_u16(code).unwrap(),
+                        [("connection", "close")],
+                        data,
+                    )
+                }
+            }),
+        );
+        let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let mock_server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let lane = Arc::new(StaticLane::new(Credential {
+            label: "test@x".into(),
+            access_token: "tok".into(),
+            identity: DeviceIdentity::derived("tok"),
+        }));
+        let accounts = Arc::new(nexus_antigravity::AntigravityService::new(
+            Arc::new(nexus_store::Db::open_in_memory().unwrap()),
+            Arc::new(nexus_store::MemorySecrets::new()),
+        ));
+        let upstream = Arc::new(crate::antigravity::AntigravityUpstream::with_endpoint(
+            accounts.clone(),
+            endpoint,
+        ));
+        let mut channel = crate::subscriptions::antigravity_channel(lane.clone(), accounts);
+        channel.upstream = upstream.clone();
+        let gw = Gateway {
+            channels: ChannelRegistry::new(channel).into(),
+            ..Gateway::single(lane, upstream)
+        };
+        let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let url = format!(
+            "http://{}/v1/messages/count_tokens",
+            listener.local_addr().unwrap()
+        );
+        tokio::spawn(serve(
+            listener,
+            router(Arc::new(gw)),
+            std::future::pending(),
+        ));
+
+        let client = http();
+        let count = || async {
+            let res = client.post(&url).json(&body).send().await.unwrap();
+            assert_eq!(res.status(), 200);
+            res.json::<Value>().await.unwrap()["input_tokens"]
+                .as_u64()
+                .unwrap()
+        };
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        for (name, _, _, want) in cases {
+            actual.push((name, count().await));
+            expected.push((name, want));
+        }
+        mock_server.abort();
+        assert!(mock_server.await.unwrap_err().is_cancelled());
+        actual.push(("connection refused", count().await));
+        expected.push(("connection refused", full));
+        assert_eq!(actual, expected);
+    }
+
     // ---------- 请求内换号 ----------
 
     /// 按顺序发号的假 lane，记下每次回报。发完了就说没号。
