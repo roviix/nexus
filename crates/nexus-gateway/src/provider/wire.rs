@@ -1642,7 +1642,7 @@ impl Acc {
                 },
             })
             .collect::<Vec<_>>();
-        let finish = if !tool_calls.is_empty() {
+        let finish = if !tool_calls.is_empty() && self.finish != FinishReason::Length {
             FinishReason::ToolCalls
         } else {
             self.finish
@@ -2662,6 +2662,23 @@ mod tests {
             .extra_headers
             .iter()
             .any(|(k, _)| k == "x-claude-code-session-id"));
+    }
+
+    #[test]
+    fn anthropic_max_tokens_survives_a_tool_call_in_the_output() {
+        let mut acc = Acc::new(Instant::now());
+        apply_anthropic(
+            "",
+            &json!({
+                "type": "message", "stop_reason": "max_tokens",
+                "content": [{ "type": "tool_use", "id": "c1", "name": "read", "input": {} }]
+            }),
+            &mut acc,
+            &mut |_| {},
+        );
+        let done = acc.finish(&target(ApiFormat::Anthropic, "https://a.example"));
+        assert_eq!(done.tool_calls[0].id, "c1");
+        assert_eq!(done.finish_reason, FinishReason::Length);
     }
 
     #[test]

@@ -96,15 +96,16 @@ async fn fake_provider(fail: Option<u16>) -> (String, Arc<Mutex<Vec<Seen>>>) {
             }
             let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
             let (ctype, text) = if path.ends_with("/messages") {
+                let stop_reason = if body["max_tokens"] == 1 { "max_tokens" } else { "end_turn" };
                 if stream {
-                    ("text/event-stream", ANTHROPIC_SSE.to_string())
+                    ("text/event-stream", ANTHROPIC_SSE.replace("end_turn", stop_reason))
                 } else {
                     (
                         "application/json",
                         json!({
                             "id": "msg_1", "type": "message", "role": "assistant", "model": "up",
                             "content": [{ "type": "text", "text": "pong" }],
-                            "stop_reason": "end_turn",
+                            "stop_reason": stop_reason,
                             "usage": { "input_tokens": 5, "output_tokens": 1 }
                         })
                         .to_string(),
@@ -318,6 +319,71 @@ async fn same_dialect_providers_get_the_raw_body_and_headers() {
     assert_eq!(entry.account.as_deref(), Some("DeepSeek"));
     assert_eq!(entry.input_tokens, 5);
     assert_eq!(entry.output_tokens, 1);
+}
+
+#[tokio::test]
+async fn responses_reports_anthropic_max_tokens() {
+    let (fake, _) = fake_provider(None).await;
+    let env = gateway(
+        vec![("Anthropic", &fake, ApiFormat::Anthropic, vec!["m"])],
+        ClientRoutes::new(),
+        None,
+    )
+    .await;
+    let client = http();
+    let url = format!("{}/v1/responses", env.base);
+    let post = |body: &Value| client.post(&url).json(body).send();
+    let mut input = json!({ "model": "provider/m", "input": "ping", "max_output_tokens": 1 });
+    let whole = post(&input).await.unwrap().error_for_status().unwrap();
+    let body: Value = whole.json().await.unwrap();
+    input["stream"] = json!(true);
+    let stream = post(&input).await.unwrap().error_for_status().unwrap();
+    let wire = stream.bytes().await.unwrap();
+    let events = crate::sse::SseDecoder::default().push(&wire);
+    let mut items = Vec::new();
+    let mut message_id = None;
+    for (seq, event) in events.iter().enumerate() {
+        let data: Value = serde_json::from_str(&event.data).unwrap();
+        assert_eq!(data["type"], event.event);
+        assert_eq!(data["sequence_number"], seq);
+        match event.event.as_str() {
+            "response.output_item.added" => {
+                message_id = Some(data["item"]["id"].as_str().unwrap().to_owned())
+            }
+            "response.output_item.done" => {
+                assert_eq!(data["item"]["id"].as_str(), message_id.as_deref());
+                assert_eq!(data["output_index"], items.len());
+                items.push(data["item"].clone());
+            }
+            "response.completed" | "response.incomplete" | "response.failed" => {
+                assert_eq!(seq + 1, events.len())
+            }
+            _ => {}
+        }
+    }
+    let last = events.last().unwrap();
+    let terminal: Value = serde_json::from_str(&last.data).unwrap();
+    let streamed = &terminal["response"];
+    assert_eq!(streamed["output"], json!(items));
+    assert_eq!(streamed["usage"], body["usage"]);
+    assert_eq!(last.event, "response.incomplete");
+    for response in [streamed, &body] {
+        assert_eq!(response["status"], "incomplete");
+        assert_eq!(
+            response["incomplete_details"]["reason"],
+            "max_output_tokens"
+        );
+        assert_eq!(response["output"][0]["content"][0]["text"], "pong");
+        assert_eq!(response["usage"]["input_tokens"], 5);
+        assert_eq!(response["usage"]["output_tokens"], 1);
+    }
+
+    // 客户端可以接着被截断的那一轮继续。
+    let followup = json!({ "model": "provider/m", "previous_response_id": streamed["id"], "input": "continue" });
+    let resumed = post(&followup).await.unwrap().error_for_status().unwrap();
+    let resumed: Value = resumed.json().await.unwrap();
+    assert_eq!(resumed["status"], "completed");
+    assert!(resumed.get("incomplete_details").is_none());
 }
 
 #[tokio::test]

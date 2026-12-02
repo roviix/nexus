@@ -273,7 +273,7 @@ pub struct Serializer {
     /// 当前这段思考的正文（不是整轮累计——上游可以「想一段、说一句、再想一段」，
     /// 用累计值的话第二段会把第一段重复一遍）。
     resp_reasoning_text: String,
-    /// 已经流出去的 item，按 output_index 顺序。`response.completed` 必须直接复用它，
+    /// 已经流出去的 item，按 output_index 顺序。终结事件必须直接复用它，
     /// 不能照着最终文本再拼一遍——两边各拼各的，id、条数、顺序迟早对不上。
     resp_items: Vec<Value>,
 }
@@ -684,14 +684,9 @@ impl Serializer {
 
     /// 流式已经发出去的 item 直接复用；非流式（或流式里啥都没发生过）现拼一份。
     /// 两边各拼各的话，id、条数、顺序迟早对不上，而客户端会拿这两份东西对账。
-    fn completed_response(&self, c: &Completion) -> Value {
-        let usage = responses_usage(&c.usage);
+    fn response_output(&self, c: &Completion) -> Vec<Value> {
         if !self.resp_items.is_empty() {
-            return json!({
-                "id": self.response_id, "object": "response", "created_at": now_secs(),
-                "model": self.model, "status": "completed", "output": self.resp_items,
-                "usage": usage,
-            });
+            return self.resp_items.clone();
         }
         let visible = self.visible(&c.tool_calls);
         let mut output: Vec<Value> = Vec::new();
@@ -719,10 +714,23 @@ impl Serializer {
             };
             output.push(self.resp_tool_item(call, &item_id, &call_id, "completed"));
         }
-        json!({
+        output
+    }
+
+    fn terminal_response(&self, c: &Completion) -> (&'static str, Value) {
+        let mut response = json!({
             "id": self.response_id, "object": "response", "created_at": now_secs(),
-            "model": self.model, "status": "completed", "output": output, "usage": usage,
-        })
+            "model": self.model, "usage": responses_usage(&c.usage),
+        });
+        response["output"] = Value::Array(self.response_output(c));
+        if c.finish_reason == FinishReason::Length {
+            response["status"] = json!("incomplete");
+            response["incomplete_details"] = json!({ "reason": "max_output_tokens" });
+            ("response.incomplete", response)
+        } else {
+            response["status"] = json!("completed");
+            ("response.completed", response)
+        }
     }
 
     pub fn text(&mut self, delta: &str) -> Vec<SseFrame> {
@@ -936,10 +944,10 @@ impl Serializer {
                     self.resp_emit_tool_call(&mut out, call);
                 }
                 let seq = self.next_seq();
-                let response = self.completed_response(c);
+                let (event, response) = self.terminal_response(c);
                 out.push(SseFrame::json(
-                    Some("response.completed"),
-                    &json!({ "type": "response.completed", "sequence_number": seq,
+                    Some(event),
+                    &json!({ "type": event, "sequence_number": seq,
                              "response": response }),
                 ));
             }
@@ -1074,7 +1082,7 @@ impl Serializer {
                     "usage": openai_usage(&c.usage),
                 })
             }
-            Dialect::OpenAiResponses => self.completed_response(c),
+            Dialect::OpenAiResponses => self.terminal_response(c).1,
         }
     }
 }

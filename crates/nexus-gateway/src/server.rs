@@ -1066,7 +1066,10 @@ fn normalize_responses_input_items(v: Option<&Value>) -> Vec<Value> {
 }
 
 fn extract_completed_response(v: &Value) -> Option<(String, Vec<Value>)> {
-    let resp = if v.get("type").and_then(Value::as_str) == Some("response.completed") {
+    let resp = if matches!(
+        v.get("type").and_then(Value::as_str),
+        Some("response.completed" | "response.incomplete")
+    ) {
         v.get("response")?
     } else if v.get("object").and_then(Value::as_str) == Some("response")
         || v.get("output").is_some()
