@@ -276,6 +276,73 @@ pub fn model_cooldown_ms(status: u16, error_body: &str) -> Option<u64> {
     Some(wait.min(8 * 24 * 3_600_000))
 }
 
+/// 与显式 Retry-After 合并时，只读取 JSON 中有清晰含义的恢复字段，取最晚的时刻。
+pub fn explicit_quota_reset_at_ms(body: &str, received_ms: i64) -> Option<i64> {
+    fn latest(value: &Value, received_ms: i64) -> Option<i64> {
+        match value {
+            Value::Object(fields) => fields
+                .iter()
+                .filter_map(|(key, v)| match key.as_str() {
+                    "quotaResetTimeStamp" | "resetTime" => {
+                        let at = OffsetDateTime::parse(v.as_str()?.trim(), &Rfc3339).ok()?;
+                        let nanos = u128::try_from(at.unix_timestamp_nanos()).ok()?;
+                        i64::try_from(nanos.div_ceil(1_000_000)).ok()
+                    }
+                    "quotaResetDelay" | "retryDelay" => received_ms.checked_add(quota_delay_ms(v)?),
+                    _ => latest(v, received_ms),
+                })
+                .max(),
+            Value::Array(items) => items.iter().filter_map(|v| latest(v, received_ms)).max(),
+            _ => None,
+        }
+    }
+    latest(&serde_json::from_str(body).ok()?, received_ms)
+}
+
+fn quota_delay_ms(value: &Value) -> Option<i64> {
+    if let Some(mut rest) = value.as_str() {
+        // protobuf 秒数（含小数）或 quotaResetDelay 的复合时长，例如 1h3m4.5s。
+        let mut total_ms = 0.0;
+        if rest.is_empty() {
+            return None;
+        }
+        while !rest.is_empty() {
+            let end = rest.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+            let number = rest[..end].parse::<f64>().ok()?;
+            let units = [
+                ("ns", 0.000001),
+                ("us", 0.001),
+                ("µs", 0.001),
+                ("ms", 1.0),
+                ("s", 1000.0),
+                ("m", 60_000.0),
+                ("h", 3_600_000.0),
+            ];
+            let (suffix, scale) = units
+                .iter()
+                .find(|(suffix, _)| rest[end..].starts_with(suffix))?;
+            total_ms += number * scale;
+            rest = &rest[end + suffix.len()..];
+        }
+        return (total_ms < i64::MAX as f64).then(|| total_ms.ceil() as i64);
+    }
+    let seconds = match value.get("seconds") {
+        Some(v) => v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok())?,
+        None if value.get("nanos").is_some() => 0,
+        None => return None,
+    };
+    let nanos = match value.get("nanos") {
+        Some(n) => n.as_u64().filter(|n| *n < 1_000_000_000)?,
+        None => 0,
+    };
+    i64::try_from(
+        seconds
+            .checked_mul(1000)?
+            .checked_add(nanos.div_ceil(1_000_000))?,
+    )
+    .ok()
+}
+
 /// 从 `quotaResetTimeStamp`（RFC3339）里提取精确恢复时刻（Unix 毫秒）。
 pub fn parse_reset_timestamp_ms(body: &str) -> Option<i64> {
     let iso = extract_json_field(body, &["quotaResetTimeStamp", "resetTime"])?;
@@ -393,6 +460,18 @@ pub fn is_auth_expired(status: u16, error_body: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_quota_resets_round_up_submillisecond_deadlines() {
+        assert_eq!(
+            explicit_quota_reset_at_ms(r#"{"resetTime":"1970-01-01T00:00:12.345678Z"}"#, 0),
+            Some(12_346)
+        );
+        assert_eq!(
+            explicit_quota_reset_at_ms(r#"{"retryDelay":{"nanos":1}}"#, 10_000),
+            Some(10_001)
+        );
+    }
 
     #[test]
     fn retry_delay_is_per_model_and_auth_is_not() {

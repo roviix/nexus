@@ -1594,6 +1594,9 @@ const SHORT_RETRY_SECS: u64 = 120;
 /// Responses 的上下文超长也留在流里：ChatGPT 官方就是在流里用 `response.failed` 报它，
 /// Codex 只在那里认 `context_length_exceeded`。
 fn early_http_status(dialect: Dialect, e: &UpstreamError) -> bool {
+    if e.retry_after_explicit {
+        return true;
+    }
     let soon = || e.retry_after_secs().is_none_or(|s| s <= SHORT_RETRY_SECS);
     match e.kind {
         UpstreamKind::RateLimit => soon(),
@@ -1618,7 +1621,10 @@ fn early_status(e: &UpstreamError) -> u16 {
 /// 方言形状的错误响应。上游说了几点恢复就带上 `Retry-After`，客户端按它退避。
 fn error_response(dialect: Dialect, status: u16, e: &UpstreamError) -> Response {
     let (status, message) = told_to_client(status, e);
-    let mut res = err_json(dialect, status, &message);
+    with_retry_after(err_json(dialect, status, &message), e)
+}
+
+fn with_retry_after(mut res: Response, e: &UpstreamError) -> Response {
     if let Some(secs) = e.retry_after_secs() {
         if let Ok(v) = axum::http::HeaderValue::from_str(&secs.to_string()) {
             res.headers_mut().insert(axum::http::header::RETRY_AFTER, v);
@@ -2025,7 +2031,7 @@ async fn run_images(
 
     if out.is_empty() {
         let e = last_err.expect("没有图就一定有错");
-        return err_json(dialect, e.status, &e.message);
+        return with_retry_after(err_json(dialect, e.status, &e.message), &e);
     }
     let mut res = Json(images::generations_body(&out)).into_response();
     let honors_size = route.passthrough || route.platform == crate::channel::ANTIGRAVITY;
@@ -2128,6 +2134,11 @@ async fn count_on_claude(
     match channel.upstream.count_tokens(&credential, &request).await {
         Ok(n) => Json(json!({ "input_tokens": n })).into_response(),
         Err(e) => {
+            if e.retry_after_explicit {
+                channel
+                    .lane
+                    .report(&credential, model_label, Outcome::Err(&e));
+            }
             tracing::info!(
                 account = %credential.label, kind = e.kind.as_str(), status = e.status,
                 "count_tokens 上游失败，回本地估算"
@@ -4425,216 +4436,212 @@ mod tests {
     #[tokio::test]
     async fn antigravity_retry_after_reaches_the_client_and_the_account_scheduler() {
         use nexus_antigravity::{AntigravityAccounts, AntigravityService, TokenSet};
-        use time::format_description::well_known::{Rfc2822, Rfc3339};
+        use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Probe {
+            Chat,
+            Stream,
+            Count,
+            Image,
+            Waf,
+            Policy,
+        }
+        use Probe::*;
+
+        #[derive(Default)]
+        struct Mock {
+            header: Option<HeaderValue>,
+            body: String,
+            calls: Vec<(String, bool, i64)>,
+        }
+        async fn listen(app: Router) -> String {
+            let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(serve(listener, app, std::future::pending()));
+            base
+        }
+
+        let mock = Arc::new(Mutex::new(Mock::default()));
+        let observed = mock.clone();
+        let upstream_url = listen(Router::new().fallback(post(
+            move |uri: axum::http::Uri, headers: HeaderMap| {
+                let mut mock = observed.lock().unwrap();
+                let primary = headers
+                    .get("authorization")
+                    .is_some_and(|v| v == "Bearer local-primary");
+                mock.calls.push((uri.path().to_owned(), primary, now_ms()));
+                let mut response = (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [("content-type", "application/json")],
+                    mock.body.clone(),
+                )
+                    .into_response();
+                if let Some(header) = &mock.header {
+                    response.headers_mut().insert("retry-after", header.clone());
+                }
+                async move { response }
+            },
+        )))
+        .await;
+
+        let db = Arc::new(nexus_store::Db::open_in_memory().unwrap());
+        let secrets = Arc::new(nexus_store::MemorySecrets::new());
+        let repo = AntigravityAccounts::new(db.clone(), secrets.clone());
+        let seed = |label: &str, token: &str| {
+            repo.upsert_oauth(
+                label,
+                &TokenSet {
+                    access_token: token.into(),
+                    refresh_token: None,
+                    expires_in: 3600,
+                    email: None,
+                    id_token: None,
+                },
+                None,
+            )
+            .unwrap()
+            .id
+        };
+        seed("first@example.test", "local-primary");
+        let spare = seed("spare@example.test", "local-spare");
+        let accounts = Arc::new(AntigravityService::new(db, secrets));
+        let lane = Arc::new(crate::subscriptions::subscription_lane(accounts.clone()));
+        let upstream = Arc::new(crate::antigravity::AntigravityUpstream::with_endpoint(
+            accounts.clone(),
+            upstream_url,
+        ));
+        let mut channel = crate::subscriptions::antigravity_channel(lane.clone(), accounts);
+        channel.upstream = upstream.clone();
+        let gateway = listen(router(Arc::new(Gateway {
+            channels: ChannelRegistry::new(channel).into(),
+            api_key: Some("local-test-key".into()),
+            ..Gateway::single(lane.clone(), upstream)
+        })))
+        .await;
+
+        enum Deadline {
+            After(i64),
+            At(i64),
+            Fallback,
+            NoneExpected,
+        }
+        use Deadline::*;
+        let quota = r#"{"error":{"message":"RATE_LIMIT_EXCEEDED"}}"#;
+        let waf = r#"{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#;
+        let policy = r#"{"error":{"message":"PROHIBITED_CONTENT"}}"#;
+        let now = now_ms() / 1000;
+        let date = httpdate::fmt_http_date(
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs((now + 83) as u64),
+        );
+        let reset = OffsetDateTime::from_unix_timestamp(now + 96)
+            .unwrap()
+            .format(&Rfc3339)
+            .unwrap();
+        let later = json!({"error":{"quotaResetTimeStamp":reset}}).to_string();
         let client = http();
-        let mut failures = Vec::new();
-        for (name, header, body, seconds, stream) in [
-            ("seconds", Some("90"), "RATE_LIMIT_EXCEEDED", 90, false),
-            ("short", Some("7"), "RATE_LIMIT_EXCEEDED", 7, false),
-            ("http date", Some("date"), "RATE_LIMIT_EXCEEDED", 83, true),
-            ("later body", Some("7"), "reset", 96, true),
-            (
-                "long wait",
-                Some("172800"),
-                "RATE_LIMIT_EXCEEDED",
-                172800,
-                true,
-            ),
-            ("count tokens", Some("90"), "RATE_LIMIT_EXCEEDED", 90, false),
-            ("images", Some("90"), "RATE_LIMIT_EXCEEDED", 90, false),
-            (
-                "invalid",
-                Some("tomorrow"),
-                "RATE_LIMIT_EXCEEDED",
-                60,
-                false,
-            ),
-            ("absent", None, "RATE_LIMIT_EXCEEDED", 60, false),
-            (
-                "WAF",
-                Some("90"),
-                "Resource has been exhausted (e.g. check quota).",
-                90,
-                true,
-            ),
-            ("policy", Some("90"), "PROHIBITED_CONTENT", 0, false),
+        for (probe, header, body, deadline) in [
+            (Chat, Some("90"), quota, After(90)),
+            (Chat, Some("7"), quota, After(7)),
+            (Stream, Some(date.as_str()), quota, At(now + 83)),
+            (Stream, Some("7"), later.as_str(), At(now + 96)),
+            (Stream, Some("172800"), quota, After(172800)),
+            (Count, Some("90"), quota, After(90)),
+            (Image, Some("90"), quota, After(90)),
+            (Chat, Some("tomorrow"), quota, Fallback),
+            (Chat, None, quota, Fallback),
+            (Waf, Some("120"), waf, After(120)),
+            (Policy, Some("90"), policy, NoneExpected),
         ] {
-            let db = Arc::new(nexus_store::Db::open_in_memory().unwrap());
-            let secrets = Arc::new(nexus_store::MemorySecrets::new());
-            let repo = AntigravityAccounts::new(db.clone(), secrets.clone());
-            let mut spare = None;
-            for label in ["first@example.test", "spare@example.test"] {
-                if label.starts_with("spare") && !matches!(name, "WAF" | "policy") {
-                    continue;
-                }
-                let account = repo
-                    .upsert_oauth(
-                        label,
-                        &TokenSet {
-                            access_token: label.into(),
-                            refresh_token: None,
-                            expires_in: 3600,
-                            email: None,
-                            id_token: None,
-                        },
-                        None,
-                    )
-                    .unwrap();
-                if label.starts_with("spare") {
-                    spare = Some(account.id);
-                }
-            }
-            let accounts = Arc::new(AntigravityService::new(db, secrets));
-            let lane = Arc::new(crate::subscriptions::subscription_lane(accounts.clone()));
+            lane.reset();
             lane.set_current("first@example.test");
-            let calls = Arc::new(Mutex::new(Vec::new()));
-            let seen = calls.clone();
-            let deadline = Arc::new(std::sync::atomic::AtomicI64::new(0));
-            let expected = deadline.clone();
-            let rpc = if name == "count tokens" {
-                "/v1internal:countTokens"
-            } else {
-                "/v1internal:streamGenerateContent"
+            *mock.lock().unwrap() = Mock {
+                header: header.map(|v| v.parse().unwrap()),
+                body: body.into(),
+                calls: vec![],
             };
-            let mock = Router::new().route(
-                rpc,
-                post(move |headers: HeaderMap| {
-                    let started = now_ms();
-                    let at = time::OffsetDateTime::from_unix_timestamp(started / 1000 + seconds)
-                        .unwrap();
-                    let absolute = header == Some("date") || body == "reset";
-                    expected.store(
-                        if absolute {
-                            at.unix_timestamp() * 1000
-                        } else {
-                            started + seconds * 1000
-                        },
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                    seen.lock()
-                        .unwrap()
-                        .push(headers["authorization"].to_str().unwrap().to_owned());
-                    async move {
-                        let body = if body == "reset" {
-                            json!({"error":{"quotaResetTimeStamp":at.format(&Rfc3339).unwrap()}})
-                        } else {
-                            json!({"error":{"message":body}})
-                        };
-                        let mut response =
-                            (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
-                        if let Some(raw) = header {
-                            let value = if raw == "date" {
-                                at.format(&Rfc2822).unwrap().replace("+0000", "GMT")
-                            } else {
-                                raw.to_owned()
-                            };
-                            response
-                                .headers_mut()
-                                .insert("retry-after", value.parse().unwrap());
-                        }
-                        response
-                    }
-                }),
-            );
-            let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
-            let endpoint = format!("http://{}", listener.local_addr().unwrap());
-            let mock_task = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
-            let upstream = Arc::new(crate::antigravity::AntigravityUpstream::with_endpoint(
-                accounts.clone(),
-                endpoint,
-            ));
-            let mut channel = crate::subscriptions::antigravity_channel(lane.clone(), accounts);
-            channel.upstream = upstream.clone();
-            let gw = Gateway {
-                channels: ChannelRegistry::new(channel).into(),
-                api_key: Some("local-test-key".into()),
-                ..Gateway::single(lane, upstream)
+            let (path, rpc) = match probe {
+                Count => ("/v1/messages/count_tokens", "/v1internal:countTokens"),
+                Image => (
+                    "/v1/images/generations",
+                    "/v1internal:streamGenerateContent",
+                ),
+                _ => ("/v1/messages", "/v1internal:streamGenerateContent"),
             };
-            let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
-            let path = match name {
-                "count tokens" => "/v1/messages/count_tokens",
-                "images" => "/v1/images/generations",
-                _ => "/v1/messages",
-            };
-            let url = format!("http://{}{path}", listener.local_addr().unwrap());
-            let request = if name == "images" {
-                json!({"model":"antigravity/gemini-3.1-flash-image", "prompt":"a cat"})
-            } else {
-                json!({"model":"antigravity/claude-sonnet-4-6", "stream":stream,
+            let mut request = match probe {
+                Image => json!({"model":"antigravity/gemini-3.1-flash-image", "prompt":"a cat"}),
+                _ => {
+                    json!({"model":"antigravity/claude-sonnet-4-6","stream":matches!(probe, Stream | Waf),
                     "max_tokens":16, "messages":[{"role":"user","content":"hi"}]})
-            };
-            let gateway_task = tokio::spawn(serve(
-                listener,
-                router(Arc::new(gw)),
-                std::future::pending(),
-            ));
-            let mut observed = Vec::new();
-            for attempt in 0..if name == "policy" { 1 } else { 2 } {
-                // The first WAF/policy request has a usable spare. Scope the next request
-                // to the original account to observe the cooldown on that account itself.
-                if attempt == 1 {
-                    if let Some(id) = &spare {
-                        repo.set_enabled(id, false).unwrap();
-                    }
                 }
+            };
+            if probe == Count {
+                request["tools"] = json!([{"name":"lookup","description":"Search the catalog","input_schema":{"type":"object"}}]);
+            }
+            for attempt in 1..=if probe == Policy { 1 } else { 2 } {
+                // Protected requests start with two usable accounts. Test the subsequent
+                // request with only the first account eligible to observe its own deadline.
+                repo.set_enabled(&spare, attempt == 1 && matches!(probe, Waf | Policy))
+                    .unwrap();
+                let sent = now_ms();
                 let res = client
-                    .post(&url)
+                    .post(format!("{gateway}{path}"))
                     .header("x-api-key", "local-test-key")
                     .json(&request)
                     .send()
                     .await
                     .unwrap();
                 let received = now_ms();
+                let status = res.status();
                 let delay = res
                     .headers()
                     .get("retry-after")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<i64>().ok());
-                observed.push((res.status().as_u16(), delay));
-                let at = deadline.load(std::sync::atomic::Ordering::Relaxed);
-                let valid = if name == "count tokens" {
-                    res.status() == 200
-                        && res.json::<Value>().await.unwrap()["input_tokens"]
-                            .as_u64()
-                            .is_some_and(|n| n > 0)
-                } else if name == "policy" {
-                    res.status() == 400 && delay.is_none()
-                } else {
-                    // A follow-up may also be subject to the lane's 30s minimum.
-                    let latest = if attempt == 1 && seconds < 30 {
-                        received + 30_000
-                    } else {
-                        at
-                    };
-                    // The no-hint controls retain the legacy fallback (whole seconds).
-                    let earliest = if matches!(name, "invalid" | "absent") && attempt == 1 {
-                        at - 1000
-                    } else {
-                        at
-                    };
-                    res.status() == 429
-                        && delay.is_some_and(|d| {
-                            (earliest..=latest + 1100).contains(&(received + d * 1000))
-                        })
-                };
-                if !valid {
-                    failures.push(format!(
-                        "{name}, request {}, expected reset at {at}, received {received}, got {:?}",
-                        attempt + 1,
-                        observed.last().unwrap()
-                    ));
+                    .map(|v| v.to_str().unwrap().parse::<i64>().unwrap());
+                let calls = mock.lock().unwrap().calls.clone();
+                eprintln!("{probe:?} {header:?}, request {attempt}: {status}, Retry-After {delay:?}, upstream calls {}", calls.len());
+                assert_eq!(calls.len(), 1);
+                let (called_rpc, primary, started) = &calls[0];
+                assert_eq!(called_rpc, rpc);
+                assert!(primary);
+                match probe {
+                    Count => {
+                        assert_eq!(status, 200);
+                        assert_eq!(
+                            res.json::<Value>().await.unwrap()["input_tokens"],
+                            estimate_tokens(&count_source(&request))
+                        );
+                    }
+                    Policy => {
+                        assert_eq!(status, 400);
+                        assert_eq!(delay, None);
+                    }
+                    _ => {
+                        assert_eq!(status, 429);
+                        let reset_ms = match deadline {
+                            After(seconds) => started + seconds * 1000,
+                            At(epoch_secs) => epoch_secs * 1000,
+                            Fallback => started + 60_000,
+                            NoneExpected => unreachable!(),
+                        };
+                        let delay_ms = delay.expect("429 should carry Retry-After") * 1000;
+                        // Legacy fallback reports whole seconds. A second request may also
+                        // encounter the lane's minimum 30s cooldown.
+                        let tolerance = if attempt == 2 && matches!(deadline, Fallback) {
+                            1000
+                        } else {
+                            0
+                        };
+                        let latest = if attempt == 2 {
+                            reset_ms.max(sent + 30_000)
+                        } else {
+                            reset_ms
+                        };
+                        assert!(received + delay_ms >= reset_ms - tolerance);
+                        assert!(sent + delay_ms <= latest + 1000);
+                    }
                 }
             }
-            let calls = calls.lock().unwrap().clone();
-            eprintln!("{name}: {observed:?}, upstream calls {}", calls.len());
-            if calls != ["Bearer first@example.test"] {
-                failures.push(format!("{name}: unexpected upstream calls {calls:?}"));
-            }
-            gateway_task.abort();
-            mock_task.abort();
         }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     // ---------- 请求内换号 ----------

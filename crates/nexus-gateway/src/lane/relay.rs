@@ -26,7 +26,7 @@
 use super::roster::Roster;
 use super::sources::{Candidate, CandidateKind, QuotaHint, ResolvedToken, Source};
 use super::{BoxFuture, Credential, Lane, Outcome};
-use crate::error::{UpstreamError, UpstreamKind};
+use crate::error::{unix_now_ms, UpstreamError, UpstreamKind};
 use crate::identity::DeviceIdentity;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -46,10 +46,48 @@ pub const DEFAULT_CONCURRENCY_WAIT: Duration = Duration::from_secs(15);
 /// 在途请求槽位兜底超时：防止客户端异常断开未调 `report` 时永久占位。
 const INFLIGHT_MAX_AGE: Duration = Duration::from_secs(120);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Default)]
 struct Cooldown {
-    until: Instant,
+    // 在途请求的回报可以更新本地冷却。上游声明的期限单独记录，避免被更短的回报覆盖。
+    inferred: Option<(Instant, UpstreamKind)>,
+    retry_after_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Recovery {
+    at_ms: i64,
     kind: UpstreamKind,
+    explicit: bool,
+}
+
+impl Recovery {
+    fn secs_left(&self, now_ms: i64) -> u64 {
+        (self.at_ms.saturating_sub(now_ms).max(0) as u64).div_ceil(1000)
+    }
+}
+
+impl Cooldown {
+    fn recovery(&self, now: Instant, now_ms: i64) -> Option<Recovery> {
+        let inferred = self
+            .inferred
+            .filter(|(until, _)| *until > now)
+            .map(|(until, kind)| {
+                let ms = (until - now).as_nanos().div_ceil(1_000_000);
+                Recovery {
+                    at_ms: now_ms.saturating_add(i64::try_from(ms).unwrap_or(i64::MAX)),
+                    kind,
+                    explicit: false,
+                }
+            });
+        match self.retry_after_at_ms.filter(|at| *at > now_ms) {
+            Some(at) => Some(Recovery {
+                at_ms: inferred.map_or(at, |r| at.max(r.at_ms)),
+                kind: UpstreamKind::RateLimit,
+                explicit: true,
+            }),
+            None => inferred,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -65,9 +103,10 @@ struct State {
 }
 
 impl State {
-    fn sweep(&mut self, now: Instant) {
+    fn sweep(&mut self, now: Instant, now_ms: i64) {
         self.exhausted.retain(|_, (until, _)| *until > now);
-        self.cooldowns.retain(|_, c| c.until > now);
+        self.cooldowns
+            .retain(|_, c| c.recovery(now, now_ms).is_some());
         self.inflight.retain(|_, slots| {
             slots.retain(|started| now.saturating_duration_since(*started) < INFLIGHT_MAX_AGE);
             !slots.is_empty()
@@ -102,7 +141,7 @@ impl State {
 enum Block {
     Exhausted(String),
     QuotaLine,
-    Cooled { kind: UpstreamKind, secs_left: u64 },
+    Cooled(Recovery),
     Tried,
 }
 
@@ -242,6 +281,7 @@ impl RelayLane {
         model: &str,
         tried: &HashSet<String>,
         now: Instant,
+        now_ms: i64,
     ) -> Option<Block> {
         if tried.contains(&c.label) {
             return Some(Block::Tried);
@@ -252,13 +292,10 @@ impl RelayLane {
         if c.quota.exhausted {
             return Some(Block::QuotaLine);
         }
-        if let Some(cd) = st.cooldowns.get(&(c.label.clone(), model.to_string())) {
-            return Some(Block::Cooled {
-                kind: cd.kind,
-                secs_left: cd.until.saturating_duration_since(now).as_secs(),
-            });
-        }
-        None
+        st.cooldowns
+            .get(&(c.label.clone(), model.to_string()))
+            .and_then(|cd| cd.recovery(now, now_ms))
+            .map(Block::Cooled)
     }
 
     /// 选号。规则见模块注释。
@@ -272,7 +309,8 @@ impl RelayLane {
     ) -> Result<PickOutcome, UpstreamError> {
         let mut st = self.state.lock().expect("lane state");
         let now = Instant::now();
-        st.sweep(now);
+        let now_ms = unix_now_ms();
+        st.sweep(now, now_ms);
 
         let is_excluded = |lbl: &str| {
             exclude_labels
@@ -286,7 +324,7 @@ impl RelayLane {
                 if is_excluded(&c.label) {
                     Some(Block::Tried)
                 } else {
-                    Self::block_for(&st, c, model, tried, now)
+                    Self::block_for(&st, c, model, tried, now, now_ms)
                 }
             })
             .collect();
@@ -405,11 +443,11 @@ impl RelayLane {
                 .iter()
                 .position(|(_, c)| c.label == cur)
                 .and_then(|i| blocks[i].clone());
-            if let Some(Block::Cooled { kind, secs_left }) = cur_block {
+            if let Some(Block::Cooled(recovery)) = cur_block {
                 let best_idx = least_loaded(&st);
                 let alt = cands[best_idx].clone();
                 tracing::info!(
-                    current = %cur, detour = %alt.1.label, model, kind = kind.as_str(), secs_left,
+                    current = %cur, detour = %alt.1.label, model, kind = recovery.kind.as_str(), secs_left = recovery.secs_left(now_ms),
                     "当前号对此模型冷却中，本次绕行"
                 );
                 st.push_inflight(&alt.1.label, now);
@@ -446,7 +484,8 @@ impl RelayLane {
 
         let mut st = self.state.lock().expect("lane state");
         let now = Instant::now();
-        st.sweep(now);
+        let now_ms = unix_now_ms();
+        st.sweep(now, now_ms);
         let current = st.current.clone();
         let candidates = cands
             .iter()
@@ -455,11 +494,9 @@ impl RelayLane {
                     .cooldowns
                     .iter()
                     .filter(|((label, _), _)| *label == c.label)
-                    .map(|((_, model), cd)| {
-                        (
-                            model.clone(),
-                            cd.until.saturating_duration_since(now).as_secs(),
-                        )
+                    .filter_map(|((_, model), cd)| {
+                        cd.recovery(now, now_ms)
+                            .map(|r| (model.clone(), r.secs_left(now_ms)))
                     })
                     .collect();
                 let state = if let Some((until, reason)) = st.exhausted.get(&c.label) {
@@ -582,6 +619,7 @@ fn no_account_error(
             ),
         );
     }
+    let now_ms = unix_now_ms();
     let reasons: Vec<String> = cands
         .iter()
         .zip(blocks)
@@ -589,8 +627,12 @@ fn no_account_error(
             let why = match b {
                 Some(Block::Exhausted(r)) => format!("已耗尽（{r}）"),
                 Some(Block::QuotaLine) => "用量快照显示额度到线".to_string(),
-                Some(Block::Cooled { kind, secs_left }) => {
-                    format!("对 {model} {}，{secs_left} 秒后再试", kind.as_str())
+                Some(Block::Cooled(r)) => {
+                    format!(
+                        "对 {model} {}，{} 秒后再试",
+                        r.kind.as_str(),
+                        r.secs_left(now_ms)
+                    )
                 }
                 Some(Block::Tried) => "本次已试过".to_string(),
                 None => "可用".to_string(),
@@ -600,23 +642,20 @@ fn no_account_error(
         .collect();
     // 每个号都只是在限流冷却：这是一次会自己好的限流，不是号池坏了。按 429 报、带上最早恢复的
     // 时刻，客户端据此退避重试，而不是当成服务端故障。
-    let cooling: Option<Vec<u64>> = blocks
+    let cooling: Option<Vec<&Recovery>> = blocks
         .iter()
         .map(|b| match b {
-            Some(Block::Cooled {
-                kind: UpstreamKind::RateLimit | UpstreamKind::Provider,
-                secs_left,
-            }) => Some(*secs_left),
+            Some(Block::Cooled(r))
+                if matches!(r.kind, UpstreamKind::RateLimit | UpstreamKind::Provider) =>
+            {
+                Some(r)
+            }
             _ => None,
         })
         .collect();
-    if let Some(soonest) = cooling.and_then(|secs| secs.into_iter().min()) {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        let wait = soonest.max(1);
-        return UpstreamError::new(
+    if let Some(soonest) = cooling.and_then(|rows| rows.into_iter().min_by_key(|r| r.at_ms)) {
+        let wait = soonest.secs_left(now_ms).max(1);
+        let err = UpstreamError::new(
             UpstreamKind::RateLimit,
             429,
             format!(
@@ -624,8 +663,12 @@ fn no_account_error(
                 cands.len(),
                 reasons.join("；")
             ),
-        )
-        .with_reset_at_ms(now_ms + wait as i64 * 1000);
+        );
+        return if soonest.explicit {
+            err.with_retry_after_at_ms(Some(soonest.at_ms))
+        } else {
+            err.with_reset_at_ms(soonest.at_ms)
+        };
     }
     UpstreamError::new(
         UpstreamKind::Upstream,
@@ -693,10 +736,7 @@ impl Lane for RelayLane {
                     } => {
                         let now = Instant::now();
                         if now >= wait_deadline {
-                            let now_ms = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_millis() as i64)
-                                .unwrap_or(0);
+                            let now_ms = unix_now_ms();
                             return Err(UpstreamError::new(
                                 UpstreamKind::RateLimit,
                                 429,
@@ -794,11 +834,20 @@ impl Lane for RelayLane {
         {
             let mut st = self.state.lock().expect("lane state");
             st.pop_inflight(&key);
+            let cooldown_key = (key.clone(), model.to_string());
+            if let Outcome::Err(e) = outcome {
+                if e.retry_after_explicit {
+                    let cd = st.cooldowns.entry(cooldown_key.clone()).or_default();
+                    cd.retry_after_at_ms = cd.retry_after_at_ms.max(e.reset_at_ms);
+                }
+            }
             match outcome {
                 Outcome::Ok(_) => {
-                    // 第一次成功就钉住；成功了也说明这对（号, 模型）不再冷却。
-                    st.current.get_or_insert(key.clone());
-                    st.cooldowns.remove(&(key, model.to_string()));
+                    // 第一次成功就钉住。并发成功只清除推测的冷却。
+                    st.current.get_or_insert(key);
+                    if let Some(cd) = st.cooldowns.get_mut(&cooldown_key) {
+                        cd.inferred = None;
+                    }
                 }
                 Outcome::Err(e) => match e.kind {
                     UpstreamKind::Quota => {
@@ -806,10 +855,7 @@ impl Lane for RelayLane {
                         let ttl = e
                             .reset_at_ms
                             .and_then(|at| {
-                                let now_ms = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_millis() as i64)
-                                    .unwrap_or(0);
+                                let now_ms = unix_now_ms();
                                 (at > now_ms).then(|| {
                                     Duration::from_millis((at - now_ms).min(7 * 86_400_000) as u64)
                                         .max(Duration::from_secs(30))
@@ -827,14 +873,10 @@ impl Lane for RelayLane {
                         );
                     }
                     UpstreamKind::RateLimit => {
-                        // 上游说了几点恢复就听它的（ChatGPT 的窗口限额会给）；没说按固定时长。
-                        // 上限一天：一个离谱的重置时刻不该把号钉死。
+                        // 普通冷却保留原有的 30 秒下限和一天上限。明确的 Retry-After 另行兜住。
                         let until = match e.reset_at_ms {
                             Some(at) => {
-                                let now_ms = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_millis() as i64)
-                                    .unwrap_or(0);
+                                let now_ms = unix_now_ms();
                                 let wait = Duration::from_millis(
                                     (at - now_ms).clamp(0, 86_400_000) as u64,
                                 );
@@ -842,31 +884,16 @@ impl Lane for RelayLane {
                             }
                             None => Instant::now() + self.rate_limit_cooldown,
                         };
-                        st.cooldowns.insert(
-                            (key, model.to_string()),
-                            Cooldown {
-                                until,
-                                kind: e.kind,
-                            },
-                        );
+                        st.cooldowns.entry(cooldown_key).or_default().inferred =
+                            Some((until, e.kind));
                     }
                     UpstreamKind::ModelUnsupported => {
-                        st.cooldowns.insert(
-                            (key, model.to_string()),
-                            Cooldown {
-                                until: Instant::now() + self.model_unsupported_cooldown,
-                                kind: e.kind,
-                            },
-                        );
+                        st.cooldowns.entry(cooldown_key).or_default().inferred =
+                            Some((Instant::now() + self.model_unsupported_cooldown, e.kind));
                     }
                     UpstreamKind::Upstream | UpstreamKind::Timeout | UpstreamKind::Provider => {
-                        st.cooldowns.insert(
-                            (key, model.to_string()),
-                            Cooldown {
-                                until: Instant::now() + UPSTREAM_COOLDOWN,
-                                kind: e.kind,
-                            },
-                        );
+                        st.cooldowns.entry(cooldown_key).or_default().inferred =
+                            Some((Instant::now() + UPSTREAM_COOLDOWN, e.kind));
                     }
                     // 请求本身的问题 / 客户端取消：不怪号。
                     UpstreamKind::BadRequest | UpstreamKind::Canceled => {}
@@ -1232,8 +1259,8 @@ mod tests {
         let lane = lane_of(vec![FakeSource::new("fake", &["a@x.com"])]);
         let limited = lane.acquire("m").await.unwrap();
         let concurrent = lane.acquire("m").await.unwrap();
-        let deadline = crate::ledger::now_ms() + 120_000;
-        let limit = err(UpstreamKind::RateLimit, 429).with_reset_at_ms(deadline);
+        let deadline = unix_now_ms() + 120_000;
+        let limit = err(UpstreamKind::RateLimit, 429).with_retry_after_at_ms(Some(deadline));
         lane.report(&limited, "m", Outcome::Err(&limit));
         lane.report(&concurrent, "m", Outcome::Ok(&usage()));
 
@@ -1247,8 +1274,8 @@ mod tests {
         let lane = lane_of(vec![FakeSource::new("fake", &["a@x.com"])]);
         let limited = lane.acquire("m").await.unwrap();
         let concurrent = lane.acquire("m").await.unwrap();
-        let deadline = crate::ledger::now_ms() + 2 * 86_400_000;
-        let limit = err(UpstreamKind::RateLimit, 429).with_reset_at_ms(deadline);
+        let deadline = unix_now_ms() + 2 * 86_400_000;
+        let limit = err(UpstreamKind::RateLimit, 429).with_retry_after_at_ms(Some(deadline));
         lane.report(&limited, "m", Outcome::Err(&limit));
         lane.report(
             &concurrent,
@@ -1261,6 +1288,28 @@ mod tests {
             blocked.reset_at_ms.is_some_and(|at| at >= deadline),
             "{blocked:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn all_cooled_reports_the_earliest_eligible_accounts_deadline() {
+        for explicit_first in [true, false] {
+            let lane = lane_of(vec![FakeSource::new("fake", &["a@x.com", "b@x.com"])]);
+            let soon = unix_now_ms() + 90_000;
+            let limit = err(UpstreamKind::RateLimit, 429);
+            for (explicit, at) in [(explicit_first, soon), (!explicit_first, soon + 60_000)] {
+                let account = lane.acquire("m").await.unwrap();
+                let e = if explicit {
+                    limit.clone().with_retry_after_at_ms(Some(at))
+                } else {
+                    limit.clone().with_reset_at_ms(at)
+                };
+                lane.report(&account, "m", Outcome::Err(&e));
+            }
+            let blocked = lane.acquire("m").await.unwrap_err();
+            assert_eq!(blocked.retry_after_explicit, explicit_first);
+            let at = blocked.reset_at_ms.unwrap();
+            assert!(at.abs_diff(soon) < 100, "{blocked:?}");
+        }
     }
 
     #[tokio::test]

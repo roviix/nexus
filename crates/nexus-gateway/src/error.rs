@@ -7,6 +7,13 @@
 
 use std::fmt;
 
+pub(crate) fn unix_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpstreamKind {
     /// 401：token 失效 / 未登录。
@@ -72,6 +79,8 @@ pub struct UpstreamError {
     /// 上游明确告知的恢复时刻（Unix 毫秒）。ChatGPT 的 5 小时 / 7 天窗口用满时会给；
     /// lane 据它决定冷却多久，而不是一律按固定时长猜。
     pub reset_at_ms: Option<i64>,
+    /// 上游 Retry-After 指定的下限。调度不能用经验冷却或并发成功回报缩短它。
+    pub(crate) retry_after_explicit: bool,
 }
 
 impl UpstreamError {
@@ -82,6 +91,7 @@ impl UpstreamError {
             message: message.into(),
             cursor_code: None,
             reset_at_ms: None,
+            retry_after_explicit: false,
         }
     }
 
@@ -100,15 +110,19 @@ impl UpstreamError {
         self
     }
 
+    pub(crate) fn with_retry_after_at_ms(mut self, at: Option<i64>) -> Self {
+        if let Some(at) = at {
+            self.reset_at_ms = Some(at);
+            self.retry_after_explicit = true;
+        }
+        self
+    }
+
     /// 距上游说的恢复时刻还有几秒（向上取整，至少 1）。上游没说就是 `None`。
     pub fn retry_after_secs(&self) -> Option<u64> {
         let at = self.reset_at_ms?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        let left = (at - now).max(0);
-        Some(((left + 999) / 1000).max(1) as u64)
+        let left = at.saturating_sub(unix_now_ms()).max(0) as u64;
+        Some(left.div_ceil(1000).max(1))
     }
 }
 

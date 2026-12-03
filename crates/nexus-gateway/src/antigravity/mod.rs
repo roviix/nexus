@@ -7,7 +7,7 @@
 //! 4. Function Calling 带上调用 id，签名落在工具调用锚点上；
 //! 5. `countTokens` 预检，失败时退回本地估算。
 
-use crate::error::{UpstreamError, UpstreamKind};
+use crate::error::{unix_now_ms, UpstreamError, UpstreamKind};
 use crate::images::{GeneratedImage, ImageRequest};
 use crate::inference::{DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_TURN};
 use crate::lane::{BoxFuture, Credential};
@@ -30,8 +30,9 @@ use nexus_antigravity::protocol::{
 };
 use nexus_antigravity::signatures::{seal_model_turns, signature_for_client};
 use nexus_antigravity::usage::{
-    classify_403, family_exhausted_reset_ms, is_auth_expired, is_model_capacity_exhausted,
-    is_prompt_rejection, is_waf_bare_429, model_cooldown_ms, ForbiddenKind,
+    classify_403, explicit_quota_reset_at_ms, family_exhausted_reset_ms, is_auth_expired,
+    is_model_capacity_exhausted, is_prompt_rejection, is_waf_bare_429, model_cooldown_ms,
+    ForbiddenKind,
 };
 use nexus_antigravity::{AntigravityAccount, AntigravityService, SignatureLedger};
 use serde_json::{json, Value};
@@ -47,11 +48,23 @@ static TOS_CIRCUIT_BREAKER_UNTIL_MS: AtomicI64 = AtomicI64::new(0);
 const TOS_CIRCUIT_BREAKER_WINDOW_MS: i64 = 60_000;
 const MAX_CONTINUATION_LEGS: usize = 4;
 
-fn unix_now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+fn retry_after_at_ms(headers: &reqwest::header::HeaderMap, received_ms: i64) -> Option<i64> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    let at = if value.bytes().all(|b| b.is_ascii_digit()) {
+        received_ms.checked_add(value.parse::<i64>().ok()?.checked_mul(1000)?)?
+    } else {
+        let at = httpdate::parse_http_date(value).ok()?;
+        at.duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis()
+            .try_into()
+            .ok()?
+    };
+    (at > received_ms).then_some(at)
 }
 
 /// 一张图最多等多久。出图普遍十几到几十秒，2K / 4K 更慢；三分钟还没回来多半是上游卡住了。
@@ -152,6 +165,12 @@ impl AntigravityUpstream {
                             return Ok(resp);
                         }
                         let code = status.as_u16();
+                        let received_ms = unix_now_ms();
+                        let retry_at = if code == 429 {
+                            retry_after_at_ms(resp.headers(), received_ms)
+                        } else {
+                            None
+                        };
                         let body = resp.text().await.unwrap_or_default();
                         if is_auth_expired(code, &body) {
                             return Err(UpstreamError::new(
@@ -168,6 +187,11 @@ impl AntigravityUpstream {
                                 format!("Google Antigravity 拒绝了该提示词（内容策略拦截，不换号重放）：{head}"),
                             ));
                         }
+                        // 分类仍由状态和正文决定。头只约束下次请求的时间。
+                        let retry_at = retry_at.map(|at| {
+                            explicit_quota_reset_at_ms(&body, received_ms)
+                                .map_or(at, |body_at| at.max(body_at))
+                        });
                         if is_waf_bare_429(code, &body) {
                             tracing::warn!(%label, %model, %body, "Antigravity 命中上游提示词 WAF 假性裸 429，终止轮询防连坐");
                             return Err(UpstreamError::new(
@@ -176,10 +200,10 @@ impl AntigravityUpstream {
                                 format!(
                                     "Google Antigravity 触发提示词特征风控（裸 429），已终止切号重放以保护号池：{body}"
                                 ),
-                            ));
+                            ).with_retry_after_at_ms(retry_at));
                         }
                         if is_model_capacity_exhausted(code, &body) {
-                            if !capacity_retried {
+                            if retry_at.is_none() && !capacity_retried {
                                 capacity_retried = true;
                                 tokio::time::sleep(Duration::from_millis(800)).await;
                                 continue;
@@ -189,19 +213,20 @@ impl AntigravityUpstream {
                                 UpstreamKind::Provider,
                                 503,
                                 format!("Google Antigravity 模型 {model} 全局算力挤兑（不扣账号健康度）：{head}"),
-                            ));
+                            ).with_retry_after_at_ms(retry_at));
                         }
                         if let Some(wait_ms) = model_cooldown_ms(code, &body) {
-                            tracing::warn!(%code, %body, %label, %model, wait_ms, "Antigravity 上游模型限频/受限");
-                            let now_ms = unix_now_ms();
-                            return Err(UpstreamError::new(
+                            let err = UpstreamError::new(
                                 UpstreamKind::RateLimit,
                                 429,
                                 format!(
                                     "Google Antigravity 账号 [{label}] 的模型 {model} 暂时受限：{body}"
                                 ),
                             )
-                            .with_reset_at_ms(now_ms.saturating_add(wait_ms as i64)));
+                            .with_reset_at_ms(unix_now_ms().saturating_add(wait_ms as i64))
+                            .with_retry_after_at_ms(retry_at);
+                            tracing::warn!(%code, %body, %label, %model, reset_at_ms = err.reset_at_ms, "Antigravity 上游模型限频/受限");
+                            return Err(err);
                         }
                         let head: String = body.chars().take(400).collect();
                         last_detail = format!("Google Antigravity 上游返回错误 ({status})：{head}");
@@ -1896,6 +1921,39 @@ mod tests {
             AntigravityUpstream::with_endpoint(accounts, format!("http://{addr}")),
             seen,
         )
+    }
+
+    #[tokio::test]
+    async fn retry_after_uses_the_latest_valid_structured_quota_hint() {
+        let req = request(vec![Message::text(Role::User, "hi")]);
+        let cases = [
+            (json!({"quotaResetDelay":"1m30s"}), 90_000),
+            (
+                json!({"details":[{"quotaResetDelay":"10s"}, {"retryDelay":"80s"}]}),
+                80_000,
+            ),
+            (json!({"retryDelay":"invalid", "unrelated":888}), 7_000),
+            (
+                json!({"retryDelay":{"seconds":"75","nanos":500_000_000}}),
+                75_500,
+            ),
+            (json!({"unrelated":{"seconds":999}}), 7_000),
+        ];
+        let mut mismatches = Vec::new();
+        for (body, wait_ms) in cases {
+            let (upstream, _) = serve_json_with_retry_after(429, body.to_string(), Some("7")).await;
+            let before = unix_now_ms();
+            let err = upstream
+                .stream(&credential(), &req, &mut |_| {})
+                .await
+                .unwrap_err();
+            let deadline = err.reset_at_ms.unwrap();
+            let expected = (before + wait_ms)..=(unix_now_ms() + wait_ms);
+            if !expected.contains(&deadline) {
+                mismatches.push(format!("{body}: expected {expected:?}, got {deadline}"));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 
     #[tokio::test]

@@ -46,6 +46,7 @@ prost = "0.14.3"
 prost-types = "0.14.3"
 # multipart：OpenAI 的 `/v1/images/edits` 是 multipart/form-data（图片文件 + 字段）。
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "tokio", "multipart"] }
+httpdate = "1"
 flate2 = "1.0"
 zstd = "0.13.3"
 boring2 = "4.15.15"
