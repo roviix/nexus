@@ -1228,6 +1228,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn in_flight_success_respects_an_explicit_retry_after() {
+        let lane = lane_of(vec![FakeSource::new("fake", &["a@x.com"])]);
+        let limited = lane.acquire("m").await.unwrap();
+        let concurrent = lane.acquire("m").await.unwrap();
+        let deadline = crate::ledger::now_ms() + 120_000;
+        let limit = err(UpstreamKind::RateLimit, 429).with_reset_at_ms(deadline);
+        lane.report(&limited, "m", Outcome::Err(&limit));
+        lane.report(&concurrent, "m", Outcome::Ok(&usage()));
+
+        let blocked = lane.acquire("m").await.unwrap_err();
+        assert!(blocked.reset_at_ms.unwrap() >= deadline, "{blocked:?}");
+        assert!(lane.acquire("other-model").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_shorter_in_flight_error_respects_an_explicit_retry_after() {
+        let lane = lane_of(vec![FakeSource::new("fake", &["a@x.com"])]);
+        let limited = lane.acquire("m").await.unwrap();
+        let concurrent = lane.acquire("m").await.unwrap();
+        let deadline = crate::ledger::now_ms() + 2 * 86_400_000;
+        let limit = err(UpstreamKind::RateLimit, 429).with_reset_at_ms(deadline);
+        lane.report(&limited, "m", Outcome::Err(&limit));
+        lane.report(
+            &concurrent,
+            "m",
+            Outcome::Err(&err(UpstreamKind::Timeout, 504)),
+        );
+
+        let blocked = lane.acquire("m").await.unwrap_err();
+        assert!(
+            blocked.reset_at_ms.is_some_and(|at| at >= deadline),
+            "{blocked:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_success_clears_that_models_cooldown() {
         let src = FakeSource::new("fake", &["a@x.com", "b@x.com"]);
         let lane = lane_of(vec![src]);

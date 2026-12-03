@@ -1856,6 +1856,14 @@ mod tests {
 
     /// 假 Cloud Code：记下每一发的路径和请求体，回给定的状态码和 JSON。
     async fn serve_json(status: u16, body: String) -> (AntigravityUpstream, Seen) {
+        serve_json_with_retry_after(status, body, None).await
+    }
+
+    async fn serve_json_with_retry_after(
+        status: u16,
+        body: String,
+        retry_after: Option<&'static str>,
+    ) -> (AntigravityUpstream, Seen) {
         let seen: Seen = Arc::default();
         let log = seen.clone();
         let app = axum::Router::new().fallback(
@@ -1865,9 +1873,14 @@ mod tests {
                 async move {
                     let sent = serde_json::from_slice(&payload).unwrap_or(Value::Null);
                     log.lock().unwrap().push((uri.to_string(), sent));
+                    let mut headers = axum::http::HeaderMap::new();
+                    headers.insert("content-type", "application/json".parse().unwrap());
+                    if let Some(value) = retry_after {
+                        headers.insert("retry-after", value.parse().unwrap());
+                    }
                     (
                         axum::http::StatusCode::from_u16(status).unwrap(),
-                        [("content-type", "application/json")],
+                        headers,
                         body,
                     )
                 }
@@ -1883,6 +1896,81 @@ mod tests {
             AntigravityUpstream::with_endpoint(accounts, format!("http://{addr}")),
             seen,
         )
+    }
+
+    #[tokio::test]
+    async fn retry_after_preserves_classification_and_stops_early_endpoint_replays() {
+        use UpstreamKind::{Auth, BadRequest, Provider};
+        let waf = "Resource has been exhausted (e.g. check quota).";
+        let capacity = "MODEL_CAPACITY_EXHAUSTED";
+        let cases = [
+            (429, waf, Some("120"), BadRequest, 429, 1, true),
+            (429, waf, None, BadRequest, 429, 1, false),
+            (429, waf, Some("invalid"), BadRequest, 429, 1, false),
+            (
+                429,
+                "PROMPT_BLOCKED",
+                Some("120"),
+                BadRequest,
+                400,
+                1,
+                false,
+            ),
+            (
+                403,
+                "ACCESS_TOKEN_EXPIRED",
+                Some("120"),
+                Auth,
+                401,
+                1,
+                false,
+            ),
+            (
+                422,
+                "invalid argument",
+                Some("120"),
+                BadRequest,
+                422,
+                1,
+                false,
+            ),
+            (429, capacity, Some("120"), Provider, 503, 1, true),
+            (429, capacity, None, Provider, 503, 2, false),
+        ];
+        let req = request(vec![Message::text(Role::User, "hi")]);
+        let mut failures = Vec::new();
+        for (status, message, hint, kind, expected_status, expected_calls, expects_deadline) in
+            cases
+        {
+            let body = json!({"error": {"code": status, "message": message}}).to_string();
+            let (mut upstream, seen) = serve_json_with_retry_after(status, body, hint).await;
+            let origin = upstream.endpoints[0].clone();
+            upstream.endpoints = vec![format!("{origin}/primary"), format!("{origin}/backup")];
+            let before = unix_now_ms();
+            let err = upstream
+                .stream(&credential(), &req, &mut |_| {})
+                .await
+                .unwrap_err();
+            let requests = seen.lock().unwrap();
+            let calls = requests.len();
+            let used_backup = requests.iter().any(|(uri, _)| uri.starts_with("/backup/"));
+            let valid_deadline = if expects_deadline {
+                err.reset_at_ms
+                    .is_some_and(|deadline| deadline >= before + 120_000)
+            } else {
+                err.reset_at_ms.is_none()
+            };
+            if (err.kind, err.status, calls) != (kind, expected_status, expected_calls)
+                || used_backup
+                || !valid_deadline
+            {
+                failures.push(format!(
+                    "{message} {hint:?}: {:?}/{} calls={calls} backup={used_backup} reset={:?}",
+                    err.kind, err.status, err.reset_at_ms
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     fn image_request(model: &str) -> ImageRequest {

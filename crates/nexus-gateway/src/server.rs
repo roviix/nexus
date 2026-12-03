@@ -4422,6 +4422,221 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
+    #[tokio::test]
+    async fn antigravity_retry_after_reaches_the_client_and_the_account_scheduler() {
+        use nexus_antigravity::{AntigravityAccounts, AntigravityService, TokenSet};
+        use time::format_description::well_known::{Rfc2822, Rfc3339};
+
+        let client = http();
+        let mut failures = Vec::new();
+        for (name, header, body, seconds, stream) in [
+            ("seconds", Some("90"), "RATE_LIMIT_EXCEEDED", 90, false),
+            ("short", Some("7"), "RATE_LIMIT_EXCEEDED", 7, false),
+            ("http date", Some("date"), "RATE_LIMIT_EXCEEDED", 83, true),
+            ("later body", Some("7"), "reset", 96, true),
+            (
+                "long wait",
+                Some("172800"),
+                "RATE_LIMIT_EXCEEDED",
+                172800,
+                true,
+            ),
+            ("count tokens", Some("90"), "RATE_LIMIT_EXCEEDED", 90, false),
+            ("images", Some("90"), "RATE_LIMIT_EXCEEDED", 90, false),
+            (
+                "invalid",
+                Some("tomorrow"),
+                "RATE_LIMIT_EXCEEDED",
+                60,
+                false,
+            ),
+            ("absent", None, "RATE_LIMIT_EXCEEDED", 60, false),
+            (
+                "WAF",
+                Some("90"),
+                "Resource has been exhausted (e.g. check quota).",
+                90,
+                true,
+            ),
+            ("policy", Some("90"), "PROHIBITED_CONTENT", 0, false),
+        ] {
+            let db = Arc::new(nexus_store::Db::open_in_memory().unwrap());
+            let secrets = Arc::new(nexus_store::MemorySecrets::new());
+            let repo = AntigravityAccounts::new(db.clone(), secrets.clone());
+            let mut spare = None;
+            for label in ["first@example.test", "spare@example.test"] {
+                if label.starts_with("spare") && !matches!(name, "WAF" | "policy") {
+                    continue;
+                }
+                let account = repo
+                    .upsert_oauth(
+                        label,
+                        &TokenSet {
+                            access_token: label.into(),
+                            refresh_token: None,
+                            expires_in: 3600,
+                            email: None,
+                            id_token: None,
+                        },
+                        None,
+                    )
+                    .unwrap();
+                if label.starts_with("spare") {
+                    spare = Some(account.id);
+                }
+            }
+            let accounts = Arc::new(AntigravityService::new(db, secrets));
+            let lane = Arc::new(crate::subscriptions::subscription_lane(accounts.clone()));
+            lane.set_current("first@example.test");
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let seen = calls.clone();
+            let deadline = Arc::new(std::sync::atomic::AtomicI64::new(0));
+            let expected = deadline.clone();
+            let rpc = if name == "count tokens" {
+                "/v1internal:countTokens"
+            } else {
+                "/v1internal:streamGenerateContent"
+            };
+            let mock = Router::new().route(
+                rpc,
+                post(move |headers: HeaderMap| {
+                    let started = now_ms();
+                    let at = time::OffsetDateTime::from_unix_timestamp(started / 1000 + seconds)
+                        .unwrap();
+                    let absolute = header == Some("date") || body == "reset";
+                    expected.store(
+                        if absolute {
+                            at.unix_timestamp() * 1000
+                        } else {
+                            started + seconds * 1000
+                        },
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    seen.lock()
+                        .unwrap()
+                        .push(headers["authorization"].to_str().unwrap().to_owned());
+                    async move {
+                        let body = if body == "reset" {
+                            json!({"error":{"quotaResetTimeStamp":at.format(&Rfc3339).unwrap()}})
+                        } else {
+                            json!({"error":{"message":body}})
+                        };
+                        let mut response =
+                            (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
+                        if let Some(raw) = header {
+                            let value = if raw == "date" {
+                                at.format(&Rfc2822).unwrap().replace("+0000", "GMT")
+                            } else {
+                                raw.to_owned()
+                            };
+                            response
+                                .headers_mut()
+                                .insert("retry-after", value.parse().unwrap());
+                        }
+                        response
+                    }
+                }),
+            );
+            let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let mock_task = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+            let upstream = Arc::new(crate::antigravity::AntigravityUpstream::with_endpoint(
+                accounts.clone(),
+                endpoint,
+            ));
+            let mut channel = crate::subscriptions::antigravity_channel(lane.clone(), accounts);
+            channel.upstream = upstream.clone();
+            let gw = Gateway {
+                channels: ChannelRegistry::new(channel).into(),
+                api_key: Some("local-test-key".into()),
+                ..Gateway::single(lane, upstream)
+            };
+            let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+            let path = match name {
+                "count tokens" => "/v1/messages/count_tokens",
+                "images" => "/v1/images/generations",
+                _ => "/v1/messages",
+            };
+            let url = format!("http://{}{path}", listener.local_addr().unwrap());
+            let request = if name == "images" {
+                json!({"model":"antigravity/gemini-3.1-flash-image", "prompt":"a cat"})
+            } else {
+                json!({"model":"antigravity/claude-sonnet-4-6", "stream":stream,
+                    "max_tokens":16, "messages":[{"role":"user","content":"hi"}]})
+            };
+            let gateway_task = tokio::spawn(serve(
+                listener,
+                router(Arc::new(gw)),
+                std::future::pending(),
+            ));
+            let mut observed = Vec::new();
+            for attempt in 0..if name == "policy" { 1 } else { 2 } {
+                // The first WAF/policy request has a usable spare. Scope the next request
+                // to the original account to observe the cooldown on that account itself.
+                if attempt == 1 {
+                    if let Some(id) = &spare {
+                        repo.set_enabled(id, false).unwrap();
+                    }
+                }
+                let res = client
+                    .post(&url)
+                    .header("x-api-key", "local-test-key")
+                    .json(&request)
+                    .send()
+                    .await
+                    .unwrap();
+                let received = now_ms();
+                let delay = res
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<i64>().ok());
+                observed.push((res.status().as_u16(), delay));
+                let at = deadline.load(std::sync::atomic::Ordering::Relaxed);
+                let valid = if name == "count tokens" {
+                    res.status() == 200
+                        && res.json::<Value>().await.unwrap()["input_tokens"]
+                            .as_u64()
+                            .is_some_and(|n| n > 0)
+                } else if name == "policy" {
+                    res.status() == 400 && delay.is_none()
+                } else {
+                    // A follow-up may also be subject to the lane's 30s minimum.
+                    let latest = if attempt == 1 && seconds < 30 {
+                        received + 30_000
+                    } else {
+                        at
+                    };
+                    // The no-hint controls retain the legacy fallback (whole seconds).
+                    let earliest = if matches!(name, "invalid" | "absent") && attempt == 1 {
+                        at - 1000
+                    } else {
+                        at
+                    };
+                    res.status() == 429
+                        && delay.is_some_and(|d| {
+                            (earliest..=latest + 1100).contains(&(received + d * 1000))
+                        })
+                };
+                if !valid {
+                    failures.push(format!(
+                        "{name}, request {}, expected reset at {at}, received {received}, got {:?}",
+                        attempt + 1,
+                        observed.last().unwrap()
+                    ));
+                }
+            }
+            let calls = calls.lock().unwrap().clone();
+            eprintln!("{name}: {observed:?}, upstream calls {}", calls.len());
+            if calls != ["Bearer first@example.test"] {
+                failures.push(format!("{name}: unexpected upstream calls {calls:?}"));
+            }
+            gateway_task.abort();
+            mock_task.abort();
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     // ---------- 请求内换号 ----------
 
     /// 按顺序发号的假 lane，记下每次回报。发完了就说没号。
