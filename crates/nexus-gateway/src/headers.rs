@@ -67,9 +67,26 @@ impl RequestNonce {
     }
 }
 
+/// client-type 的规范形态：去掉首尾空白、转小写。
+///
+/// 这个值来自启动参数 / 环境变量，人手一填就可能是 `IDE`、` Sand `、`sand\n`。不归一化的话
+/// 比较与出站会各判各的：版本号落到 `_` 兜底报 CLI 版本，头里却照样把原文贴出去；或者反过来
+/// 没认出 sand 而漏掉那套宿主头。上游拿到的就是自相矛盾的形态。
+///
+/// 空白值（环境变量设了但为空）落到缺省通道 `cli`，不往上游发一个空的 client-type。
+pub fn normalize_client_type(client_type: &str) -> String {
+    let trimmed = client_type.trim();
+    if trimmed.is_empty() {
+        return crate::inference::DEFAULT_CLIENT_TYPE.to_string();
+    }
+    trimmed.to_ascii_lowercase()
+}
+
 /// 版本号跟 client-type 配套：报 ide 就要配 IDE 版本，否则形态对不上。
+///
+/// 比较前先过 [`normalize_client_type`]：大小写与首尾空白不影响结果。
 pub fn client_version_for(client_type: &str) -> String {
-    match client_type {
+    match normalize_client_type(client_type).as_str() {
         "ide" => effective_ide_client_version(),
         "sand" => SAND_CLIENT_VERSION.to_string(),
         _ => CLI_CLIENT_VERSION.to_string(),
@@ -87,6 +104,9 @@ pub fn ai_headers(
     nonce: RequestNonce,
 ) -> HeaderList {
     let req_id = nonce.request_id.to_string();
+    // 分支判断与出站的值都只看归一化后的形态，免得 `SAND` 之类原文一路贴到上游。
+    let client_type = normalize_client_type(client_type);
+    let client_type = client_type.as_str();
     // 0.65 packaged sand-host 不走 IDE 的 client-key/session/config 指纹组；它只带自身
     // browser UA、Linux OS、source/namespace 与 pod host machine checksum。
     if client_type == "sand" {
@@ -204,6 +224,67 @@ mod tests {
             ),
             SAND_CLIENT_VERSION
         );
+    }
+
+    #[test]
+    fn client_type_is_normalized_before_matching_and_reporting() {
+        let id = DeviceIdentity::derived(JWT);
+        // sand 那一套头（含 host OS / namespace）必须按归一化后的值走全，不能落到 IDE/CLI 组。
+        let canonical_sand = ai_headers(JWT, &id, "sand", fixed_nonce());
+        for raw in ["SAND", " Sand ", "sand\n", "\tSanD"] {
+            assert_eq!(
+                ai_headers(JWT, &id, raw, fixed_nonce()),
+                canonical_sand,
+                "{raw:?} 该和 sand 同形"
+            );
+        }
+        // ide 的版本号要跟着认出来，不能报 CLI 版本却把 `IDE` 原文贴出去。
+        let canonical_ide = ai_headers(JWT, &id, "ide", fixed_nonce());
+        for raw in ["IDE", " Ide ", "ide\r\n"] {
+            let h = ai_headers(JWT, &id, raw, fixed_nonce());
+            assert_eq!(h, canonical_ide, "{raw:?} 该和 ide 同形");
+            assert_eq!(get(&h, "x-cursor-client-version"), IDE_CLIENT_VERSION);
+        }
+        for raw in ["CLI", " cli "] {
+            assert_eq!(
+                get(
+                    &ai_headers(JWT, &id, raw, fixed_nonce()),
+                    "x-cursor-client-type"
+                ),
+                "cli"
+            );
+        }
+    }
+
+    #[test]
+    fn blank_client_type_falls_back_to_the_default_channel() {
+        let id = DeviceIdentity::derived(JWT);
+        let cli = ai_headers(JWT, &id, "cli", fixed_nonce());
+        for raw in ["", "   ", "\n"] {
+            assert_eq!(
+                ai_headers(JWT, &id, raw, fixed_nonce()),
+                cli,
+                "{raw:?} 该落回缺省通道"
+            );
+        }
+        assert_eq!(
+            client_version_for("  "),
+            CLI_CLIENT_VERSION,
+            "空白值不许报出空版本号"
+        );
+    }
+
+    #[test]
+    fn unknown_client_type_keeps_its_label_but_reports_cli_version() {
+        let h = ai_headers(
+            JWT,
+            &DeviceIdentity::derived(JWT),
+            " Intern ",
+            fixed_nonce(),
+        );
+        // 标签只是额度通道标记，未知值照归一化后的样子贴出去；版本号仍跟 CLI 形态配套。
+        assert_eq!(get(&h, "x-cursor-client-type"), "intern");
+        assert_eq!(get(&h, "x-cursor-client-version"), CLI_CLIENT_VERSION);
     }
 
     #[test]
