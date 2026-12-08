@@ -42,6 +42,7 @@ const EMPTY_REPLY_BACKOFF: Duration = Duration::from_millis(300);
 const EMPTY_REPLY_RETRY_AFTER_MS: i64 = 10_000;
 
 pub struct KiroUpstream {
+    #[allow(dead_code)]
     client: reqwest::Client,
     endpoint: String,
     idle_timeout: Duration,
@@ -200,8 +201,7 @@ impl KiroUpstream {
                 format!("请求体无法序列化：{e}"),
             )
         })?;
-        let mut req = self
-            .client
+        let mut req = crate::outbound::http_client()
             .post(&self.endpoint)
             .timeout(self.max_turn)
             .body(payload);
@@ -379,14 +379,28 @@ pub fn build_body_at(
     profile_arn: Option<&str>,
     now: time::OffsetDateTime,
 ) -> (Value, HashMap<String, String>) {
-    // 末尾的 assistant 是 prefill。Kiro 不收，截到最后一条 user / tool。
-    let mut messages = merge_adjacent(&request.messages);
+    let mut system = String::new();
+    let mut raw_non_system = Vec::with_capacity(request.messages.len());
+    for m in &request.messages {
+        if m.role == Role::System {
+            let trimmed = m.text.trim();
+            if !trimmed.is_empty() {
+                if !system.is_empty() {
+                    system.push('\n');
+                }
+                system.push_str(trimmed);
+            }
+        } else {
+            raw_non_system.push(m.clone());
+        }
+    }
+    // 先抽离所有 System 消息再合并相邻同角色消息，防止对话中途插入 System 提醒导致相邻两条 User 消息无法合并。
+    let mut messages = merge_adjacent(&raw_non_system);
     while messages.last().is_some_and(|m| m.role == Role::Assistant) {
         messages.pop();
     }
     let mut history: Vec<Value> = Vec::new();
     let mut current: Option<Value> = None;
-    let mut system = String::new();
     let mut pending_results: Vec<Value> = Vec::new();
     let mut pending_images: Vec<ImageInput> = Vec::new();
     let mut seen_images: HashSet<String> = HashSet::new();
@@ -1032,42 +1046,18 @@ fn default_schema() -> Value {
     })
 }
 
-/// 历史里的 tool_use 必须有对应结果，否则 Kiro 拒收整段。本轮没声明、但历史用过的工具补一个占位。
-fn reconcile_tools(
-    history: &mut [Value],
-    current: &mut Value,
-    allow_tools: bool,
-    tools: &mut Vec<Value>,
+fn filter_user_tool_results(
+    user_msg: &mut Value,
+    valid_prev_ids: &std::collections::HashSet<String>,
 ) {
-    let mut all_ids = std::collections::HashSet::new();
-    let mut paired = std::collections::HashSet::new();
-    for msg in history.iter() {
-        if let Some(uses) = msg
-            .pointer("/assistantResponseMessage/toolUses")
-            .and_then(Value::as_array)
-        {
-            for use_ in uses {
-                if let Some(id) = use_.get("toolUseId").and_then(Value::as_str) {
-                    all_ids.insert(id.to_string());
-                }
-            }
-        }
-        if let Some(results) = msg
-            .pointer("/userInputMessage/userInputMessageContext/toolResults")
-            .and_then(Value::as_array)
-        {
-            for result in results {
-                if let Some(id) = result.get("toolUseId").and_then(Value::as_str) {
-                    paired.insert(id.to_string());
-                }
-            }
-        }
-    }
-    let existing = current
+    let Some(existing) = user_msg
         .pointer("/userInputMessage/userInputMessageContext/toolResults")
         .and_then(Value::as_array)
         .cloned()
-        .unwrap_or_default();
+    else {
+        return;
+    };
+    let mut seen_in_turn = std::collections::HashSet::new();
     let mut kept = Vec::new();
     for result in existing {
         let id = result
@@ -1075,28 +1065,28 @@ fn reconcile_tools(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        if all_ids.contains(&id) && paired.insert(id) {
+        if !id.is_empty() && valid_prev_ids.contains(&id) && seen_in_turn.insert(id) {
             kept.push(result);
         }
     }
-    if let Some(ctx) = current
+    if let Some(ctx) = user_msg
         .pointer_mut("/userInputMessage/userInputMessageContext")
         .and_then(Value::as_object_mut)
     {
         if kept.is_empty() {
             ctx.remove("toolResults");
             if ctx.is_empty() {
-                current
+                user_msg
                     .pointer_mut("/userInputMessage")
                     .and_then(Value::as_object_mut)
                     .map(|msg| msg.remove("userInputMessageContext"));
             }
-            if current
+            if user_msg
                 .pointer("/userInputMessage/content")
                 .and_then(Value::as_str)
                 == Some("Tool results provided.")
             {
-                if let Some(content) = current.pointer_mut("/userInputMessage/content") {
+                if let Some(content) = user_msg.pointer_mut("/userInputMessage/content") {
                     *content = json!("Continue");
                 }
             }
@@ -1104,24 +1094,94 @@ fn reconcile_tools(
             ctx.insert("toolResults".into(), Value::Array(kept));
         }
     }
-    for msg in history.iter_mut() {
-        let Some(uses) = msg
-            .pointer_mut("/assistantResponseMessage/toolUses")
-            .and_then(Value::as_array_mut)
-        else {
-            continue;
-        };
-        uses.retain(|use_| {
-            use_.get("toolUseId")
+}
+
+fn assistant_tool_use_ids(msg: Option<&Value>) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    if let Some(uses) = msg
+        .and_then(|m| m.pointer("/assistantResponseMessage/toolUses"))
+        .and_then(Value::as_array)
+    {
+        for use_ in uses {
+            if let Some(id) = use_
+                .get("toolUseId")
                 .and_then(Value::as_str)
-                .is_some_and(|id| paired.contains(id))
-        });
-        if uses.is_empty() {
-            msg.pointer_mut("/assistantResponseMessage")
-                .and_then(Value::as_object_mut)
-                .map(|assistant| assistant.remove("toolUses"));
+                .filter(|s| !s.is_empty())
+            {
+                ids.insert(id.to_string());
+            }
         }
     }
+    ids
+}
+
+fn user_tool_result_ids(msg: &Value) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    if let Some(results) = msg
+        .pointer("/userInputMessage/userInputMessageContext/toolResults")
+        .and_then(Value::as_array)
+    {
+        for r in results {
+            if let Some(id) = r
+                .get("toolUseId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                ids.insert(id.to_string());
+            }
+        }
+    }
+    ids
+}
+
+/// 历史里的 tool_use 必须由紧随其后的下一条 user 消息承接结果，孤儿 tool_use 或错位 toolResult 一律剔除；
+/// 本轮没声明、但历史用过的工具自动补一个占位 schema。
+fn reconcile_tools(
+    history: &mut [Value],
+    current: &mut Value,
+    allow_tools: bool,
+    tools: &mut Vec<Value>,
+) {
+    // 1. 每个 assistant 轮的 toolUses 只能与紧随其后的下一条消息（history[i+1] 或 current）配对。
+    let len = history.len();
+    for i in 0..len {
+        let next_ids = if i + 1 < len {
+            user_tool_result_ids(&history[i + 1])
+        } else {
+            user_tool_result_ids(current)
+        };
+        if let Some(uses) = history[i]
+            .pointer_mut("/assistantResponseMessage/toolUses")
+            .and_then(Value::as_array_mut)
+        {
+            uses.retain(|use_| {
+                use_.get("toolUseId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| next_ids.contains(id))
+            });
+            if uses.is_empty() {
+                history[i]
+                    .pointer_mut("/assistantResponseMessage")
+                    .and_then(Value::as_object_mut)
+                    .map(|assistant| assistant.remove("toolUses"));
+            }
+        }
+    }
+
+    // 2. 反向清理 history 中所有 user 轮以及 current 里的孤儿/跨轮 toolResults。
+    for j in 0..len {
+        if history[j].get("userInputMessage").is_some() {
+            let prev_ids = if j > 0 {
+                assistant_tool_use_ids(Some(&history[j - 1]))
+            } else {
+                std::collections::HashSet::new()
+            };
+            filter_user_tool_results(&mut history[j], &prev_ids);
+        }
+    }
+    let last_ids = assistant_tool_use_ids(history.last());
+    filter_user_tool_results(current, &last_ids);
+
     if !allow_tools {
         tools.clear();
         return;

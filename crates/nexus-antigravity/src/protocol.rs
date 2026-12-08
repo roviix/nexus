@@ -1579,13 +1579,49 @@ fn is_pure_null_branch(branch: &Value) -> bool {
         && !map.contains_key("const")
 }
 
-fn clean_schema_node(value: &mut Value, depth: usize) {
-    if depth > 12 {
-        return;
+fn schema_child_is_nullable(child: &Value) -> bool {
+    let Some(map) = child.as_object() else {
+        return false;
+    };
+    if let Some(Value::Array(arr)) = map.get("type") {
+        if arr
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|t| t.eq_ignore_ascii_case("null"))
+        {
+            return true;
+        }
     }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(Value::Array(branches)) = map.get(key) {
+            if branches.iter().any(is_pure_null_branch) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn clean_schema_node(value: &mut Value, depth: usize) {
     let Value::Object(map) = value else {
         return;
     };
+    if depth > 16 {
+        let is_obj = map.get("type").and_then(Value::as_str) == Some("object")
+            || map.contains_key("properties");
+        let desc = map.remove("description");
+        map.clear();
+        if let Some(d) = desc {
+            map.insert("description".into(), d);
+        }
+        if is_obj {
+            map.insert("type".into(), json!("object"));
+            map.insert("properties".into(), json!({}));
+        } else {
+            map.insert("type".into(), json!("string"));
+        }
+        return;
+    }
 
     absorb_const(map);
     absorb_all_of(map);
@@ -1612,9 +1648,14 @@ fn clean_schema_node(value: &mut Value, depth: usize) {
             *props = json!({});
         }
     }
+    let mut nullable_prop_keys: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     if let Some(Value::Object(props)) = map.get_mut("properties") {
         props.retain(|_, child| child.is_object());
-        for child in props.values_mut() {
+        for (k, child) in props.iter_mut() {
+            if schema_child_is_nullable(child) {
+                nullable_prop_keys.insert(k.clone());
+            }
             clean_schema_node(child, depth + 1);
         }
     }
@@ -1625,8 +1666,9 @@ fn clean_schema_node(value: &mut Value, depth: usize) {
     if let Some(keys) = property_keys {
         if let Some(Value::Array(required)) = map.get_mut("required") {
             required.retain(|item| {
-                item.as_str()
-                    .is_some_and(|key| keys.iter().any(|name| name == key))
+                item.as_str().is_some_and(|key| {
+                    keys.iter().any(|name| name == key) && !nullable_prop_keys.contains(key)
+                })
             });
         }
         if map

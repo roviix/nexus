@@ -88,6 +88,8 @@ pub struct Imported {
     pub refresh_token: Option<String>,
     pub client_id: Option<String>,
     pub client_secret: Option<String>,
+    pub client_id_hash: Option<String>,
+    pub region: Option<String>,
     pub profile_arn: Option<String>,
     pub auth_method: Option<String>,
     pub expires_at: Option<String>,
@@ -215,13 +217,25 @@ fn entries_from_value(v: serde_json::Value) -> Vec<Imported> {
     }
 }
 
-/// 导出里混着别的平台时整条跳过。没有 platform / type 就当 Kiro。
+/// 导出里混着别的平台时整条跳过。没有 platform / 平台型 type 就当 Kiro。
 fn rejected_platform(v: &serde_json::Value) -> bool {
-    let Some(platform) = pick_str(v, &["platform", "type"]).map(|s| s.to_ascii_lowercase()) else {
+    if let Some(platform) = pick_str(v, &["platform"]).map(|s| s.to_ascii_lowercase()) {
+        return !matches!(
+            platform.as_str(),
+            "kiro" | "amazon-q" | "amazonq" | "codewhisperer" | "aws"
+        );
+    }
+    let Some(kind) = pick_str(v, &["type"]).map(|s| s.to_ascii_lowercase()) else {
         return false;
     };
+    if matches!(
+        kind.as_str(),
+        "oauth" | "token" | "apikey" | "api_key" | "social" | "idc" | "builder-id"
+    ) {
+        return false;
+    }
     !matches!(
-        platform.as_str(),
+        kind.as_str(),
         "kiro" | "amazon-q" | "amazonq" | "codewhisperer" | "aws"
     )
 }
@@ -266,6 +280,12 @@ fn fill_imported(into: &mut Imported, from: Imported) {
     if into.client_secret.is_none() {
         into.client_secret = from.client_secret;
     }
+    if into.client_id_hash.is_none() {
+        into.client_id_hash = from.client_id_hash;
+    }
+    if into.region.is_none() {
+        into.region = from.region;
+    }
     if into.profile_arn.is_none() {
         into.profile_arn = from.profile_arn;
     }
@@ -293,9 +313,11 @@ fn tokens_from_obj(obj: &serde_json::Value) -> Imported {
         refresh_token: pick_str(obj, &["refreshToken", "refresh_token"]),
         client_id: pick_str(obj, &["clientId", "client_id"]),
         client_secret: pick_str(obj, &["clientSecret", "client_secret"]),
+        client_id_hash: pick_str(obj, &["clientIdHash", "client_id_hash"]),
+        region: pick_str(obj, &["region", "idcRegion", "idc_region", "sso_region"]),
         profile_arn: pick_str(obj, &["profileArn", "profile_arn"]),
         auth_method,
-        expires_at: pick_str(obj, &["expiresAt", "expires_at"]),
+        expires_at: pick_str(obj, &["expiresAt", "expires_at", "expired"]),
         note: pick_str(obj, &["notes", "note", "name"]),
     }
 }
@@ -949,6 +971,7 @@ impl KiroService {
                 refresh.expose(),
                 tokens.client_id.as_ref().map(|s| s.expose()),
                 tokens.client_secret.as_ref().map(|s| s.expose()),
+                tokens.region.as_ref().map(|s| s.expose()),
             )
             .await;
         match refreshed {
@@ -956,6 +979,7 @@ impl KiroService {
                 fresh.refresh_token = fresh.refresh_token.or(Some(refresh));
                 fresh.client_id = fresh.client_id.or_else(|| tokens.client_id.take());
                 fresh.client_secret = fresh.client_secret.or_else(|| tokens.client_secret.take());
+                fresh.region = fresh.region.or_else(|| tokens.region.take());
                 *tokens = fresh;
                 true
             }
@@ -1151,6 +1175,7 @@ impl KiroService {
                 refresh_token: refresh.clone().map(Secret::new),
                 client_id: imported.client_id.clone().map(Secret::new),
                 client_secret: imported.client_secret.clone().map(Secret::new),
+                region: imported.region.clone().map(Secret::new),
             },
             (None, Some(refresh)) => {
                 let mut fresh = self
@@ -1158,6 +1183,7 @@ impl KiroService {
                         refresh,
                         imported.client_id.as_deref(),
                         imported.client_secret.as_deref(),
+                        imported.region.as_deref(),
                     )
                     .await?;
                 if fresh.refresh_token.is_none() {
@@ -1168,6 +1194,9 @@ impl KiroService {
                 }
                 if fresh.client_secret.is_none() {
                     fresh.client_secret = imported.client_secret.clone().map(Secret::new);
+                }
+                if fresh.region.is_none() {
+                    fresh.region = imported.region.clone().map(Secret::new);
                 }
                 fresh
             }
@@ -1194,23 +1223,30 @@ impl KiroService {
         refresh: &str,
         client_id: Option<&str>,
         client_secret: Option<&str>,
+        region: Option<&str>,
     ) -> Result<TokenSet> {
         let tokens = self.token_client();
         match (client_id, client_secret) {
             (Some(cid), Some(csec)) if !cid.is_empty() && !csec.is_empty() => {
-                tokens.refresh_oidc(cid, csec, refresh).await
+                tokens
+                    .refresh_oidc_in_region(cid, csec, refresh, region)
+                    .await
             }
             _ => tokens.refresh_social(refresh).await,
         }
     }
 
     /// 从本机 Kiro IDE 登录态导入（默认 `~/.aws/sso/cache/kiro-auth-token.json`）。
+    /// 若文件中仅含 `clientIdHash`（AWS Builder ID / IAM Identity Center 拆分存储），
+    /// 自动读取同目录下的 `{clientIdHash}.json` 合并 `clientId`、`clientSecret` 与 `region`。
     pub async fn import_kiro_cli(&self, path: &Path) -> Result<Upserted> {
         let raw = std::fs::read_to_string(path).map_err(|e| {
             AppError::new(ErrorCode::Io, format!("读不到 {}：{e}", path.display()))
                 .with_hint("先在 Kiro IDE 登录一次，或用「授权登录」。")
         })?;
-        self.import_text(&raw, Some("来自本机 Kiro")).await
+        let merged = enrich_kiro_cli_json(&raw, path.parent());
+        self.import_text(merged.as_deref().unwrap_or(&raw), Some("来自本机 Kiro"))
+            .await
     }
 
     /// 将指定账号的最新有效凭证写入本机 Kiro IDE 客户端配置文件（`~/.aws/sso/cache/kiro-auth-token.json`）。
@@ -1506,11 +1542,17 @@ impl KiroService {
         })?;
         let client_id = self.repo.secret(id, KiroSecret::ClientId)?;
         let client_secret = self.repo.secret(id, KiroSecret::ClientSecret)?;
+        let region = self.repo.secret(id, KiroSecret::Region)?;
         let tokens = self.token_client();
         let result = match (client_id.as_ref(), client_secret.as_ref()) {
             (Some(cid), Some(csec)) => {
                 tokens
-                    .refresh_oidc(cid.expose(), csec.expose(), refresh.expose())
+                    .refresh_oidc_in_region(
+                        cid.expose(),
+                        csec.expose(),
+                        refresh.expose(),
+                        region.as_ref().map(|r| r.expose()),
+                    )
                     .await
             }
             _ => tokens.refresh_social(refresh.expose()).await,
@@ -1525,6 +1567,9 @@ impl KiroService {
                 }
                 if fresh.client_secret.is_none() {
                     fresh.client_secret = client_secret;
+                }
+                if fresh.region.is_none() {
+                    fresh.region = region;
                 }
                 self.repo.store_tokens(id, &fresh)?;
                 let identity = identity_from_tokens(&fresh, None);
@@ -1587,6 +1632,60 @@ impl KiroService {
             }
         }
     }
+}
+
+fn enrich_kiro_cli_json(raw: &str, parent: Option<&Path>) -> Option<String> {
+    let dir = parent?;
+    let mut obj = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let map = obj.as_object_mut()?;
+    let has_cid = map
+        .get("clientId")
+        .or_else(|| map.get("client_id"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_csec = map
+        .get("clientSecret")
+        .or_else(|| map.get("client_secret"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_cid && has_csec {
+        return None;
+    }
+    let hash = map
+        .get("clientIdHash")
+        .or_else(|| map.get("client_id_hash"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })?
+        .to_string();
+    let sibling_path = dir.join(format!("{hash}.json"));
+    let sibling_raw = std::fs::read_to_string(sibling_path).ok()?;
+    let sibling = serde_json::from_str::<serde_json::Value>(&sibling_raw).ok()?;
+    if !has_cid {
+        if let Some(cid) = pick_str(&sibling, &["clientId", "client_id"]) {
+            map.insert("clientId".into(), serde_json::Value::String(cid));
+        }
+    }
+    if !has_csec {
+        if let Some(csec) = pick_str(&sibling, &["clientSecret", "client_secret"]) {
+            map.insert("clientSecret".into(), serde_json::Value::String(csec));
+        }
+    }
+    if map
+        .get("region")
+        .and_then(|v| v.as_str())
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        if let Some(reg) = pick_str(&sibling, &["region", "idcRegion", "sso_region"]) {
+            map.insert("region".into(), serde_json::Value::String(reg));
+        }
+    }
+    serde_json::to_string(&obj).ok()
 }
 
 pub fn is_kiro_running() -> bool {
@@ -1699,6 +1798,7 @@ mod tests {
             refresh_token: Some(Secret::new(refresh)),
             client_id: None,
             client_secret: None,
+            region: None,
             expires_at: Some(OffsetDateTime::from_unix_timestamp(4_000_000_000).unwrap()),
         };
         let canonical = service
@@ -1788,5 +1888,24 @@ mod tests {
         );
         service.set_proxy(None);
         assert!(service.proxy_url.read().unwrap().is_none());
+    }
+
+    #[test]
+    fn enrich_kiro_cli_json_loads_sibling_client_id_hash_and_region() {
+        let dir = std::env::temp_dir().join(format!("nexus_kiro_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sibling = dir.join("abc123hash.json");
+        std::fs::write(
+            &sibling,
+            r#"{"clientId":"sso-cid","clientSecret":"sso-csec","region":"eu-central-1"}"#,
+        )
+        .unwrap();
+        let raw = r#"{"accessToken":"at_abcdefghijklmnopqrst","refreshToken":"rt_abcdefghijklmnopqrst","clientIdHash":"abc123hash","authMethod":"IdC"}"#;
+        let merged = enrich_kiro_cli_json(raw, Some(&dir)).unwrap();
+        let parsed = parse_import_text(&merged).unwrap();
+        assert_eq!(parsed.client_id.as_deref(), Some("sso-cid"));
+        assert_eq!(parsed.client_secret.as_deref(), Some("sso-csec"));
+        assert_eq!(parsed.region.as_deref(), Some("eu-central-1"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

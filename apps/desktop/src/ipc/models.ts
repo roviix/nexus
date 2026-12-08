@@ -14,9 +14,16 @@ export type ModelVendor =
   | "moonshot"
   | "zhipu"
   | "bytedance"
+  | "tencent"
+  | "github"
+  | "trae"
+  | "tabbit"
+  | "aws"
   | "alibaba"
   | "deepseek"
   | "minimax"
+  | "stepfun"
+  | "meituan"
   | "other"
   | (string & {});
 

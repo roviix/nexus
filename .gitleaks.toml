@@ -40,6 +40,7 @@ regexes = [
   '''rt-[a-z0-9]+-0123456789abcdef''',
   # bundle.rs 单测里的合成供应商 API Key 占位（固定顺排数字，非真实密钥）。
   '''sk-ds-1234567890''',
+  '''1234567890abcdef\.secretpart987654''',
 ]
 
 [[allowlists]]
@@ -47,4 +48,11 @@ description = "设置项的键名，不是密钥。`nexus.sand.*` 是本地设�
 regexTarget = "match"
 regexes = [
   '''nexus\.sand\.[A-Za-z0-9]+''',
+]
+
+[[allowlists]]
+description = "豆包工作公开模型路由键（结构体字段名为 upstream_key，并非密钥）。"
+regexTarget = "match"
+regexes = [
+  '''person-(glm|kimi)-[a-z0-9-]+''',
 ]

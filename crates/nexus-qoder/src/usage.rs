@@ -56,6 +56,57 @@ pub async fn fetch(
     backend: QoderBackend,
     job_token: &str,
 ) -> Result<QoderUsage, UsageError> {
+    if backend == QoderBackend::Qwenwork {
+        let ctx = get_json(http, &protocol::user_info_url(backend), job_token).await?;
+        let data = ctx.get("data").filter(|d| d.is_object()).unwrap_or(&ctx);
+        let plan_name = data
+            .pointer("/plan/name")
+            .and_then(Value::as_str)
+            .unwrap_or("千问办公")
+            .to_string();
+        let quota = data.get("quota");
+        let total = quota.and_then(|q| q.get("total")).and_then(Value::as_f64);
+        let used = quota.and_then(|q| q.get("used")).and_then(Value::as_f64);
+        let rem = quota
+            .and_then(|q| q.get("remaining"))
+            .and_then(Value::as_f64);
+        let exceeded = quota
+            .and_then(|q| q.get("exceeded"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let pct = match (used, total) {
+            (Some(u), Some(t)) if t > 0.0 => Some(((u / t) * 100.0).clamp(0.0, 100.0)),
+            _ if exceeded => Some(100.0),
+            _ => None,
+        };
+        let mut buckets = Vec::new();
+        if total.is_some() || rem.is_some() {
+            buckets.push(QoderBucket {
+                id: "plan".into(),
+                label: "套餐额度".into(),
+                used,
+                total,
+                remaining: rem,
+                percent: pct,
+                unit: Some("积分".into()),
+            });
+        }
+        return Ok(QoderUsage {
+            plan: plan_name,
+            user_type: Some("qwenwork".into()),
+            percent: pct,
+            exceeded,
+            unlimited: false,
+            reset_at: data
+                .pointer("/plan/next_refresh")
+                .or_else(|| data.pointer("/plan/next_due"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            unit: Some("积分".into()),
+            buckets,
+            checked_at: now_iso(),
+        });
+    }
     let quota = get_json(http, &protocol::quota_url(backend), job_token).await;
     let status = get_json(http, &protocol::user_status_url(backend), job_token).await;
     let quota_v = quota.as_ref().ok().cloned();

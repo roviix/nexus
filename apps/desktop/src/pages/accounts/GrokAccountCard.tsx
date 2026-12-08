@@ -6,7 +6,15 @@ import { VendorLogo } from "../../relay/VendorLogo";
 import { grokTier, tierClass } from "../../ui/tier";
 import { DeviceCard, deviceIsApiKey, pct100, windowLabel, type DeviceCardBase } from "./DeviceListParts";
 
-export function GrokAccountCard({ prefix, ...base }: DeviceCardBase & { prefix: string }) {
+export function GrokAccountCard({
+  prefix,
+  isClientActive,
+  ...base
+}: DeviceCardBase & {
+  prefix: string;
+  /** 本机 Grok Build CLI（`~/.grok/auth.json`）此刻登着的就是这个号。 */
+  isClientActive?: boolean;
+}) {
   const a = base.account;
   const isApiKey = deviceIsApiKey(a);
   const quota = a.usage ?? null;
@@ -35,6 +43,18 @@ export function GrokAccountCard({ prefix, ...base }: DeviceCardBase & { prefix: 
     </>
   ) : undefined;
 
+  const tag =
+    isClientActive || (!isApiKey && a.mediaEligible) ? (
+      <>
+        {isClientActive ? (
+          <span className="pill pill-quiet" title="本机 Grok Build CLI 此刻登着这个号">
+            CLI 在用
+          </span>
+        ) : null}
+        {!isApiKey && a.mediaEligible ? <span className="pill pill-quiet">生图</span> : null}
+      </>
+    ) : undefined;
+
   return (
     <DeviceCard
       {...base}
@@ -42,7 +62,7 @@ export function GrokAccountCard({ prefix, ...base }: DeviceCardBase & { prefix: 
       logo={<VendorLogo vendor="xai" size={14} />}
       plan={plan}
       planClass={planClass}
-      tag={!isApiKey && a.mediaEligible ? <span className="pill pill-quiet">生图</span> : undefined}
+      tag={tag}
       rows={pct != null ? [{ key: "credit", label, hint: `${label}已用 ${pct}%`, percent: pct, resetAt }] : undefined}
       kv={kv}
       worst={pct}

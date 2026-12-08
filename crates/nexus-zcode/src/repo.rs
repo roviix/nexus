@@ -1,7 +1,7 @@
 //! ZCode 账号仓库：`zcode_accounts` 表存元信息，凭证交给 `SecretStore`。
 
 use crate::import::ImportedAccount;
-use crate::model::{ZcodeAccount, ZcodePlan, ZcodeProvider, ZcodeStatus};
+use crate::model::{ZcodeAccount, ZcodePlan, ZcodeProvider, ZcodeStatus, ZcodeUsage};
 use nexus_core::{now_iso, AppError, ErrorCode, Result, Secret, ZcodeAccountId};
 use nexus_store::keys::{zcode_secret, ZcodeSecret};
 use nexus_store::{Db, SecretStore};
@@ -21,6 +21,16 @@ pub struct Upserted {
 
 /// API key 的前 8 位。给人在列表里认哪张是哪张，不足以复原这把 key。
 fn hint_of(api_key: &str) -> Option<String> {
+    if let Some(rest) = api_key.strip_prefix("pat4:") {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(rest) {
+            if let Some(kid) = v.get("apiKeyId").and_then(serde_json::Value::as_str) {
+                if kid.len() >= 8 {
+                    return Some(format!("{}…", &kid[..8]));
+                }
+            }
+        }
+        return Some("短效令…".into());
+    }
     let id = api_key.split('.').next().unwrap_or_default();
     (id.len() >= 8).then(|| format!("{}…", &id[..8]))
 }
@@ -230,6 +240,21 @@ impl ZcodeAccounts {
         Ok(())
     }
 
+    pub fn save_usage(&self, id: &ZcodeAccountId, usage: &ZcodeUsage) -> Result<()> {
+        let json = serde_json::to_string(usage)
+            .map_err(|e| AppError::internal(format!("ZCode 用量快照序列化失败：{e}")))?;
+        let now = now_iso();
+        self.db.with(|c| {
+            c.execute(
+                "UPDATE zcode_accounts SET
+                   usage_json = ?2, last_checked_at = ?3, last_error = NULL, status = 'active', updated_at = ?3
+                 WHERE id = ?1",
+                rusqlite::params![id.as_str(), json, now],
+            )
+        })?;
+        Ok(())
+    }
+
     fn find(&self, id: &ZcodeAccountId) -> Result<Option<ZcodeAccount>> {
         self.db.with(|c| {
             c.query_row(
@@ -244,7 +269,7 @@ impl ZcodeAccounts {
 }
 
 const SELECT: &str = "SELECT id, account_ref, provider, plan, family, email, status, enabled,
-        note, key_hint, has_api_key, has_jwt, last_checked_at, last_error, created_at, updated_at
+        note, key_hint, has_api_key, has_jwt, last_checked_at, last_error, created_at, updated_at, usage_json
  FROM zcode_accounts";
 
 fn row_to_account(row: &Row<'_>) -> rusqlite::Result<ZcodeAccount> {
@@ -269,6 +294,10 @@ fn row_to_account(row: &Row<'_>) -> rusqlite::Result<ZcodeAccount> {
         key_hint: row.get(9)?,
         has_api_key: row.get::<_, i64>(10)? != 0,
         has_jwt: row.get::<_, i64>(11)? != 0,
+        usage: row
+            .get::<_, Option<String>>(16)?
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<ZcodeUsage>(s).ok()),
         last_checked_at: row.get(12)?,
         last_error: row.get(13)?,
         created_at: row.get(14)?,

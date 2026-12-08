@@ -10,28 +10,49 @@
 //! 换上自己的 id / 名字 / 前缀，号队换成 [`channel_lane`]，门禁套一层 [`MemberGate`]。
 
 use crate::antigravity::AntigravityUpstream;
+use crate::catpaw::CatpawUpstream;
 use crate::channel::{
-    Capability, Channel, ChannelGate, ANTIGRAVITY, CHATGPT, CLAUDE, GEMINI_WEB, GROK, KIRO, QODER,
-    ZCODE,
+    Capability, Channel, ChannelGate, ANTIGRAVITY, CATPAW, CHATGPT, CLAUDE, COPILOT, DOUBAO,
+    GEMINI_WEB, GROK, KIMI_WORK, KIRO, MINIMAX_CODE, QODER, QUICK, STEPCODE, TABBIT, TRAE,
+    WORKBUDDY, ZCODE,
 };
 use crate::claude::{ClaudeRouting, ClaudeUpstream};
 use crate::codex::{CodexConfig, CodexUpstream};
+use crate::copilot::CopilotUpstream;
+use crate::doubao::DoubaoUpstream;
 use crate::gemini_web::GeminiWebUpstream;
 use crate::grok::GrokUpstream;
+use crate::kimi_work::KimiWorkUpstream;
 use crate::kiro::KiroUpstream;
 use crate::lane::{
     chatgpt_quota_hint, BoxFuture, ChannelMembers, Lane, PlatformAccount, QuotaHint, RelayLane,
     Roster, SubscriptionAccounts, SubscriptionCandidate, SubscriptionSource,
 };
+use crate::minimax::MinimaxUpstream;
 use crate::qoder::{QoderRouting, QoderUpstream};
+use crate::quick::QuickUpstream;
+use crate::stepcode::StepcodeUpstream;
+use crate::tabbit::TabbitUpstream;
+use crate::trae::TraeUpstream;
+use crate::workbuddy::WorkbuddyUpstream;
 use crate::zcode::{ZcodeRoute, ZcodeRouting, ZcodeUpstream};
 use nexus_antigravity::AntigravityService;
+use nexus_catpaw::CatpawService;
 use nexus_chatgpt::ChatGptService;
 use nexus_claude::ClaudeService;
+use nexus_copilot::{CopilotService, CopilotStatus};
+use nexus_doubao::DoubaoService;
 use nexus_gemini_web::GeminiWebService;
 use nexus_grok::GrokService;
+use nexus_kimi_work::KimiWorkService;
 use nexus_kiro::KiroService;
+use nexus_minimax::MinimaxService;
 use nexus_qoder::QoderService;
+use nexus_quick::{QuickService, QuickStatus};
+use nexus_stepcode::StepcodeService;
+use nexus_tabbit::{TabbitService, TabbitStatus};
+use nexus_trae::{TraeService, TraeStatus};
+use nexus_workbuddy::WorkbuddyService;
 use nexus_zcode::ZcodeService;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -73,17 +94,67 @@ impl crate::channel::ImageCapableAccounts for nexus_accounts::AccountsService {
 
 // ---------- ChatGPT ----------
 
+fn short_disambiguator(raw: &str) -> String {
+    let chars: Vec<char> = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if chars.len() <= 6 {
+        chars.into_iter().collect()
+    } else {
+        chars[chars.len() - 6..].iter().collect()
+    }
+}
+
+pub(crate) fn chatgpt_candidate_label(
+    acct: &nexus_chatgpt::ChatGptAccount,
+    all: &[nexus_chatgpt::ChatGptAccount],
+) -> String {
+    let base = acct.label();
+    let dup = all
+        .iter()
+        .filter(|other| other.label().eq_ignore_ascii_case(&base))
+        .count()
+        > 1;
+    if dup {
+        format!("{base}#{}", short_disambiguator(&acct.account_ref))
+    } else {
+        base
+    }
+}
+
+pub(crate) fn claude_candidate_label(
+    acct: &nexus_claude::ClaudeAccount,
+    all: &[nexus_claude::ClaudeAccount],
+) -> String {
+    let base = acct.label.clone();
+    let dup = all
+        .iter()
+        .filter(|other| other.label.eq_ignore_ascii_case(&base))
+        .count()
+        > 1;
+    if dup {
+        format!(
+            "{base}#{}-{}",
+            acct.auth_mode.as_str(),
+            short_disambiguator(&acct.account_ref)
+        )
+    } else {
+        base
+    }
+}
+
 impl SubscriptionAccounts for ChatGptService {
     fn channel(&self) -> &'static str {
         CHATGPT
     }
 
     fn accounts(&self) -> Vec<PlatformAccount> {
-        self.list()
-            .unwrap_or_default()
-            .into_iter()
+        let all = self.list().unwrap_or_default();
+        all.iter()
             .map(|a| PlatformAccount {
-                label: a.label(),
+                label: chatgpt_candidate_label(a, &all),
                 enabled: a.enabled,
                 id: a.id.as_str().to_string(),
             })
@@ -98,6 +169,7 @@ impl SubscriptionAccounts for ChatGptService {
                 return Vec::new();
             }
         };
+        let all = list.clone();
         let mut active: Vec<_> = list
             .into_iter()
             .filter(|a| {
@@ -112,7 +184,7 @@ impl SubscriptionAccounts for ChatGptService {
         active
             .into_iter()
             .map(|a| SubscriptionCandidate {
-                label: a.label(),
+                label: chatgpt_candidate_label(&a, &all),
                 quota: chatgpt_quota_hint(a.usage.as_ref()),
                 id: a.id.as_str().to_string(),
             })
@@ -341,7 +413,7 @@ pub fn grok_channel(lane: Arc<dyn Lane>, accounts: Arc<GrokService>) -> Channel 
     Channel {
         id: GROK,
         platform: GROK,
-        label: "Grok Build",
+        label: "Grok Build CLI",
         vendor: "xai",
         prefixes: nexus_grok::protocol::ROUTE_PREFIXES,
         lane,
@@ -483,10 +555,28 @@ impl SubscriptionAccounts for ZcodeService {
                     // 号照样留在列表里（用户能看见、能删），只是不当候选。
                     && a.plan == nexus_zcode::ZcodePlan::CodingPlan
             })
-            .map(|a| SubscriptionCandidate {
-                label: a.label(),
-                quota: QuotaHint::default(),
-                id: a.id.as_str().to_string(),
+            .map(|a| {
+                let quota = a
+                    .usage
+                    .as_ref()
+                    .map(|u| {
+                        let worst = u
+                            .windows
+                            .iter()
+                            .map(|w| w.used_percent)
+                            .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |m| m.max(v))));
+                        QuotaHint {
+                            percent_used: worst,
+                            exhausted: u.windows.iter().any(|w| w.used_percent >= 100.0),
+                            third_party_included: None,
+                        }
+                    })
+                    .unwrap_or_default();
+                SubscriptionCandidate {
+                    label: a.label(),
+                    quota,
+                    id: a.id.as_str().to_string(),
+                }
             })
             .collect()
     }
@@ -520,6 +610,10 @@ impl ZcodeRouting for ZcodeService {
             provider: hit.provider,
             plan: hit.plan,
         })
+    }
+
+    fn invalidate(&self, label: &str) {
+        self.invalidate_pat4_by_label(label);
     }
 }
 
@@ -586,11 +680,24 @@ impl SubscriptionAccounts for QoderService {
             }
         };
         list.into_iter()
-            .filter(|a| a.enabled && a.has_credential())
-            .map(|a| SubscriptionCandidate {
-                label: a.label(),
-                quota: QuotaHint::default(),
-                id: a.id.as_str().to_string(),
+            .filter(|a| {
+                a.enabled && a.status == nexus_qoder::QoderStatus::Active && a.has_credential()
+            })
+            .map(|a| {
+                let quota = a
+                    .usage
+                    .as_ref()
+                    .map(|u| QuotaHint {
+                        percent_used: u.percent,
+                        exhausted: u.exceeded || u.percent.is_some_and(|p| p >= 100.0),
+                        third_party_included: None,
+                    })
+                    .unwrap_or_default();
+                SubscriptionCandidate {
+                    label: a.label(),
+                    quota,
+                    id: a.id.as_str().to_string(),
+                }
             })
             .collect()
     }
@@ -680,11 +787,10 @@ impl SubscriptionAccounts for ClaudeService {
     }
 
     fn accounts(&self) -> Vec<PlatformAccount> {
-        self.list()
-            .unwrap_or_default()
-            .into_iter()
+        let all = self.list().unwrap_or_default();
+        all.iter()
             .map(|a| PlatformAccount {
-                label: a.label.clone(),
+                label: claude_candidate_label(a, &all),
                 enabled: a.enabled,
                 id: a.id.as_str().to_string(),
             })
@@ -699,6 +805,7 @@ impl SubscriptionAccounts for ClaudeService {
                 return Vec::new();
             }
         };
+        let all = list.clone();
         list.into_iter()
             .filter(|a| {
                 a.enabled
@@ -712,7 +819,7 @@ impl SubscriptionAccounts for ClaudeService {
                     third_party_included: None,
                 });
                 SubscriptionCandidate {
-                    label: a.label.clone(),
+                    label: claude_candidate_label(&a, &all),
                     quota: quota.unwrap_or_default(),
                     id: a.id.as_str().to_string(),
                 }
@@ -740,14 +847,15 @@ impl SubscriptionAccounts for ClaudeService {
 
 impl ClaudeRouting for ClaudeService {
     fn route(&self, label: &str) -> Option<(nexus_claude::ClaudeAuthMode, String)> {
-        ClaudeService::route_of_label(self, label).or_else(|| {
-            let hit = self
-                .list()
-                .ok()?
-                .into_iter()
-                .find(|a| a.label.eq_ignore_ascii_case(label))?;
-            ClaudeService::route_of_label(self, &hit.label)
-        })
+        if let Some(r) = ClaudeService::route_of_label(self, label) {
+            return Some(r);
+        }
+        let all = self.list().ok()?;
+        let hit = all.iter().find(|a| {
+            claude_candidate_label(a, &all).eq_ignore_ascii_case(label)
+                || a.label.eq_ignore_ascii_case(label)
+        })?;
+        Some((hit.auth_mode, hit.account_ref.clone()))
     }
 }
 
@@ -977,6 +1085,1169 @@ pub fn gemini_web_channel(lane: Arc<dyn Lane>, accounts: Arc<GeminiWebService>) 
         lane,
         upstream: Arc::new(GeminiWebUpstream::new(accounts.clone())),
         gate: Arc::new(GeminiWebGate { accounts }),
+        passthrough: false,
+    }
+}
+
+// ---------- 豆包工作 ----------
+
+impl SubscriptionAccounts for DoubaoService {
+    fn channel(&self) -> &'static str {
+        DOUBAO
+    }
+
+    fn accounts(&self) -> Vec<PlatformAccount> {
+        self.list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| PlatformAccount {
+                label: a.label,
+                enabled: a.enabled,
+                id: a.id.as_str().to_string(),
+            })
+            .collect()
+    }
+
+    fn candidates(&self) -> Vec<SubscriptionCandidate> {
+        let list = match self.list() {
+            Ok(l) => l,
+            Err(err) => {
+                tracing::warn!(%err, "读豆包工作账号列表失败");
+                return Vec::new();
+            }
+        };
+        list.into_iter()
+            .filter(|a| a.usable())
+            .map(|a| {
+                let quota = a
+                    .usage
+                    .as_ref()
+                    .map(|u| QuotaHint {
+                        percent_used: (u.total > 0.0).then_some(u.percent),
+                        exhausted: u.total > 0.0 && (u.percent >= 100.0 || u.remaining <= 0.0),
+                        third_party_included: None,
+                    })
+                    .unwrap_or_default();
+                SubscriptionCandidate {
+                    label: a.label,
+                    quota,
+                    id: a.id.as_str().to_string(),
+                }
+            })
+            .collect()
+    }
+
+    fn access_token<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> BoxFuture<'a, nexus_core::Result<nexus_core::Secret>> {
+        Box::pin(async move { self.cookie(id) })
+    }
+
+    fn token_expiry(&self, _access_token: &str) -> Option<SystemTime> {
+        None
+    }
+}
+
+pub struct DoubaoGate {
+    pub accounts: Arc<DoubaoService>,
+}
+
+impl ChannelGate for DoubaoGate {
+    fn ready(&self) -> bool {
+        channel_ready(self.accounts.as_ref())
+    }
+
+    fn owns(&self, cap: Capability, base_model: &str) -> bool {
+        match cap {
+            Capability::Chat => nexus_doubao::owns_model(base_model),
+            Capability::Image | Capability::Video => false,
+        }
+    }
+
+    fn models(&self, cap: Capability) -> Vec<String> {
+        match cap {
+            Capability::Chat => nexus_doubao::catalog_ids(),
+            Capability::Image | Capability::Video => Vec::new(),
+        }
+    }
+}
+
+pub fn doubao_channel(lane: Arc<dyn Lane>, accounts: Arc<DoubaoService>) -> Channel {
+    Channel {
+        id: DOUBAO,
+        platform: DOUBAO,
+        label: "豆包工作",
+        vendor: "bytedance",
+        prefixes: nexus_doubao::ROUTE_PREFIXES,
+        lane,
+        upstream: Arc::new(DoubaoUpstream::new(accounts.clone())),
+        gate: Arc::new(DoubaoGate { accounts }),
+        passthrough: false,
+    }
+}
+
+// ---------- WorkBuddy ----------
+
+impl SubscriptionAccounts for WorkbuddyService {
+    fn channel(&self) -> &'static str {
+        WORKBUDDY
+    }
+
+    fn accounts(&self) -> Vec<PlatformAccount> {
+        self.list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| PlatformAccount {
+                label: a.label,
+                enabled: a.enabled,
+                id: a.id.as_str().to_string(),
+            })
+            .collect()
+    }
+
+    fn candidates(&self) -> Vec<SubscriptionCandidate> {
+        let list = match self.list() {
+            Ok(l) => l,
+            Err(err) => {
+                tracing::warn!(%err, "读 WorkBuddy 账号列表失败");
+                return Vec::new();
+            }
+        };
+        list.into_iter()
+            .filter(|a| a.usable())
+            .map(|a| {
+                let quota =
+                    a.usage
+                        .as_ref()
+                        .map(|u| {
+                            let pct = u.total.filter(|&t| t > 0.0).map(|t| {
+                                ((t - u.remaining).max(0.0) / t * 100.0).clamp(0.0, 100.0)
+                            });
+                            QuotaHint {
+                                percent_used: pct,
+                                exhausted: u.total.is_some_and(|t| t > 0.0) && u.remaining <= 0.0,
+                                third_party_included: None,
+                            }
+                        })
+                        .unwrap_or_default();
+                SubscriptionCandidate {
+                    label: a.label,
+                    quota,
+                    id: a.id.as_str().to_string(),
+                }
+            })
+            .collect()
+    }
+
+    fn access_token<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> BoxFuture<'a, nexus_core::Result<nexus_core::Secret>> {
+        Box::pin(async move { self.access_token(id).await })
+    }
+
+    fn token_expiry(&self, _access_token: &str) -> Option<SystemTime> {
+        None
+    }
+}
+
+pub struct WorkbuddyGate {
+    pub accounts: Arc<WorkbuddyService>,
+}
+
+impl ChannelGate for WorkbuddyGate {
+    fn ready(&self) -> bool {
+        channel_ready(self.accounts.as_ref())
+    }
+
+    fn owns(&self, cap: Capability, base_model: &str) -> bool {
+        match cap {
+            Capability::Chat => {
+                let dynamic = self.accounts.all_known_models();
+                nexus_workbuddy::owns_model(base_model, &dynamic)
+            }
+            Capability::Image | Capability::Video => false,
+        }
+    }
+
+    fn models(&self, cap: Capability) -> Vec<String> {
+        match cap {
+            Capability::Chat => {
+                let list = self.accounts.list().unwrap_or_default();
+                let active: Vec<_> = list.into_iter().filter(|a| a.usable()).collect();
+                if active.is_empty() {
+                    return nexus_workbuddy::catalog_for_backend(
+                        nexus_workbuddy::WorkbuddyBackend::Domestic,
+                    );
+                }
+                let mut out = Vec::new();
+                for acct in &active {
+                    let source = if acct.models.is_empty() {
+                        nexus_workbuddy::catalog_for_backend(acct.backend)
+                    } else {
+                        acct.models.clone()
+                    };
+                    for m in source {
+                        if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&m)) {
+                            out.push(m);
+                        }
+                    }
+                }
+                out
+            }
+            Capability::Image | Capability::Video => Vec::new(),
+        }
+    }
+}
+
+pub fn workbuddy_channel(lane: Arc<dyn Lane>, accounts: Arc<WorkbuddyService>) -> Channel {
+    Channel {
+        id: WORKBUDDY,
+        platform: WORKBUDDY,
+        label: "WorkBuddy",
+        vendor: "other",
+        prefixes: nexus_workbuddy::ROUTE_PREFIXES,
+        lane,
+        upstream: Arc::new(WorkbuddyUpstream::new(accounts.clone())),
+        gate: Arc::new(WorkbuddyGate { accounts }),
+        passthrough: false,
+    }
+}
+
+// ---------- GitHub Copilot ----------
+
+impl SubscriptionAccounts for CopilotService {
+    fn channel(&self) -> &'static str {
+        COPILOT
+    }
+
+    fn accounts(&self) -> Vec<PlatformAccount> {
+        self.list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| PlatformAccount {
+                label: a.label,
+                enabled: a.enabled,
+                id: a.id.as_str().to_string(),
+            })
+            .collect()
+    }
+
+    fn candidates(&self) -> Vec<SubscriptionCandidate> {
+        let list = match self.list() {
+            Ok(l) => l,
+            Err(err) => {
+                tracing::warn!(%err, "读 GitHub Copilot 账号列表失败");
+                return Vec::new();
+            }
+        };
+        list.into_iter()
+            .filter(|a| a.enabled && a.status == CopilotStatus::Active)
+            .map(|a| {
+                let quota = a
+                    .usage
+                    .as_ref()
+                    .map(|u| {
+                        let finite: Vec<_> = u.windows.iter().filter(|w| !w.unlimited).collect();
+                        let worst = finite
+                            .iter()
+                            .filter_map(|w| w.used_percent)
+                            .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |m| m.max(v))));
+                        let exhausted = finite.iter().any(|w| {
+                            w.overage_permitted != Some(true)
+                                && (w.used_percent.is_some_and(|p| p >= 100.0)
+                                    || w.remaining.is_some_and(|r| r <= 0.0))
+                        });
+                        QuotaHint {
+                            percent_used: worst,
+                            exhausted,
+                            third_party_included: None,
+                        }
+                    })
+                    .unwrap_or_default();
+                SubscriptionCandidate {
+                    label: a.label,
+                    quota,
+                    id: a.id.as_str().to_string(),
+                }
+            })
+            .collect()
+    }
+
+    fn access_token<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> BoxFuture<'a, nexus_core::Result<nexus_core::Secret>> {
+        Box::pin(async move {
+            let (tok, _) = self.fresh_inference_token(id).await?;
+            Ok(nexus_core::Secret::new(tok))
+        })
+    }
+
+    fn token_expiry(&self, _access_token: &str) -> Option<SystemTime> {
+        None
+    }
+}
+
+pub struct CopilotGate {
+    pub accounts: Arc<CopilotService>,
+}
+
+impl ChannelGate for CopilotGate {
+    fn ready(&self) -> bool {
+        channel_ready(self.accounts.as_ref())
+    }
+
+    fn owns(&self, cap: Capability, base_model: &str) -> bool {
+        if cap != Capability::Chat {
+            return false;
+        }
+        let normalized = nexus_copilot::normalize_copilot_model(base_model);
+        let catalog = self.models(Capability::Chat);
+        catalog
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(base_model) || m.eq_ignore_ascii_case(&normalized))
+    }
+
+    fn models(&self, cap: Capability) -> Vec<String> {
+        match cap {
+            Capability::Chat => {
+                let active: Vec<_> = self
+                    .accounts
+                    .list()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|a| a.enabled && a.status == CopilotStatus::Active)
+                    .collect();
+                if active.is_empty() {
+                    return nexus_copilot::all_static_model_ids();
+                }
+                let mut out = Vec::new();
+                for a in active {
+                    for m in a.models {
+                        if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&m)) {
+                            out.push(m);
+                        }
+                    }
+                }
+                if out.is_empty() {
+                    nexus_copilot::all_static_model_ids()
+                } else {
+                    out
+                }
+            }
+            Capability::Image | Capability::Video => Vec::new(),
+        }
+    }
+}
+
+pub fn copilot_channel(lane: Arc<dyn Lane>, accounts: Arc<CopilotService>) -> Channel {
+    Channel {
+        id: COPILOT,
+        platform: COPILOT,
+        label: "GitHub Copilot",
+        vendor: "github",
+        prefixes: nexus_copilot::ROUTE_PREFIXES,
+        lane,
+        upstream: Arc::new(CopilotUpstream::new(accounts.clone())),
+        gate: Arc::new(CopilotGate { accounts }),
+        passthrough: false,
+    }
+}
+
+// ---------- Trae ----------
+
+impl SubscriptionAccounts for TraeService {
+    fn channel(&self) -> &'static str {
+        TRAE
+    }
+
+    fn accounts(&self) -> Vec<PlatformAccount> {
+        self.list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| PlatformAccount {
+                label: a.label,
+                enabled: a.enabled,
+                id: a.id.as_str().to_string(),
+            })
+            .collect()
+    }
+
+    fn candidates(&self) -> Vec<SubscriptionCandidate> {
+        let list = match self.list() {
+            Ok(l) => l,
+            Err(err) => {
+                tracing::warn!(%err, "读 Trae 账号列表失败");
+                return Vec::new();
+            }
+        };
+        list.into_iter()
+            .filter(|a| a.enabled && a.status == TraeStatus::Active)
+            .map(|a| {
+                let quota = a
+                    .usage
+                    .as_ref()
+                    .map(|u| QuotaHint {
+                        percent_used: if u.unlimited { None } else { u.used_percent },
+                        exhausted: !u.unlimited
+                            && (u.used_percent.is_some_and(|p| p >= 100.0)
+                                || (u.limit > 0.0 && u.remaining <= 0.0)),
+                        third_party_included: None,
+                    })
+                    .unwrap_or_default();
+                SubscriptionCandidate {
+                    label: a.label,
+                    quota,
+                    id: a.id.as_str().to_string(),
+                }
+            })
+            .collect()
+    }
+
+    fn access_token<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> BoxFuture<'a, nexus_core::Result<nexus_core::Secret>> {
+        Box::pin(async move {
+            let tok = self.fresh_access_token(id).await?;
+            Ok(nexus_core::Secret::new(tok))
+        })
+    }
+
+    fn token_expiry(&self, _access_token: &str) -> Option<SystemTime> {
+        None
+    }
+}
+
+pub struct TraeGate {
+    pub accounts: Arc<TraeService>,
+}
+
+impl ChannelGate for TraeGate {
+    fn ready(&self) -> bool {
+        channel_ready(self.accounts.as_ref())
+    }
+
+    fn owns(&self, cap: Capability, base_model: &str) -> bool {
+        cap == Capability::Chat
+            && self
+                .models(Capability::Chat)
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(base_model))
+    }
+
+    fn models(&self, cap: Capability) -> Vec<String> {
+        match cap {
+            Capability::Chat => {
+                let active: Vec<_> = self
+                    .accounts
+                    .list()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|a| a.enabled && a.status == TraeStatus::Active)
+                    .collect();
+                if active.is_empty() {
+                    return nexus_trae::all_static_model_ids();
+                }
+                let mut out = Vec::new();
+                for a in active {
+                    for m in a.models {
+                        if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&m)) {
+                            out.push(m);
+                        }
+                    }
+                }
+                if out.is_empty() {
+                    nexus_trae::all_static_model_ids()
+                } else {
+                    out
+                }
+            }
+            Capability::Image | Capability::Video => Vec::new(),
+        }
+    }
+}
+
+pub fn trae_channel(lane: Arc<dyn Lane>, accounts: Arc<TraeService>) -> Channel {
+    Channel {
+        id: TRAE,
+        platform: TRAE,
+        label: "Trae",
+        vendor: "bytedance",
+        prefixes: nexus_trae::ROUTE_PREFIXES,
+        lane,
+        upstream: Arc::new(TraeUpstream::new(accounts.clone())),
+        gate: Arc::new(TraeGate { accounts }),
+        passthrough: false,
+    }
+}
+
+// ---------- Tabbit ----------
+
+impl SubscriptionAccounts for TabbitService {
+    fn channel(&self) -> &'static str {
+        TABBIT
+    }
+
+    fn accounts(&self) -> Vec<PlatformAccount> {
+        self.list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| PlatformAccount {
+                label: a.label,
+                enabled: a.enabled,
+                id: a.id.as_str().to_string(),
+            })
+            .collect()
+    }
+
+    fn candidates(&self) -> Vec<SubscriptionCandidate> {
+        let list = match self.list() {
+            Ok(l) => l,
+            Err(err) => {
+                tracing::warn!(%err, "读 Tabbit 账号列表失败");
+                return Vec::new();
+            }
+        };
+        list.into_iter()
+            .filter(|a| a.enabled && a.status == TabbitStatus::Active)
+            .map(|a| {
+                let quota = a
+                    .usage
+                    .as_ref()
+                    .map(|u| QuotaHint {
+                        percent_used: Some(u.used_percent),
+                        exhausted: u.used_percent >= 100.0,
+                        third_party_included: None,
+                    })
+                    .unwrap_or_default();
+                SubscriptionCandidate {
+                    label: a.label,
+                    quota,
+                    id: a.id.as_str().to_string(),
+                }
+            })
+            .collect()
+    }
+
+    fn access_token<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> BoxFuture<'a, nexus_core::Result<nexus_core::Secret>> {
+        Box::pin(async move {
+            let cookie = self.cookie_for(id)?;
+            Ok(nexus_core::Secret::new(cookie))
+        })
+    }
+
+    fn token_expiry(&self, _access_token: &str) -> Option<SystemTime> {
+        None
+    }
+}
+
+pub struct TabbitGate {
+    pub accounts: Arc<TabbitService>,
+}
+
+impl ChannelGate for TabbitGate {
+    fn ready(&self) -> bool {
+        channel_ready(self.accounts.as_ref())
+    }
+
+    fn owns(&self, cap: Capability, base_model: &str) -> bool {
+        cap == Capability::Chat
+            && self
+                .models(Capability::Chat)
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(base_model))
+    }
+
+    fn models(&self, cap: Capability) -> Vec<String> {
+        match cap {
+            Capability::Chat => {
+                let active: Vec<_> = self
+                    .accounts
+                    .list()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|a| a.enabled && a.status == TabbitStatus::Active)
+                    .collect();
+                if active.is_empty() {
+                    return nexus_tabbit::all_static_model_ids();
+                }
+                let mut out = Vec::new();
+                for a in active {
+                    for m in a.models {
+                        if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&m)) {
+                            out.push(m);
+                        }
+                    }
+                }
+                if out.is_empty() {
+                    nexus_tabbit::all_static_model_ids()
+                } else {
+                    out
+                }
+            }
+            Capability::Image | Capability::Video => Vec::new(),
+        }
+    }
+}
+
+pub fn tabbit_channel(lane: Arc<dyn Lane>, accounts: Arc<TabbitService>) -> Channel {
+    Channel {
+        id: TABBIT,
+        platform: TABBIT,
+        label: "Tabbit",
+        vendor: "other",
+        prefixes: nexus_tabbit::ROUTE_PREFIXES,
+        lane,
+        upstream: Arc::new(TabbitUpstream::new(accounts.clone())),
+        gate: Arc::new(TabbitGate { accounts }),
+        passthrough: false,
+    }
+}
+
+// ---------- Amazon Quick ----------
+
+impl SubscriptionAccounts for QuickService {
+    fn channel(&self) -> &'static str {
+        QUICK
+    }
+
+    fn accounts(&self) -> Vec<PlatformAccount> {
+        self.list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| PlatformAccount {
+                label: a.label,
+                enabled: a.enabled,
+                id: a.id.as_str().to_string(),
+            })
+            .collect()
+    }
+
+    fn candidates(&self) -> Vec<SubscriptionCandidate> {
+        let list = match self.list() {
+            Ok(l) => l,
+            Err(err) => {
+                tracing::warn!(%err, "读 Amazon Quick 账号列表失败");
+                return Vec::new();
+            }
+        };
+        list.into_iter()
+            .filter(|a| a.enabled && a.status == QuickStatus::Active)
+            .map(|a| {
+                let quota = a
+                    .usage
+                    .as_ref()
+                    .map(|u| {
+                        let worst = u
+                            .windows
+                            .iter()
+                            .map(|w| w.used_percent)
+                            .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |m| m.max(v))));
+                        QuotaHint {
+                            percent_used: worst,
+                            exhausted: u
+                                .windows
+                                .iter()
+                                .any(|w| w.limit > 0.0 && w.used_percent >= 100.0),
+                            third_party_included: None,
+                        }
+                    })
+                    .unwrap_or_default();
+                SubscriptionCandidate {
+                    label: a.label,
+                    quota,
+                    id: a.id.as_str().to_string(),
+                }
+            })
+            .collect()
+    }
+
+    fn access_token<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> BoxFuture<'a, nexus_core::Result<nexus_core::Secret>> {
+        Box::pin(async move {
+            let (_, sess) = self.fresh_session(id).await?;
+            Ok(nexus_core::Secret::new(sess.jwt))
+        })
+    }
+
+    fn token_expiry(&self, _access_token: &str) -> Option<SystemTime> {
+        None
+    }
+}
+
+pub struct QuickGate {
+    pub accounts: Arc<QuickService>,
+}
+
+impl ChannelGate for QuickGate {
+    fn ready(&self) -> bool {
+        channel_ready(self.accounts.as_ref())
+    }
+
+    fn owns(&self, cap: Capability, base_model: &str) -> bool {
+        cap == Capability::Chat
+            && nexus_quick::AGENT_MODES
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(base_model))
+    }
+
+    fn models(&self, cap: Capability) -> Vec<String> {
+        match cap {
+            Capability::Chat => nexus_quick::all_static_model_ids(),
+            Capability::Image | Capability::Video => Vec::new(),
+        }
+    }
+}
+
+pub fn quick_channel(lane: Arc<dyn Lane>, accounts: Arc<QuickService>) -> Channel {
+    Channel {
+        id: QUICK,
+        platform: QUICK,
+        label: "Amazon Quick",
+        vendor: "aws",
+        prefixes: nexus_quick::ROUTE_PREFIXES,
+        lane,
+        upstream: Arc::new(QuickUpstream::new(accounts.clone())),
+        gate: Arc::new(QuickGate { accounts }),
+        passthrough: false,
+    }
+}
+
+// ---------- Kimi Work ----------
+
+impl SubscriptionAccounts for KimiWorkService {
+    fn channel(&self) -> &'static str {
+        KIMI_WORK
+    }
+
+    fn accounts(&self) -> Vec<PlatformAccount> {
+        self.list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| PlatformAccount {
+                label: a.label,
+                enabled: a.enabled,
+                id: a.id.as_str().to_string(),
+            })
+            .collect()
+    }
+
+    fn candidates(&self) -> Vec<SubscriptionCandidate> {
+        let list = match self.list() {
+            Ok(l) => l,
+            Err(err) => {
+                tracing::warn!(%err, "读 Kimi Work 账号列表失败");
+                return Vec::new();
+            }
+        };
+        list.into_iter()
+            .filter(|a| a.usable())
+            .map(|a| {
+                let quota = a
+                    .usage
+                    .as_ref()
+                    .map(|u| QuotaHint {
+                        percent_used: Some(u.percent_used),
+                        exhausted: u.percent_used >= 100.0,
+                        third_party_included: None,
+                    })
+                    .unwrap_or_default();
+                SubscriptionCandidate {
+                    label: a.label,
+                    quota,
+                    id: a.id.as_str().to_string(),
+                }
+            })
+            .collect()
+    }
+
+    fn access_token<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> BoxFuture<'a, nexus_core::Result<nexus_core::Secret>> {
+        Box::pin(async move {
+            self.work_token(&nexus_core::KimiWorkAccountId::from_raw(id.to_string()))
+        })
+    }
+
+    fn token_expiry(&self, _access_token: &str) -> Option<SystemTime> {
+        None
+    }
+}
+
+pub struct KimiWorkGate {
+    pub accounts: Arc<KimiWorkService>,
+}
+
+impl ChannelGate for KimiWorkGate {
+    fn ready(&self) -> bool {
+        channel_ready(self.accounts.as_ref())
+    }
+
+    fn owns(&self, cap: Capability, base_model: &str) -> bool {
+        cap == Capability::Chat
+            && (nexus_kimi_work::owns_model(base_model)
+                || self
+                    .accounts
+                    .active_models()
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(base_model)))
+    }
+
+    fn models(&self, cap: Capability) -> Vec<String> {
+        match cap {
+            Capability::Chat => self.accounts.active_models(),
+            Capability::Image | Capability::Video => Vec::new(),
+        }
+    }
+}
+
+pub fn kimi_work_channel(lane: Arc<dyn Lane>, accounts: Arc<KimiWorkService>) -> Channel {
+    Channel {
+        id: KIMI_WORK,
+        platform: KIMI_WORK,
+        label: "Kimi Work",
+        vendor: "moonshot",
+        prefixes: nexus_kimi_work::ROUTE_PREFIXES,
+        lane,
+        upstream: Arc::new(KimiWorkUpstream::new(accounts.clone())),
+        gate: Arc::new(KimiWorkGate { accounts }),
+        passthrough: false,
+    }
+}
+
+// ---------- MiniMax Code ----------
+
+impl SubscriptionAccounts for MinimaxService {
+    fn channel(&self) -> &'static str {
+        MINIMAX_CODE
+    }
+
+    fn accounts(&self) -> Vec<PlatformAccount> {
+        self.list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| PlatformAccount {
+                label: a.label,
+                enabled: a.enabled,
+                id: a.id.as_str().to_string(),
+            })
+            .collect()
+    }
+
+    fn candidates(&self) -> Vec<SubscriptionCandidate> {
+        let list = match self.list() {
+            Ok(l) => l,
+            Err(err) => {
+                tracing::warn!(%err, "读 MiniMax 账号列表失败");
+                return Vec::new();
+            }
+        };
+        list.into_iter()
+            .filter(|a| a.usable())
+            .map(|a| {
+                let quota = a
+                    .usage
+                    .as_ref()
+                    .map(|u| {
+                        let worst = u
+                            .windows
+                            .iter()
+                            .filter(|w| !w.unlimited)
+                            .map(|w| w.used_percent)
+                            .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |m| m.max(v))));
+                        QuotaHint {
+                            percent_used: worst,
+                            exhausted: u
+                                .windows
+                                .iter()
+                                .any(|w| !w.unlimited && w.used_percent >= 100.0),
+                            third_party_included: None,
+                        }
+                    })
+                    .unwrap_or_default();
+                SubscriptionCandidate {
+                    label: a.label,
+                    quota,
+                    id: a.id.as_str().to_string(),
+                }
+            })
+            .collect()
+    }
+
+    fn access_token<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> BoxFuture<'a, nexus_core::Result<nexus_core::Secret>> {
+        Box::pin(async move {
+            self.access_token(&nexus_core::MinimaxAccountId::from_raw(id.to_string()))
+                .await
+        })
+    }
+
+    fn token_expiry(&self, _access_token: &str) -> Option<SystemTime> {
+        None
+    }
+}
+
+pub struct MinimaxGate {
+    pub accounts: Arc<MinimaxService>,
+}
+
+impl ChannelGate for MinimaxGate {
+    fn ready(&self) -> bool {
+        channel_ready(self.accounts.as_ref())
+    }
+
+    fn owns(&self, cap: Capability, base_model: &str) -> bool {
+        cap == Capability::Chat
+            && (nexus_minimax::owns_model(base_model)
+                || self
+                    .accounts
+                    .active_models()
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(base_model)))
+    }
+
+    fn models(&self, cap: Capability) -> Vec<String> {
+        match cap {
+            Capability::Chat => self.accounts.active_models(),
+            Capability::Image | Capability::Video => Vec::new(),
+        }
+    }
+}
+
+pub fn minimax_channel(lane: Arc<dyn Lane>, accounts: Arc<MinimaxService>) -> Channel {
+    Channel {
+        id: MINIMAX_CODE,
+        platform: MINIMAX_CODE,
+        label: "MiniMax Code",
+        vendor: "minimax",
+        prefixes: nexus_minimax::ROUTE_PREFIXES,
+        lane,
+        upstream: Arc::new(MinimaxUpstream::new(accounts.clone())),
+        gate: Arc::new(MinimaxGate { accounts }),
+        passthrough: true,
+    }
+}
+
+// ---------- StepCode ----------
+
+impl SubscriptionAccounts for StepcodeService {
+    fn channel(&self) -> &'static str {
+        STEPCODE
+    }
+
+    fn accounts(&self) -> Vec<PlatformAccount> {
+        self.list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| PlatformAccount {
+                label: a.label,
+                enabled: a.enabled,
+                id: a.id.as_str().to_string(),
+            })
+            .collect()
+    }
+
+    fn candidates(&self) -> Vec<SubscriptionCandidate> {
+        let list = match self.list() {
+            Ok(l) => l,
+            Err(err) => {
+                tracing::warn!(%err, "读 StepCode 账号列表失败");
+                return Vec::new();
+            }
+        };
+        list.into_iter()
+            .filter(|a| a.usable())
+            .map(|a| {
+                let quota = a
+                    .usage
+                    .as_ref()
+                    .map(|u| {
+                        let worst = u
+                            .windows
+                            .iter()
+                            .map(|w| w.used_percent)
+                            .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |m| m.max(v))));
+                        QuotaHint {
+                            percent_used: worst,
+                            exhausted: u.windows.iter().any(|w| w.used_percent >= 100.0),
+                            third_party_included: None,
+                        }
+                    })
+                    .unwrap_or_default();
+                SubscriptionCandidate {
+                    label: a.label,
+                    quota,
+                    id: a.id.as_str().to_string(),
+                }
+            })
+            .collect()
+    }
+
+    fn access_token<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> BoxFuture<'a, nexus_core::Result<nexus_core::Secret>> {
+        Box::pin(
+            async move { self.api_key(&nexus_core::StepcodeAccountId::from_raw(id.to_string())) },
+        )
+    }
+
+    fn token_expiry(&self, _access_token: &str) -> Option<SystemTime> {
+        None
+    }
+}
+
+pub struct StepcodeGate {
+    pub accounts: Arc<StepcodeService>,
+}
+
+impl ChannelGate for StepcodeGate {
+    fn ready(&self) -> bool {
+        channel_ready(self.accounts.as_ref())
+    }
+
+    fn owns(&self, cap: Capability, base_model: &str) -> bool {
+        cap == Capability::Chat
+            && (nexus_stepcode::owns_model(base_model)
+                || self
+                    .accounts
+                    .active_models()
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(base_model)))
+    }
+
+    fn models(&self, cap: Capability) -> Vec<String> {
+        match cap {
+            Capability::Chat => self.accounts.active_models(),
+            Capability::Image | Capability::Video => Vec::new(),
+        }
+    }
+}
+
+pub fn stepcode_channel(lane: Arc<dyn Lane>, accounts: Arc<StepcodeService>) -> Channel {
+    Channel {
+        id: STEPCODE,
+        platform: STEPCODE,
+        label: "StepCode",
+        vendor: "stepfun",
+        prefixes: nexus_stepcode::ROUTE_PREFIXES,
+        lane,
+        upstream: Arc::new(StepcodeUpstream::new(accounts.clone())),
+        gate: Arc::new(StepcodeGate { accounts }),
+        passthrough: true,
+    }
+}
+
+// ---------- 美团妙手 CatPaw ----------
+
+impl SubscriptionAccounts for CatpawService {
+    fn channel(&self) -> &'static str {
+        CATPAW
+    }
+
+    fn accounts(&self) -> Vec<PlatformAccount> {
+        self.list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| PlatformAccount {
+                label: a.label,
+                enabled: a.enabled,
+                id: a.id.as_str().to_string(),
+            })
+            .collect()
+    }
+
+    fn candidates(&self) -> Vec<SubscriptionCandidate> {
+        let list = match self.list() {
+            Ok(l) => l,
+            Err(err) => {
+                tracing::warn!(%err, "读美团妙手账号列表失败");
+                return Vec::new();
+            }
+        };
+        list.into_iter()
+            .filter(|a| a.usable())
+            .map(|a| {
+                let quota = a
+                    .usage
+                    .as_ref()
+                    .map(|u| QuotaHint {
+                        percent_used: None,
+                        exhausted: u.available_credits <= 0.0,
+                        third_party_included: None,
+                    })
+                    .unwrap_or_default();
+                SubscriptionCandidate {
+                    label: a.label,
+                    quota,
+                    id: a.id.as_str().to_string(),
+                }
+            })
+            .collect()
+    }
+
+    fn access_token<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> BoxFuture<'a, nexus_core::Result<nexus_core::Secret>> {
+        Box::pin(async move {
+            self.access_token(&nexus_core::CatpawAccountId::from_raw(id.to_string()))
+        })
+    }
+
+    fn token_expiry(&self, _access_token: &str) -> Option<SystemTime> {
+        None
+    }
+}
+
+pub struct CatpawGate {
+    pub accounts: Arc<CatpawService>,
+}
+
+impl ChannelGate for CatpawGate {
+    fn ready(&self) -> bool {
+        channel_ready(self.accounts.as_ref())
+    }
+
+    fn owns(&self, cap: Capability, base_model: &str) -> bool {
+        cap == Capability::Chat
+            && (nexus_catpaw::owns_model(base_model)
+                || self
+                    .accounts
+                    .active_models()
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(base_model)))
+    }
+
+    fn models(&self, cap: Capability) -> Vec<String> {
+        match cap {
+            Capability::Chat => self.accounts.active_models(),
+            Capability::Image | Capability::Video => Vec::new(),
+        }
+    }
+}
+
+pub fn catpaw_channel(lane: Arc<dyn Lane>, accounts: Arc<CatpawService>) -> Channel {
+    Channel {
+        id: CATPAW,
+        platform: CATPAW,
+        label: "美团妙手",
+        vendor: "meituan",
+        prefixes: nexus_catpaw::ROUTE_PREFIXES,
+        lane,
+        upstream: Arc::new(CatpawUpstream::new(accounts.clone())),
+        gate: Arc::new(CatpawGate { accounts }),
         passthrough: false,
     }
 }

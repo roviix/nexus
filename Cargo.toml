@@ -14,6 +14,16 @@ members = [
     "crates/nexus-claude",
     "crates/nexus-antigravity",
     "crates/nexus-gemini-web",
+    "crates/nexus-doubao",
+    "crates/nexus-workbuddy",
+    "crates/nexus-copilot",
+    "crates/nexus-trae",
+    "crates/nexus-tabbit",
+    "crates/nexus-quick",
+    "crates/nexus-kimi-work",
+    "crates/nexus-minimax",
+    "crates/nexus-stepcode",
+    "crates/nexus-catpaw",
     "crates/nexus-sand",
     "crates/nexus-crsr",
     "crates/nexus-grokbot",
@@ -47,6 +57,16 @@ nexus-qoder = { path = "crates/nexus-qoder" }
 nexus-claude = { path = "crates/nexus-claude" }
 nexus-antigravity = { path = "crates/nexus-antigravity" }
 nexus-gemini-web = { path = "crates/nexus-gemini-web" }
+nexus-doubao = { path = "crates/nexus-doubao" }
+nexus-workbuddy = { path = "crates/nexus-workbuddy" }
+nexus-copilot = { path = "crates/nexus-copilot" }
+nexus-trae = { path = "crates/nexus-trae" }
+nexus-tabbit = { path = "crates/nexus-tabbit" }
+nexus-quick = { path = "crates/nexus-quick" }
+nexus-kimi-work = { path = "crates/nexus-kimi-work" }
+nexus-minimax = { path = "crates/nexus-minimax" }
+nexus-stepcode = { path = "crates/nexus-stepcode" }
+nexus-catpaw = { path = "crates/nexus-catpaw" }
 nexus-sand = { path = "crates/nexus-sand" }
 nexus-crsr = { path = "crates/nexus-crsr" }
 nexus-grokbot = { path = "crates/nexus-grokbot" }
@@ -81,6 +101,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"
 # 而且报错是「证书无效」这种用户完全无从下手的形态。Windows 上尤其常见。
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "http2", "gzip", "cookies", "stream", "socks"] }
 sha2 = "0.10"
+md-5 = "0.10"
 base64 = "0.23"
 # ZCode 官方客户端的凭证文件是 AES-256-GCM，V4 请求签名还要 HKDF / HMAC / Ed25519。
 # 用 ring 而不是 RustCrypto 那一串：rustls 已经把它带进依赖树了，四个原语一个 crate 全有。

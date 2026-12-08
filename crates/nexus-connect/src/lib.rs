@@ -18,13 +18,20 @@ mod codex;
 mod dsh;
 pub mod env;
 mod fsx;
+mod gemini;
 mod grok;
+mod kimi;
 mod opencode;
 mod pi;
+mod qwen;
+mod workbuddy;
+pub mod wsl;
 mod yamlx;
+mod zed;
 
 pub use claude::{ensure_onboarded as ensure_claude_onboarded, ClaudeModels, ClaudeSlot};
-pub use env::{env_conflicts, EnvConflict};
+pub use env::{env_conflicts, env_conflicts_in_home, EnvConflict};
+pub use wsl::{WslDistro, WslNetworkMode};
 
 use nexus_core::{AppError, Result};
 use serde::{Deserialize, Serialize};
@@ -54,6 +61,16 @@ pub enum Tool {
     Pi,
     /// `~/.dsh/profiles/web/cordis.patch.yml` + `~/.dsh/.credentials.yaml`
     Dsh,
+    /// `~/.gemini/settings.json` + `~/.gemini/.env`
+    GeminiCli,
+    /// `~/.qwen/settings.json` + `~/.qwen/.env`
+    QwenCode,
+    /// `~/.config/zed/settings.json`（Windows 为 `%APPDATA%\Zed\settings.json`）
+    Zed,
+    /// `~/.workbuddy/models.json` + `~/.codebuddy/models.json`
+    WorkBuddy,
+    /// `~/.kimi/config.toml`
+    Kimi,
 }
 
 impl Tool {
@@ -65,6 +82,11 @@ impl Tool {
             Tool::Grok => "grok",
             Tool::Pi => "pi",
             Tool::Dsh => "dsh",
+            Tool::GeminiCli => "gemini",
+            Tool::QwenCode => "qwen",
+            Tool::Zed => "zed",
+            Tool::WorkBuddy => "workbuddy",
+            Tool::Kimi => "kimi",
         }
     }
 
@@ -76,6 +98,11 @@ impl Tool {
             Tool::Grok => "Grok CLI",
             Tool::Pi => "Pi",
             Tool::Dsh => "DeepSeek Harness",
+            Tool::GeminiCli => "Gemini CLI",
+            Tool::QwenCode => "Qwen Code",
+            Tool::Zed => "Zed",
+            Tool::WorkBuddy => "WorkBuddy",
+            Tool::Kimi => "Kimi CLI",
         }
     }
 
@@ -88,9 +115,146 @@ impl Tool {
             "grok" => Some(Tool::Grok),
             "pi" => Some(Tool::Pi),
             "dsh" => Some(Tool::Dsh),
+            "gemini" => Some(Tool::GeminiCli),
+            "qwen" => Some(Tool::QwenCode),
+            "zed" => Some(Tool::Zed),
+            "workbuddy" | "codebuddy" => Some(Tool::WorkBuddy),
+            "kimi" | "kimi-cli" => Some(Tool::Kimi),
             _ => None,
         }
     }
+
+    pub fn bins(self) -> &'static [&'static str] {
+        match self {
+            Tool::ClaudeCode => &["claude"],
+            Tool::Codex => &["codex"],
+            Tool::OpenCode => &["opencode"],
+            Tool::Grok => &["grok"],
+            Tool::Pi => &["pi"],
+            Tool::Dsh => &["dsh"],
+            Tool::GeminiCli => &["gemini"],
+            Tool::QwenCode => &["qwen"],
+            Tool::Zed => &["zed"],
+            Tool::WorkBuddy => &["workbuddy", "codebuddy"],
+            Tool::Kimi => &["kimi", "kimi-cli"],
+        }
+    }
+}
+
+/// 判断本机是否已安装该编程工具（存在配置文件 / 配置目录，或在 PATH 及常用用户 bin 目录下能找到可执行文件）。
+pub fn is_installed(layout: &Layout, tool: Tool) -> bool {
+    is_installed_with_bins(layout, tool, &[])
+}
+
+/// 与 [`is_installed`] 相同，但支持传入外部探到的可执行文件名列表（例如在 Windows 上从 WSL 发行版内
+/// 批量 `command -v` 探得的工具清单），避免对每个工具重复拉起子进程或混入宿主机 Windows `PATH`。
+pub fn is_installed_with_bins(layout: &Layout, tool: Tool, extra_bins: &[String]) -> bool {
+    if tool.bins().iter().any(|bin| {
+        extra_bins
+            .iter()
+            .any(|found| found.eq_ignore_ascii_case(bin))
+    }) {
+        return true;
+    }
+    if layout.files(tool).iter().any(|p| p.exists()) {
+        return true;
+    }
+    let marker_dir = match tool {
+        Tool::ClaudeCode => layout.home.join(".claude"),
+        Tool::Codex => layout.home.join(".codex"),
+        Tool::OpenCode => layout.home.join(".config").join("opencode"),
+        Tool::Grok => layout.home.join(".grok"),
+        Tool::Pi => layout.home.join(".pi"),
+        Tool::Dsh => layout.home.join(".dsh"),
+        Tool::GeminiCli => layout.home.join(".gemini"),
+        Tool::QwenCode => layout.home.join(".qwen"),
+        Tool::Zed => {
+            if layout.posix {
+                layout.home.join(".config").join("zed")
+            } else {
+                layout.home.join("AppData").join("Roaming").join("Zed")
+            }
+        }
+        Tool::WorkBuddy => layout.home.join(".workbuddy"),
+        Tool::Kimi => layout.home.join(".kimi"),
+    };
+    if marker_dir.is_dir() || (tool == Tool::WorkBuddy && layout.home.join(".codebuddy").is_dir()) {
+        return true;
+    }
+    // Windows 上探测 WSL 发行版时（layout.posix == true），不混查宿主机 Windows PATH 或 macOS .app。
+    let foreign_wsl_from_windows = cfg!(windows) && layout.posix;
+
+    #[cfg(target_os = "macos")]
+    if !foreign_wsl_from_windows {
+        if tool == Tool::Zed
+            && (Path::new("/Applications/Zed.app").exists()
+                || layout.home.join("Applications").join("Zed.app").exists())
+        {
+            return true;
+        }
+        if tool == Tool::WorkBuddy
+            && (Path::new("/Applications/WorkBuddy.app").exists()
+                || Path::new("/Applications/WorkBuddy AI.app").exists()
+                || layout
+                    .home
+                    .join("Applications")
+                    .join("WorkBuddy.app")
+                    .exists()
+                || layout
+                    .home
+                    .join("Applications")
+                    .join("WorkBuddy AI.app")
+                    .exists())
+        {
+            return true;
+        }
+    }
+
+    let mut search_dirs: Vec<PathBuf> = if foreign_wsl_from_windows {
+        Vec::new()
+    } else {
+        std::env::var_os("PATH")
+            .map(|raw| std::env::split_paths(&raw).collect())
+            .unwrap_or_default()
+    };
+    for extra in [
+        layout.home.join(".local").join("bin"),
+        layout.home.join(".bun").join("bin"),
+        layout.home.join(".npm-global").join("bin"),
+        layout.home.join(".cargo").join("bin"),
+    ] {
+        if !search_dirs.contains(&extra) {
+            search_dirs.push(extra);
+        }
+    }
+    if !foreign_wsl_from_windows {
+        for extra in [
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ] {
+            if !search_dirs.contains(&extra) {
+                search_dirs.push(extra);
+            }
+        }
+    }
+
+    let exts: &[&str] = if layout.posix {
+        &[""]
+    } else {
+        &[".exe", ".cmd", ".bat", ""]
+    };
+
+    for bin in tool.bins() {
+        for dir in &search_dirs {
+            for ext in exts {
+                let candidate = dir.join(format!("{bin}{ext}"));
+                if candidate.is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Claude Code 把钥匙写进哪个环境变量。
@@ -180,6 +344,9 @@ impl Target {
 pub struct Layout {
     pub home: PathBuf,
     pub backups: PathBuf,
+    /// 目标环境是否为 POSIX（macOS / Linux，以及 Windows 下的 WSL 发行版）。
+    /// Windows 宿主机为 `false`；指向 WSL UNC 家目录时为 `true`，确保 Zed 等配置走 `.config/zed`。
+    pub posix: bool,
 }
 
 impl Layout {
@@ -187,6 +354,22 @@ impl Layout {
         Self {
             home: home.into(),
             backups: backups.into(),
+            posix: !cfg!(windows),
+        }
+    }
+
+    /// 针对某个 Windows WSL 发行版构造布局：配置写进 WSL 家目录（POSIX 路径），
+    /// 备份隔离落在宿主机 `<backups_root>/wsl/<distro_slug>/`，互不覆盖。
+    pub fn for_wsl(
+        wsl_home_unc: impl Into<PathBuf>,
+        backups_root: impl AsRef<Path>,
+        distro_name: &str,
+    ) -> Self {
+        let slug = wsl::distro_backup_slug(distro_name);
+        Self {
+            home: wsl_home_unc.into(),
+            backups: backups_root.as_ref().join("wsl").join(slug),
+            posix: true,
         }
     }
 
@@ -211,6 +394,31 @@ impl Layout {
                     home.join(".credentials.yaml"),
                 ]
             }
+            Tool::GeminiCli => {
+                let dir = self.home.join(".gemini");
+                vec![dir.join("settings.json"), dir.join(".env")]
+            }
+            Tool::QwenCode => {
+                let dir = self.home.join(".qwen");
+                vec![dir.join("settings.json"), dir.join(".env")]
+            }
+            Tool::Zed => {
+                if self.posix {
+                    vec![self.home.join(".config").join("zed").join("settings.json")]
+                } else {
+                    vec![self
+                        .home
+                        .join("AppData")
+                        .join("Roaming")
+                        .join("Zed")
+                        .join("settings.json")]
+                }
+            }
+            Tool::WorkBuddy => vec![
+                self.home.join(".workbuddy").join("models.json"),
+                self.home.join(".codebuddy").join("models.json"),
+            ],
+            Tool::Kimi => vec![self.home.join(".kimi").join("config.toml")],
         }
     }
 
@@ -318,6 +526,11 @@ pub fn inspect(layout: &Layout, tool: Tool) -> Result<Inspection> {
         Tool::Grok => grok::inspect(text.as_deref()),
         Tool::Pi => pi::inspect(text.as_deref(), second().as_deref()),
         Tool::Dsh => dsh::inspect(text.as_deref(), second().as_deref()),
+        Tool::GeminiCli => gemini::inspect(text.as_deref(), second().as_deref()),
+        Tool::QwenCode => qwen::inspect(text.as_deref(), second().as_deref()),
+        Tool::Zed => zed::inspect(text.as_deref()),
+        Tool::WorkBuddy => workbuddy::inspect(text.as_deref(), second().as_deref()),
+        Tool::Kimi => kimi::inspect(text.as_deref()),
     };
     let manifest = read_manifest(layout, tool);
     Ok(Inspection {
@@ -353,6 +566,13 @@ pub fn apply(layout: &Layout, tool: Tool, target: &Target) -> Result<Applied> {
                 dsh::merge_credentials(existing.as_deref(), target)?
             }
             (Tool::Dsh, _) => dsh::merge_patch(existing.as_deref(), target)?,
+            (Tool::GeminiCli, Some(".env")) => gemini::merge_env(existing.as_deref(), target)?,
+            (Tool::GeminiCli, _) => gemini::merge_settings(existing.as_deref(), target)?,
+            (Tool::QwenCode, Some(".env")) => qwen::merge_env(existing.as_deref(), target)?,
+            (Tool::QwenCode, _) => qwen::merge_settings(existing.as_deref(), target)?,
+            (Tool::Zed, _) => zed::merge(existing.as_deref(), target)?,
+            (Tool::WorkBuddy, _) => workbuddy::merge(existing.as_deref(), target, &display(&path))?,
+            (Tool::Kimi, _) => kimi::merge(existing.as_deref(), target)?,
         };
         planned.push((path, existing, merged));
     }
@@ -460,6 +680,13 @@ fn strip_file(tool: Tool, path: &Path, out: &mut Reverted) -> Result<()> {
         (Tool::Pi, _) => pi::strip_models(&existing)?,
         (Tool::Dsh, Some(".credentials.yaml")) => dsh::strip_credentials(&existing)?,
         (Tool::Dsh, _) => dsh::strip_patch(&existing)?,
+        (Tool::GeminiCli, Some(".env")) => gemini::strip_env(&existing)?,
+        (Tool::GeminiCli, _) => gemini::strip_settings(&existing)?,
+        (Tool::QwenCode, Some(".env")) => qwen::strip_env(&existing)?,
+        (Tool::QwenCode, _) => qwen::strip_settings(&existing)?,
+        (Tool::Zed, _) => zed::strip(&existing)?,
+        (Tool::WorkBuddy, _) => workbuddy::strip(&existing, &display(path))?,
+        (Tool::Kimi, _) => kimi::strip(&existing)?,
     };
     match stripped {
         Some(text) if text == existing => {}
@@ -641,5 +868,177 @@ mod tests {
             let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{}", f.display());
         }
+    }
+
+    #[test]
+    fn gemini_qwen_and_zed_round_trip_apply_inspect_and_revert() {
+        let (_d, l) = layout();
+
+        // 1. Gemini CLI（settings.json + .env）
+        apply(
+            &l,
+            Tool::GeminiCli,
+            &Target::simple(
+                "http://127.0.0.1:8787/client/gemini",
+                "nx-gem",
+                "gemini-2.5-pro",
+            ),
+        )
+        .unwrap();
+        let g = inspect(&l, Tool::GeminiCli).unwrap();
+        assert_eq!(
+            g.base_url.as_deref(),
+            Some("http://127.0.0.1:8787/client/gemini")
+        );
+        assert_eq!(g.model.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(g.api_key.as_deref(), Some("nx-gem"));
+        revert(&l, Tool::GeminiCli).unwrap();
+        assert!(!inspect(&l, Tool::GeminiCli).unwrap().exists);
+
+        // 2. Qwen Code（settings.json + .env）
+        apply(
+            &l,
+            Tool::QwenCode,
+            &Target::simple("http://127.0.0.1:8787/client/qwen", "nx-qw", "qwen3-coder"),
+        )
+        .unwrap();
+        let q = inspect(&l, Tool::QwenCode).unwrap();
+        assert_eq!(
+            q.base_url.as_deref(),
+            Some("http://127.0.0.1:8787/client/qwen/v1")
+        );
+        assert_eq!(q.model.as_deref(), Some("qwen3-coder"));
+        assert_eq!(q.api_key.as_deref(), Some("nx-qw"));
+        revert(&l, Tool::QwenCode).unwrap();
+        assert!(!inspect(&l, Tool::QwenCode).unwrap().exists);
+
+        // 3. Zed（带 JSONC 注释与尾随逗号的原文件逐字节备份还原）
+        let zed_path = l.files(Tool::Zed).into_iter().next().unwrap();
+        std::fs::create_dir_all(zed_path.parent().unwrap()).unwrap();
+        let zed_orig = "// Zed settings\n{\n  \"ui_font_size\": 15,\n}\n";
+        std::fs::write(&zed_path, zed_orig).unwrap();
+        apply(
+            &l,
+            Tool::Zed,
+            &Target::simple(
+                "http://127.0.0.1:8787/client/zed",
+                "nx-zed",
+                "claude-sonnet-5",
+            ),
+        )
+        .unwrap();
+        let z = inspect(&l, Tool::Zed).unwrap();
+        assert_eq!(
+            z.base_url.as_deref(),
+            Some("http://127.0.0.1:8787/client/zed")
+        );
+        assert_eq!(z.model.as_deref(), Some("claude-sonnet-5"));
+        revert(&l, Tool::Zed).unwrap();
+        assert_eq!(std::fs::read_to_string(&zed_path).unwrap(), zed_orig);
+    }
+
+    #[test]
+    fn workbuddy_round_trip_preserves_custom_models_and_strips_cleanly() {
+        let (_d, l) = layout();
+        let wb_path = l.home.join(".workbuddy").join("models.json");
+        std::fs::create_dir_all(wb_path.parent().unwrap()).unwrap();
+        let orig = r#"{
+  "models": [
+    {
+      "id": "my-local-qwen",
+      "name": "Local Qwen",
+      "vendor": "Custom",
+      "url": "http://127.0.0.1:11434/v1/chat/completions"
+    }
+  ],
+  "availableModels": ["my-local-qwen"]
+}
+"#;
+        std::fs::write(&wb_path, orig).unwrap();
+
+        let applied = apply(
+            &l,
+            Tool::WorkBuddy,
+            &Target::simple(
+                "http://127.0.0.1:8787/client/workbuddy",
+                "nx-wb",
+                "deepseek-v4-pro",
+            ),
+        )
+        .unwrap();
+        assert_eq!(applied.files.len(), 2);
+
+        let merged: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&wb_path).unwrap()).unwrap();
+        assert_eq!(merged["models"].as_array().unwrap().len(), 2);
+        assert_eq!(merged["models"][0]["vendor"], "Nexus");
+        assert_eq!(
+            merged["models"][0]["url"],
+            "http://127.0.0.1:8787/client/workbuddy/v1/chat/completions"
+        );
+        assert_eq!(merged["models"][1]["id"], "my-local-qwen");
+
+        let insp = inspect(&l, Tool::WorkBuddy).unwrap();
+        assert_eq!(
+            insp.base_url.as_deref(),
+            Some("http://127.0.0.1:8787/client/workbuddy/v1")
+        );
+        assert_eq!(insp.model.as_deref(), Some("deepseek-v4-pro"));
+        assert_eq!(insp.api_key.as_deref(), Some("nx-wb"));
+
+        // 无清单剔除场景也能只删 Nexus 条目并完整保留自定义模型
+        std::fs::remove_file(l.manifest_path(Tool::WorkBuddy)).unwrap();
+        let r = revert(&l, Tool::WorkBuddy).unwrap();
+        assert_eq!(r.stripped.len(), 1);
+        assert_eq!(r.removed.len(), 1);
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&wb_path).unwrap()).unwrap();
+        assert_eq!(after["models"].as_array().unwrap().len(), 1);
+        assert_eq!(after["models"][0]["id"], "my-local-qwen");
+        assert!(!l.home.join(".codebuddy").join("models.json").exists());
+    }
+
+    #[test]
+    fn wsl_layout_uses_posix_paths_isolates_backups_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let wsl_home = dir.path().join("wsl-ubuntu-home");
+        let backups_root = dir.path().join("backups");
+        std::fs::create_dir_all(&wsl_home).unwrap();
+
+        let lay = Layout::for_wsl(&wsl_home, &backups_root, "Ubuntu-24.04");
+        assert!(lay.posix);
+        assert!(lay.backups.ends_with("wsl/ubuntu-24.04"));
+        assert!(lay.files(Tool::Zed)[0].ends_with(".config/zed/settings.json"));
+
+        // 通过探测出的 bin 名识别安装状态
+        assert!(is_installed_with_bins(
+            &lay,
+            Tool::ClaudeCode,
+            &["claude".to_string()]
+        ));
+        assert!(!is_installed_with_bins(
+            &lay,
+            Tool::Dsh,
+            &["claude".to_string()]
+        ));
+
+        // WSL2 NAT 宿主机 IP 写入、读取与撤销全闭环
+        let target = Target::simple(
+            "http://172.24.16.1:8787/client/claude",
+            "nx-wsl-key",
+            "claude-sonnet-5",
+        );
+        apply(&lay, Tool::ClaudeCode, &target).unwrap();
+        let insp = inspect(&lay, Tool::ClaudeCode).unwrap();
+        assert_eq!(
+            insp.base_url.as_deref(),
+            Some("http://172.24.16.1:8787/client/claude")
+        );
+        assert_eq!(insp.api_key.as_deref(), Some("nx-wsl-key"));
+        assert!(insp.revertible);
+
+        let rev = revert(&lay, Tool::ClaudeCode).unwrap();
+        assert_eq!(rev.removed.len(), 1);
+        assert!(!wsl_home.join(".claude/settings.json").exists());
     }
 }

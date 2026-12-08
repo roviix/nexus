@@ -33,10 +33,10 @@ export function SetupGuide({
   const done = setupProgress(facts);
   const next = nextSetupStep(done);
   const steps: Step[] = [
-    { id: "gateway", title: "开启本地网关", desc: "客户端的请求都经它转给上游", action: T.gatewayStart, run: onStartGateway },
-    { id: "source", title: "添加首个号源", desc: "登录 Cursor、ChatGPT 等订阅账号，或填一个供应商 API Key", action: "去添加账号", run: () => onGo(go("accounts")) },
-    { id: "channel", title: "绑定路由通道", desc: "把号挑进一条通道，请求才知道交给谁", action: "新建通道", run: () => onGo(go("channels", { sub: "new" })) },
-    { id: "client", title: "一键接入客户端", desc: "给 Claude Code、Codex 等写好配置，指向本地网关", action: "去接入", run: () => onGo(go("connect")) },
+    { id: "gateway", title: "开启本地网关", desc: "默认随应用启动，负责把客户端请求转给上游", action: T.gatewayStart, run: onStartGateway },
+    { id: "source", title: "添加账号或密钥", desc: "登录 Claude、ChatGPT 等订阅号或填 API Key，默认自动归入平台通道", action: "去添加账号", run: () => onGo(go("accounts")) },
+    { id: "channel", title: "确认可用通道", desc: "同平台账号默认放进同名通道，也可按需拆分独立通道", action: "查看通道", run: () => onGo(go("channels")) },
+    { id: "client", title: "一键接入工具", desc: "给本机已装的 Claude Code、Codex 等选好模型写配置", action: "去接入", run: () => onGo(go("connect")) },
   ];
   const finished = steps.filter((s) => done[s.id]).length;
 

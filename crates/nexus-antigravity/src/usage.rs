@@ -8,6 +8,22 @@ use time::OffsetDateTime;
 /// 配额枯竭阈值（0.5%）：上游在剩余接近 0~1% 时就会开始返回 `QUOTA_EXHAUSTED`。
 const EXHAUSTED_FRACTION: f64 = 0.005;
 
+/// ProtoJSON 兼容的配额重置时间戳字段名（camelCase 与 snake_case 对等）。
+const RESET_TIMESTAMP_KEYS: &[&str] = &[
+    "quotaResetTimeStamp",
+    "quota_reset_time_stamp",
+    "resetTime",
+    "reset_time",
+];
+
+/// ProtoJSON 兼容的退避等待时长字段名（camelCase 与 snake_case 对等）。
+const RETRY_DELAY_KEYS: &[&str] = &[
+    "quotaResetDelay",
+    "quota_reset_delay",
+    "retryDelay",
+    "retry_delay",
+];
+
 pub fn quota_hint(usage: Option<&AntigravityUsage>) -> (Option<f64>, bool) {
     let Some(u) = usage else {
         return (None, false);
@@ -158,7 +174,8 @@ pub fn is_quota_exhausted(status: u16, error_body: &str) -> bool {
 /// 识别 Cloud Code WAF 系统提示词特征拦截导致的「假性裸 429」（CPA #7768 / #7904）。
 ///
 /// 特征：HTTP 429，无 `ErrorInfo`（无 `QUOTA_EXHAUSTED` / `RATE_LIMIT_EXCEEDED`）、
-/// 无 `RetryInfo`（无 `retryDelay`）、无 `quotaResetTimeStamp` / `quotaResetDelay`，
+/// 无 `RetryInfo`（无 `retryDelay` / `retry_delay`）、无 `quotaResetTimeStamp` / `quota_reset_time_stamp`
+/// / `quotaResetDelay` / `quota_reset_delay`，
 /// 仅有一句宽泛的 `"Resource has been exhausted"`（如 `"Resource has been exhausted (e.g. check quota)."`）。
 /// 绝不能把这种请求轮询重放到池内其他账号，否则会把风控标记传染给全池引发连坐 `403 TOS_VIOLATION`。
 pub fn is_waf_bare_429(status: u16, error_body: &str) -> bool {
@@ -166,8 +183,11 @@ pub fn is_waf_bare_429(status: u16, error_body: &str) -> bool {
         return false;
     }
     let has_quota_detail = error_body.contains("retryDelay")
+        || error_body.contains("retry_delay")
         || error_body.contains("quotaResetTimeStamp")
+        || error_body.contains("quota_reset_time_stamp")
         || error_body.contains("quotaResetDelay")
+        || error_body.contains("quota_reset_delay")
         || error_body.contains("QUOTA_EXHAUSTED")
         || error_body.contains("RATE_LIMIT_EXCEEDED")
         || error_body.contains("Individual quota reached")
@@ -282,14 +302,16 @@ pub fn explicit_quota_reset_at_ms(body: &str, received_ms: i64) -> Option<i64> {
         match value {
             Value::Object(fields) => fields
                 .iter()
-                .filter_map(|(key, v)| match key.as_str() {
-                    "quotaResetTimeStamp" | "resetTime" => {
+                .filter_map(|(key, v)| {
+                    if RESET_TIMESTAMP_KEYS.contains(&key.as_str()) {
                         let at = OffsetDateTime::parse(v.as_str()?.trim(), &Rfc3339).ok()?;
                         let nanos = u128::try_from(at.unix_timestamp_nanos()).ok()?;
                         i64::try_from(nanos.div_ceil(1_000_000)).ok()
+                    } else if RETRY_DELAY_KEYS.contains(&key.as_str()) {
+                        received_ms.checked_add(quota_delay_ms(v)?)
+                    } else {
+                        latest(v, received_ms)
                     }
-                    "quotaResetDelay" | "retryDelay" => received_ms.checked_add(quota_delay_ms(v)?),
-                    _ => latest(v, received_ms),
                 })
                 .max(),
             Value::Array(items) => items.iter().filter_map(|v| latest(v, received_ms)).max(),
@@ -299,32 +321,43 @@ pub fn explicit_quota_reset_at_ms(body: &str, received_ms: i64) -> Option<i64> {
     latest(&serde_json::from_str(body).ok()?, received_ms)
 }
 
-fn quota_delay_ms(value: &Value) -> Option<i64> {
-    if let Some(mut rest) = value.as_str() {
-        // protobuf 秒数（含小数）或 quotaResetDelay 的复合时长，例如 1h3m4.5s。
-        let mut total_ms = 0.0;
-        if rest.is_empty() {
+fn parse_duration_ms(raw: &str) -> Option<u64> {
+    // protobuf 秒数（含小数）或 quotaResetDelay 的复合时长，例如 45s、1m30s、1h3m4.5s。
+    let mut rest = raw.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let mut total_ms = 0.0_f64;
+    while !rest.is_empty() {
+        let end = rest.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+        if end == 0 {
             return None;
         }
-        while !rest.is_empty() {
-            let end = rest.find(|c: char| !c.is_ascii_digit() && c != '.')?;
-            let number = rest[..end].parse::<f64>().ok()?;
-            let units = [
-                ("ns", 0.000001),
-                ("us", 0.001),
-                ("µs", 0.001),
-                ("ms", 1.0),
-                ("s", 1000.0),
-                ("m", 60_000.0),
-                ("h", 3_600_000.0),
-            ];
-            let (suffix, scale) = units
-                .iter()
-                .find(|(suffix, _)| rest[end..].starts_with(suffix))?;
-            total_ms += number * scale;
-            rest = &rest[end + suffix.len()..];
+        let number = rest[..end].parse::<f64>().ok()?;
+        if !number.is_finite() || number < 0.0 {
+            return None;
         }
-        return (total_ms < i64::MAX as f64).then(|| total_ms.ceil() as i64);
+        let units = [
+            ("ns", 0.000001),
+            ("us", 0.001),
+            ("µs", 0.001),
+            ("ms", 1.0),
+            ("s", 1000.0),
+            ("m", 60_000.0),
+            ("h", 3_600_000.0),
+        ];
+        let (suffix, scale) = units
+            .iter()
+            .find(|(suffix, _)| rest[end..].starts_with(suffix))?;
+        total_ms += number * scale;
+        rest = &rest[end + suffix.len()..];
+    }
+    (total_ms.is_finite() && total_ms < i64::MAX as f64).then(|| total_ms.ceil() as u64)
+}
+
+fn quota_delay_ms(value: &Value) -> Option<i64> {
+    if let Some(raw) = value.as_str() {
+        return i64::try_from(parse_duration_ms(raw)?).ok();
     }
     let seconds = match value.get("seconds") {
         Some(v) => v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok())?,
@@ -343,10 +376,50 @@ fn quota_delay_ms(value: &Value) -> Option<i64> {
     .ok()
 }
 
-/// 从 `quotaResetTimeStamp`（RFC3339）里提取精确恢复时刻（Unix 毫秒）。
+/// 从 `quotaResetTimeStamp` / `quota_reset_time_stamp` / `resetTime` / `reset_time`（RFC3339）
+/// 里提取精确恢复时刻（Unix 毫秒）。优先结构化 JSON 解析，残缺 JSON 再退回文本扫描。
 pub fn parse_reset_timestamp_ms(body: &str) -> Option<i64> {
-    let iso = extract_json_field(body, &["quotaResetTimeStamp", "resetTime"])?;
-    parse_rfc3339_ms(&iso)
+    if let Ok(val) = serde_json::from_str::<Value>(body) {
+        return find_reset_timestamp_in_json(&val);
+    }
+    for key in RESET_TIMESTAMP_KEYS {
+        let needle = format!("\"{key}\"");
+        let mut search = body;
+        while let Some(idx) = search.find(&needle) {
+            let rest = &search[idx + needle.len()..];
+            if let Some(colon) = rest.find(':') {
+                let after = rest[colon + 1..].trim_start();
+                if let Some(stripped) = after.strip_prefix('"') {
+                    if let Some(end) = stripped.find('"') {
+                        if let Some(ts) = parse_rfc3339_ms(&stripped[..end]) {
+                            return Some(ts);
+                        }
+                    }
+                }
+            }
+            search = rest;
+        }
+    }
+    None
+}
+
+fn find_reset_timestamp_in_json(val: &Value) -> Option<i64> {
+    match val {
+        Value::Object(map) => {
+            for key in RESET_TIMESTAMP_KEYS {
+                if let Some(ts) = map
+                    .get(*key)
+                    .and_then(Value::as_str)
+                    .and_then(parse_rfc3339_ms)
+                {
+                    return Some(ts);
+                }
+            }
+            map.values().find_map(find_reset_timestamp_in_json)
+        }
+        Value::Array(items) => items.iter().find_map(find_reset_timestamp_in_json),
+        _ => None,
+    }
 }
 
 fn parse_rfc3339_ms(iso: &str) -> Option<i64> {
@@ -402,10 +475,15 @@ fn find_key_recursive(val: &Value, keys: &[&str]) -> Option<String> {
     }
 }
 
-/// 从 `retryDelay` / `quotaResetDelay`（`"12s"` / `"42h10m"`）或 `"seconds": 12` 里读等待时间。
+/// 从 `retryDelay` / `retry_delay` / `quotaResetDelay` / `quota_reset_delay`
+///（`"12s"` / `"1m30s"` / `{"seconds": 75}`）或 `"seconds": 12` 里读等待时间。
+/// 优先结构化 JSON 解析，残缺 JSON 再退回文本扫描，避免有效 JSON 下非法 camelCase 误扫后续数字字段。
 pub fn parse_retry_delay_ms(body: &str) -> Option<u64> {
-    for key in ["quotaResetDelay", "retryDelay"] {
-        if let Some(tail) = body.split(key).nth(1) {
+    if let Ok(val) = serde_json::from_str::<Value>(body) {
+        return find_retry_delay_in_json(&val);
+    }
+    for key in RETRY_DELAY_KEYS {
+        for tail in body.split(key).skip(1) {
             if let Some(ms) = duration_after(tail) {
                 return Some(ms);
             }
@@ -424,9 +502,48 @@ pub fn parse_retry_delay_ms(body: &str) -> Option<u64> {
     None
 }
 
+fn find_retry_delay_in_json(val: &Value) -> Option<u64> {
+    match val {
+        Value::Object(map) => {
+            for key in RETRY_DELAY_KEYS {
+                if let Some(ms) = map
+                    .get(*key)
+                    .and_then(quota_delay_ms)
+                    .and_then(|ms| u64::try_from(ms).ok())
+                {
+                    return Some(ms);
+                }
+            }
+            if map.contains_key("seconds") || map.contains_key("nanos") {
+                if let Some(ms) = quota_delay_ms(val).and_then(|ms| u64::try_from(ms).ok()) {
+                    return Some(ms);
+                }
+            }
+            map.values().find_map(find_retry_delay_in_json)
+        }
+        Value::Array(items) => items.iter().find_map(find_retry_delay_in_json),
+        _ => None,
+    }
+}
+
 fn duration_after(tail: &str) -> Option<u64> {
+    let after_colon = tail
+        .find(':')
+        .map(|i| tail[i + 1..].trim_start())
+        .unwrap_or_else(|| tail.trim_start());
+    if let Some(stripped) = after_colon.strip_prefix('"') {
+        let token = stripped.split('"').next().unwrap_or(stripped).trim();
+        return parse_duration_ms(token);
+    }
     let start = tail.find(|c: char| c.is_ascii_digit())?;
     let rest = &tail[start..];
+    let token: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == 'µ')
+        .collect();
+    if let Some(ms) = parse_duration_ms(&token) {
+        return Some(ms);
+    }
     let number: String = rest
         .chars()
         .take_while(|c| c.is_ascii_digit() || *c == '.')
@@ -612,5 +729,150 @@ mod tests {
             503,
             r#"{"error":{"details":[{"reason":"MODEL_CAPACITY_EXHAUSTED"}]}}"#
         ));
+    }
+
+    #[test]
+    fn snake_case_protojson_retry_and_reset_fields_are_recognized() {
+        // 1. is_waf_bare_429 对含 snake_case 重试/重置字段的 429 返回 false
+        for body in [
+            r#"{"error":{"code":429,"message":"Resource has been exhausted","details":[{"retry_delay":"45s"}]}}"#,
+            r#"{"error":{"code":429,"message":"Resource has been exhausted","details":[{"metadata":{"quota_reset_delay":"1m30s"}}]}}"#,
+            r#"{"error":{"code":429,"message":"Resource has been exhausted","details":[{"metadata":{"quota_reset_time_stamp":"2099-01-01T00:00:00Z"}}]}}"#,
+        ] {
+            assert!(
+                !is_waf_bare_429(429, body),
+                "含 snake_case 配额退避字段不应被误判为 WAF 假性裸 429: {body}"
+            );
+        }
+
+        // 2. explicit_quota_reset_at_ms / parse_retry_delay_ms / parse_reset_timestamp_ms / model_cooldown_ms
+        assert_eq!(
+            explicit_quota_reset_at_ms(r#"{"retry_delay":"45s"}"#, 10_000),
+            Some(55_000)
+        );
+        assert_eq!(
+            explicit_quota_reset_at_ms(r#"{"quota_reset_delay":"1m30s"}"#, 10_000),
+            Some(100_000)
+        );
+        assert_eq!(
+            explicit_quota_reset_at_ms(r#"{"retry_delay":{"seconds":75}}"#, 10_000),
+            Some(85_000)
+        );
+        assert_eq!(
+            explicit_quota_reset_at_ms(
+                r#"{"quota_reset_time_stamp":"1970-01-01T00:00:12.345678Z"}"#,
+                0
+            ),
+            Some(12_346)
+        );
+        assert_eq!(
+            explicit_quota_reset_at_ms(r#"{"reset_time":"1970-01-01T00:01:00Z"}"#, 0),
+            Some(60_000)
+        );
+
+        assert_eq!(
+            parse_retry_delay_ms(r#"{"retry_delay":"45s"}"#),
+            Some(45_000)
+        );
+        assert_eq!(
+            parse_retry_delay_ms(r#"{"quota_reset_delay":"1m30s"}"#),
+            Some(90_000)
+        );
+        assert_eq!(
+            parse_retry_delay_ms(r#"{"error":{"details":[{"retry_delay":{"seconds":75}}]}}"#),
+            Some(75_000)
+        );
+        assert_eq!(
+            model_cooldown_ms(
+                429,
+                r#"{"error":{"code":429,"message":"Resource has been exhausted","details":[{"retry_delay":"45s"}]}}"#
+            ),
+            Some(45_000)
+        );
+        assert_eq!(
+            model_cooldown_ms(
+                429,
+                r#"{"error":{"code":429,"message":"Resource has been exhausted","details":[{"metadata":{"quota_reset_delay":"1m30s"}}]}}"#
+            ),
+            Some(90_000)
+        );
+        assert_eq!(
+            model_cooldown_ms(
+                429,
+                r#"{"error":{"code":429,"message":"Resource has been exhausted","details":[{"retry_delay":{"seconds":75}}]}}"#
+            ),
+            Some(75_000)
+        );
+
+        // 3. 空/非法 camelCase 自动回退 snake_case，且有效 JSON 下非法 camelCase 不得误扫后续字段数字
+        assert_eq!(
+            parse_retry_delay_ms(r#"{"retryDelay":"","retry_delay":"45s","code":429}"#),
+            Some(45_000)
+        );
+        assert_eq!(
+            parse_retry_delay_ms(
+                r#"{"retryDelay":"not-a-duration","retry_delay":{"seconds":75},"code":429}"#
+            ),
+            Some(75_000)
+        );
+        assert_eq!(
+            parse_retry_delay_ms(r#"{"retryDelay":"not-a-duration","code":429}"#),
+            None
+        );
+        assert_eq!(
+            parse_reset_timestamp_ms(
+                r#"{"quotaResetTimeStamp":"","quota_reset_time_stamp":"1970-01-01T00:01:00Z"}"#
+            ),
+            Some(60_000)
+        );
+        assert_eq!(
+            parse_reset_timestamp_ms(
+                r#"{"quotaResetTimeStamp":"invalid","reset_time":"1970-01-01T00:02:00Z"}"#
+            ),
+            Some(120_000)
+        );
+        assert_eq!(
+            explicit_quota_reset_at_ms(
+                r#"{"retryDelay":"bad","retry_delay":"1m30s","code":429}"#,
+                5_000
+            ),
+            Some(95_000)
+        );
+    }
+
+    #[test]
+    fn classifies_tos_violation_contact_support_variants_with_multiple_error_info() {
+        for reason in [
+            "TOS_VIOLATION_CONTACT_SUPPORT",
+            "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT",
+        ] {
+            let body = format!(
+                r#"{{
+                    "error": {{
+                        "code": 403,
+                        "message": "Permission denied",
+                        "details": [
+                            {{
+                                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                                "reason": "CONSUMER_SUSPENDED",
+                                "metadata": {{"service": "cloudaicompanion.googleapis.com"}}
+                            }},
+                            {{
+                                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                                "reason": "{reason}",
+                                "metadata": {{"appeal_url": "https://support.google.com/code/contact/appeal"}}
+                            }}
+                        ]
+                    }}
+                }}"#
+            );
+            assert_eq!(
+                classify_403(&body),
+                ForbiddenKind::TosViolation {
+                    appeal_url: Some("https://support.google.com/code/contact/appeal".into())
+                },
+                "reason={reason}"
+            );
+        }
     }
 }

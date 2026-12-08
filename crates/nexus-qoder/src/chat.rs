@@ -173,7 +173,25 @@ fn messages_of(turns: &[InTurn]) -> Vec<Value> {
     if !system.is_empty() {
         out.push(json!({ "role": "system", "content": system }));
     }
+    let mut pending_tool_images: Vec<InImage> = Vec::new();
+    let flush_tool_images = |out: &mut Vec<Value>, imgs: &mut Vec<InImage>| {
+        if imgs.is_empty() {
+            return;
+        }
+        let mut parts = vec![json!({ "type": "text", "text": "[Attached tool result image(s)]" })];
+        for image in imgs.drain(..) {
+            parts.push(json!({
+                "type": "image_url",
+                "image_url": { "url": format!("data:{};base64,{}", image.mime, image.data) },
+            }));
+        }
+        out.push(json!({ "role": "user", "content": parts }));
+    };
+
     for turn in turns {
+        if turn.role != InRole::Tool {
+            flush_tool_images(&mut out, &mut pending_tool_images);
+        }
         match turn.role {
             InRole::System => {}
             InRole::User => out.push(user_message(turn)),
@@ -187,17 +205,19 @@ fn messages_of(turns: &[InTurn]) -> Vec<Value> {
                         .map(|c| c.id.clone())
                         .unwrap_or_default()
                 };
-                if id.is_empty() && turn.text.is_empty() {
+                if id.is_empty() && turn.text.is_empty() && turn.images.is_empty() {
                     continue;
                 }
+                pending_tool_images.extend(turn.images.iter().cloned());
                 out.push(json!({
                     "role": "tool",
                     "tool_call_id": id,
-                    "content": turn.text,
+                    "content": if turn.text.is_empty() { " ".into() } else { turn.text.clone() },
                 }));
             }
         }
     }
+    flush_tool_images(&mut out, &mut pending_tool_images);
     out
 }
 

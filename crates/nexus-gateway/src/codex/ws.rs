@@ -416,7 +416,7 @@ fn is_loopback_or_private_bypass(host: &str) -> bool {
     }
 }
 
-async fn connect_tcp_maybe_proxied(host: &str, port: u16) -> Result<TcpStream, String> {
+pub(crate) async fn connect_tcp_maybe_proxied(host: &str, port: u16) -> Result<TcpStream, String> {
     let proxy_opt = outbound::current_proxy();
     match proxy_opt {
         Some(proxy_raw) if !is_loopback_or_private_bypass(host) => {

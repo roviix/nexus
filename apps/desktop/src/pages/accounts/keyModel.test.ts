@@ -5,6 +5,7 @@ import {
   formatLabel,
   formatPath,
   hostOf,
+  PRESETS,
   primaryModel,
   providerBucket,
   providerHealth,
@@ -32,10 +33,14 @@ describe("provider model lists", () => {
 
   it("labels formats, their paths and where the key goes", () => {
     expect(formatLabel("openai_chat")).toBe("OpenAI Chat");
+    expect(formatLabel("gemini")).toBe("Gemini");
     expect(formatPath("anthropic")).toBe("/v1/messages");
     expect(formatPath("openai_responses")).toBe("/responses");
+    expect(formatPath("gemini")).toBe("/v1beta/models");
     expect(authHeaderLabel("anthropic", "api_key")).toBe("x-api-key");
     expect(authHeaderLabel("anthropic", "auth_token")).toBe("Authorization: Bearer");
+    expect(authHeaderLabel("gemini", "api_key")).toBe("x-goog-api-key");
+    expect(authHeaderLabel("gemini", "auth_token")).toBe("Authorization: Bearer");
     // OpenAI 兼容的两种只认 Bearer：表单里存着的 authField 对它们不起作用。
     expect(authHeaderLabel("openai_chat", "api_key")).toBe("Authorization: Bearer");
   });
@@ -43,6 +48,28 @@ describe("provider model lists", () => {
   it("shows only the host on cards and survives a bad URL", () => {
     expect(hostOf("https://api.deepseek.com/anthropic")).toBe("api.deepseek.com");
     expect(hostOf("not a url")).toBe("not a url");
+  });
+
+  it("includes domestic Coding Plan presets with prefilled models", () => {
+    const ids = PRESETS.map((p) => p.id);
+    expect(ids).toEqual(
+      expect.arrayContaining([
+        "volcengine-coding",
+        "dashscope-coding",
+        "zhipu-coding",
+        "kimi-coding",
+        "minimax-coding",
+      ]),
+    );
+    for (const id of ["volcengine-coding", "dashscope-coding", "zhipu-coding", "kimi-coding", "minimax-coding"]) {
+      const p = PRESETS.find((x) => x.id === id)!;
+      expect(p.format).toBe("anthropic");
+      expect(p.models?.length).toBeGreaterThan(0);
+    }
+    const iflow = PRESETS.find((x) => x.id === "iflow")!;
+    expect(iflow.baseUrl).toBe("https://apis.iflow.cn/v1");
+    expect(iflow.format).toBe("openai_chat");
+    expect(iflow.models?.length).toBeGreaterThan(0);
   });
 });
 

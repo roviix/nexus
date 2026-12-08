@@ -12,6 +12,13 @@ serde.workspace = true
 serde_json.workspace = true
 rusqlite.workspace = true
 tracing.workspace = true
+base64.workspace = true
+# Grok Build 3.33+（Electron safeStorage）把 cursorAuth/accessToken 与 refreshToken
+# 加密成 `cursor-safe-storage:v1:<base64>` 存入 state.vscdb。纯 Rust 解密（macOS v10/v11，Windows DPAPI）。
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha1 = "0.10"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
 
 [features]
 # 测试替身（FakeCursor）。只给依赖方的 dev-dependencies 用，发布构建里不编进来。

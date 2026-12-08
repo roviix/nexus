@@ -569,6 +569,229 @@ CREATE INDEX gateway_requests_at_ok ON gateway_requests(at_ms DESC, ok);
 CREATE INDEX gateway_requests_subkey_at ON gateway_requests(sub_key_id, at_ms DESC);
 "#,
         ),
+        // v28：豆包工作（Doubao Work）与腾讯 WorkBuddy / CodeBuddy 账号。
+        // 按 ARCHITECTURE §5.3 分表存放，业务表里不存任何凭证（Cookie 与 OAuth token 只进 secrets）。
+        M::up(
+            r#"
+CREATE TABLE doubao_accounts (
+  id              TEXT PRIMARY KEY,
+  account_ref     TEXT UNIQUE NOT NULL,
+  display_name    TEXT,
+  device_id       TEXT NOT NULL,
+  web_id          TEXT,
+  status          TEXT NOT NULL,
+  enabled         INTEGER NOT NULL DEFAULT 1,
+  note            TEXT,
+  usage_json      TEXT,
+  last_checked_at TEXT,
+  last_error      TEXT,
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL
+);
+CREATE TABLE workbuddy_accounts (
+  id                TEXT PRIMARY KEY,
+  account_ref       TEXT UNIQUE NOT NULL,
+  backend           TEXT NOT NULL,
+  endpoint          TEXT NOT NULL,
+  uid               TEXT,
+  nickname          TEXT,
+  email             TEXT,
+  enterprise_id     TEXT,
+  domain            TEXT,
+  machine_id        TEXT NOT NULL,
+  status            TEXT NOT NULL,
+  enabled           INTEGER NOT NULL DEFAULT 1,
+  note              TEXT,
+  has_refresh       INTEGER NOT NULL DEFAULT 0,
+  access_expires_at TEXT,
+  usage_json        TEXT,
+  models_json       TEXT,
+  last_checked_at   TEXT,
+  last_error        TEXT,
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
+);
+"#,
+        ),
+        // v29：GitHub Copilot、Trae（国内版/国际版）、Tabbit 浏览器与 Amazon Quick 账号。
+        // 所有敏感令牌、Cookie、刷新凭证与设备私钥统一存入 secrets 表，业务表仅保存可安全导出的元数据。
+        M::up(
+            r#"
+CREATE TABLE copilot_accounts (
+  id                TEXT PRIMARY KEY,
+  account_ref       TEXT UNIQUE NOT NULL,
+  github_host       TEXT NOT NULL,
+  login             TEXT,
+  email             TEXT,
+  plan              TEXT,
+  api_endpoint      TEXT NOT NULL,
+  status            TEXT NOT NULL,
+  enabled           INTEGER NOT NULL DEFAULT 1,
+  note              TEXT,
+  token_expires_at  TEXT,
+  usage_json        TEXT,
+  models_json       TEXT,
+  last_checked_at   TEXT,
+  last_error        TEXT,
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
+);
+CREATE TABLE trae_accounts (
+  id                 TEXT PRIMARY KEY,
+  account_ref        TEXT UNIQUE NOT NULL,
+  backend            TEXT NOT NULL,
+  endpoint           TEXT NOT NULL,
+  auth_host          TEXT NOT NULL,
+  uid                TEXT,
+  screen_name        TEXT,
+  region             TEXT,
+  enterprise_host    TEXT,
+  client_id          TEXT NOT NULL,
+  device_id          TEXT NOT NULL,
+  machine_id         TEXT NOT NULL,
+  device_public_key  TEXT,
+  status             TEXT NOT NULL,
+  enabled            INTEGER NOT NULL DEFAULT 1,
+  note               TEXT,
+  has_refresh        INTEGER NOT NULL DEFAULT 0,
+  access_expires_at  TEXT,
+  usage_json         TEXT,
+  models_json        TEXT,
+  checkin_json       TEXT,
+  last_checked_at    TEXT,
+  last_error         TEXT,
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL
+);
+CREATE TABLE tabbit_accounts (
+  id              TEXT PRIMARY KEY,
+  account_ref     TEXT UNIQUE NOT NULL,
+  site            TEXT NOT NULL,
+  uid             TEXT,
+  display_name    TEXT,
+  device_hash     TEXT NOT NULL,
+  status          TEXT NOT NULL,
+  enabled         INTEGER NOT NULL DEFAULT 1,
+  note            TEXT,
+  expires_at      TEXT,
+  usage_json      TEXT,
+  models_json     TEXT,
+  checkin_json    TEXT,
+  last_checked_at TEXT,
+  last_error      TEXT,
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL
+);
+CREATE TABLE quick_accounts (
+  id                TEXT PRIMARY KEY,
+  account_ref       TEXT UNIQUE NOT NULL,
+  email             TEXT,
+  display_name      TEXT,
+  aws_account_id    TEXT,
+  actor_arn         TEXT,
+  tenant_url        TEXT NOT NULL,
+  ws_host           TEXT NOT NULL,
+  region            TEXT NOT NULL,
+  device_id         TEXT NOT NULL,
+  plan              TEXT,
+  status            TEXT NOT NULL,
+  enabled           INTEGER NOT NULL DEFAULT 1,
+  note              TEXT,
+  has_refresh       INTEGER NOT NULL DEFAULT 0,
+  access_expires_at TEXT,
+  usage_json        TEXT,
+  last_checked_at   TEXT,
+  last_error        TEXT,
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
+);
+"#,
+        ),
+        // v30：ZCode 用量快照列 + Kimi Work、MiniMax Code、阶跃星辰 StepCode、美团妙手 CatPaw 账号表（秘密统一入 secrets 表）。
+        M::up(
+            r#"
+ALTER TABLE zcode_accounts ADD COLUMN usage_json TEXT;
+
+CREATE TABLE kimi_work_accounts (
+  id              TEXT PRIMARY KEY,
+  account_ref     TEXT UNIQUE NOT NULL,
+  user_id         TEXT,
+  display_name    TEXT,
+  device_id       TEXT NOT NULL,
+  status          TEXT NOT NULL,
+  enabled         INTEGER NOT NULL DEFAULT 1,
+  note            TEXT,
+  has_web_refresh INTEGER NOT NULL DEFAULT 0,
+  web_expires_at  TEXT,
+  usage_json      TEXT,
+  models_json     TEXT,
+  last_checked_at TEXT,
+  last_error      TEXT,
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL
+);
+
+CREATE TABLE minimax_accounts (
+  id                TEXT PRIMARY KEY,
+  account_ref       TEXT UNIQUE NOT NULL,
+  backend           TEXT NOT NULL,
+  uid               TEXT,
+  email             TEXT,
+  display_name      TEXT,
+  group_id          TEXT,
+  plan              TEXT,
+  status            TEXT NOT NULL,
+  enabled           INTEGER NOT NULL DEFAULT 1,
+  note              TEXT,
+  has_refresh       INTEGER NOT NULL DEFAULT 0,
+  access_expires_at TEXT,
+  usage_json        TEXT,
+  models_json       TEXT,
+  last_checked_at   TEXT,
+  last_error        TEXT,
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
+);
+
+CREATE TABLE stepcode_accounts (
+  id              TEXT PRIMARY KEY,
+  account_ref     TEXT UNIQUE NOT NULL,
+  backend         TEXT NOT NULL,
+  uid             TEXT,
+  display_name    TEXT,
+  device_id       TEXT NOT NULL,
+  plan            TEXT,
+  status          TEXT NOT NULL,
+  enabled         INTEGER NOT NULL DEFAULT 1,
+  note            TEXT,
+  has_oasis       INTEGER NOT NULL DEFAULT 0,
+  usage_json      TEXT,
+  models_json     TEXT,
+  last_checked_at TEXT,
+  last_error      TEXT,
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL
+);
+
+CREATE TABLE catpaw_accounts (
+  id              TEXT PRIMARY KEY,
+  account_ref     TEXT UNIQUE NOT NULL,
+  uid             TEXT,
+  display_name    TEXT,
+  email           TEXT,
+  plan            TEXT,
+  status          TEXT NOT NULL,
+  enabled         INTEGER NOT NULL DEFAULT 1,
+  note            TEXT,
+  usage_json      TEXT,
+  models_json     TEXT,
+  last_checked_at TEXT,
+  last_error      TEXT,
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL
+);
+"#,
+        ),
     ])
 }
 

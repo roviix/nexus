@@ -191,6 +191,12 @@ pub fn guess_channel(shared_channels: &[String], model: &str) -> String {
     }
     let by_name = if m.contains("kiro") {
         Some("kiro")
+    } else if m.contains("composer") || m.contains("cursor") || m.contains("nano-banana") {
+        Some("cursor")
+    } else if m.contains("doubao") {
+        Some("doubao")
+    } else if m.contains("workbuddy") || m.contains("codebuddy") || m.contains("hunyuan") {
+        Some("workbuddy")
     } else if m.contains("claude") {
         Some("claude")
     } else if m.contains("gpt")
@@ -200,7 +206,7 @@ pub fn guess_channel(shared_channels: &[String], model: &str) -> String {
         || m.starts_with("o4")
     {
         Some("chatgpt")
-    } else if m.contains("gemini") {
+    } else if m.contains("gemini") || m.contains("imagen") {
         Some("antigravity")
     } else if m.contains("grok") {
         Some("grok")
@@ -1118,6 +1124,8 @@ impl MeshService {
                 fingerprint: e2e::fingerprint_of(&provider_pk),
                 paired_at: now,
                 last_seen_at: now,
+                peer_version: None,
+                outdated: false,
             };
             cfg.peers.retain(|p| p.node_id != peer.node_id);
             cfg.peers.push(peer.clone());
@@ -1315,7 +1323,7 @@ impl MeshService {
         &self,
         peer_node_id: &str,
         is_self: bool,
-    ) -> Result<(Vec<String>, Vec<String>, u32), String> {
+    ) -> Result<(Vec<String>, Vec<String>, u32, Option<String>, bool), String> {
         if is_self {
             let cfg = self.config.read().await;
             let chans: Vec<String> = cfg
@@ -1326,7 +1334,13 @@ impl MeshService {
                 .collect();
             let hook_guard = self.catalog_hook.read().unwrap_or_else(|p| p.into_inner());
             let mods = shared_models_with_hook(&cfg, hook_guard.as_ref());
-            Ok((chans, mods, 1u32))
+            Ok((
+                chans,
+                mods,
+                1u32,
+                Some(env!("CARGO_PKG_VERSION").to_string()),
+                false,
+            ))
         } else {
             let started = Instant::now();
             let mut rx = self
@@ -1354,13 +1368,20 @@ impl MeshService {
             struct Synced {
                 channels: Vec<String>,
                 models: Vec<String>,
+                #[serde(default)]
+                mesh_protocol: Option<u32>,
+                #[serde(default)]
+                client_version: Option<String>,
             }
             let parsed: Synced =
                 serde_json::from_str(&buf).map_err(|e| format!("解析远端目录失败：{e}"))?;
+            let outdated = parsed.mesh_protocol.unwrap_or(1) < types::CURRENT_MESH_PROTOCOL;
             Ok((
                 parsed.channels,
                 parsed.models,
                 started.elapsed().as_millis().max(1) as u32,
+                parsed.client_version,
+                outdated,
             ))
         }
     }
@@ -1375,7 +1396,7 @@ impl MeshService {
                 .ok_or_else(|| "没有找到这个 Mesh 节点".to_string())?
                 .is_self
         };
-        let (channels, models, latency_ms) =
+        let (channels, models, latency_ms, peer_version, outdated) =
             self.fetch_peer_catalog_data(peer_node_id, is_self).await?;
 
         let mut cfg = self.config.write().await;
@@ -1389,6 +1410,8 @@ impl MeshService {
         peer.latency_ms = latency_ms;
         peer.last_seen_at = now_secs();
         peer.status = "connected".to_string();
+        peer.peer_version = peer_version;
+        peer.outdated = outdated;
         let out = peer.clone();
         self.set_peers_snapshot(&cfg.peers);
         self.notify_save(&mut cfg);
@@ -1410,18 +1433,22 @@ impl MeshService {
             )
             .await;
             match fetched {
-                Ok(Ok((channels, models, latency_ms))) => {
+                Ok(Ok((channels, models, latency_ms, peer_version, outdated))) => {
                     let mut cfg = self.config.write().await;
                     if let Some(peer) = cfg.peers.iter_mut().find(|item| item.node_id == p.node_id)
                     {
                         let changed = peer.shared_channels != channels
                             || peer.remote_models != models
-                            || peer.status != "connected";
+                            || peer.status != "connected"
+                            || peer.outdated != outdated
+                            || peer.peer_version != peer_version;
                         peer.shared_channels = channels;
                         peer.remote_models = models;
                         peer.latency_ms = latency_ms;
                         peer.last_seen_at = now_secs();
                         peer.status = "connected".to_string();
+                        peer.peer_version = peer_version;
+                        peer.outdated = outdated;
                         self.set_peers_snapshot(&cfg.peers);
                         if changed {
                             changed_count += 1;
@@ -2158,6 +2185,8 @@ mod tests {
             fingerprint: String::new(),
             paired_at: 0,
             last_seen_at: 0,
+            peer_version: None,
+            outdated: false,
         }
     }
 

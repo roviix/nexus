@@ -9,8 +9,12 @@ use serde::{Deserialize, Serialize};
 pub enum QoderBackend {
     /// `qoder.com` / `api3.qoder.sh`。
     Global,
-    /// `qoder.com.cn` / `gateway.qoder.com.cn`。
+    /// `qoder.cn` / `gateway.qoder.com.cn`。
     Cn,
+    /// `qoder.com.cn`（团队版） / `gateway.qoder.com.cn`。
+    Team,
+    /// `gateway.qwenwork.cn`（千问办公）。
+    Qwenwork,
 }
 
 impl QoderBackend {
@@ -18,12 +22,18 @@ impl QoderBackend {
         match self {
             QoderBackend::Global => "global",
             QoderBackend::Cn => "cn",
+            QoderBackend::Team => "team",
+            QoderBackend::Qwenwork => "qwenwork",
         }
     }
 
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "cn" | "qoder-cn" | "china" | "国内" => QoderBackend::Cn,
+            "team" | "qoder-team" | "qoder.com.cn" | "团队" | "团队版" => QoderBackend::Team,
+            "qwenwork" | "qwen-work" | "gateway.qwenwork.cn" | "千问办公" => {
+                QoderBackend::Qwenwork
+            }
+            "cn" | "qoder-cn" | "qoder.cn" | "china" | "国内" => QoderBackend::Cn,
             _ => QoderBackend::Global,
         }
     }
@@ -32,6 +42,8 @@ impl QoderBackend {
         match self {
             QoderBackend::Global => "Qoder",
             QoderBackend::Cn => "Qoder CN",
+            QoderBackend::Team => "Qoder 团队版",
+            QoderBackend::Qwenwork => "千问办公",
         }
     }
 }

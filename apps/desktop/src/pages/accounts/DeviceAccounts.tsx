@@ -28,6 +28,8 @@ import {
   onClaudeLogin,
   onGrokLogin,
   onKiroLogin,
+  onQoderLogin,
+  onZcodeLogin,
   qoder,
   zcode,
 } from "../../ipc/api";
@@ -101,7 +103,10 @@ interface Spec {
    * 口被占了再把地址栏贴回来。和设备码二选一。
    * 返回的地址由弹窗自己打开；取消时调 `api.loginCancel`。
    */
-  prepareOauth?: (note?: string) => Promise<{
+  prepareOauth?: (
+    note?: string,
+    provider?: string,
+  ) => Promise<{
     authorizeUrl: string;
     loginId?: string;
     callbackListening?: boolean;
@@ -124,15 +129,15 @@ const EMPTY_TAIL = "凭证只存在这台电脑上，放进通道后接入里的
 
 const GROK: Spec = {
   id: "grok",
-  title: "Grok Build",
-  emptyBody: `Grok Build 订阅号或一把 xAI API Key 都行，${EMPTY_TAIL}`,
+  title: "Grok Build CLI",
+  emptyBody: `Grok Build 终端订阅号或一把 xAI API Key 都行，${EMPTY_TAIL}`,
   addSubtitle: "订阅号走 xAI 设备码授权；也可以直接贴一把 xAI API Key。凭证只存在这台电脑上。",
   oauthHint: "浏览器会打开 xAI 的设备码页。把下面那串码输进去，用 X 账号同意即可——没有回调地址可贴。",
   waitingHint: "在打开的页面里输入这串码，用 X 账号登录并同意。",
-  cliTab: "从本机 Grok CLI",
+  cliTab: "从本机 Grok Build CLI",
   cliHint: (
     <>
-      读取本机 <code className="mono">~/.grok/auth.json</code>，也就是 Grok CLI 登录留下的态。文件不动，只把凭证收进 Nexus。
+      读取本机 <code className="mono">~/.grok/auth.json</code>，也就是 Grok Build 终端登录留下的态。文件不动，只把凭证收进 Nexus。
     </>
   ),
   pastePlaceholder:
@@ -177,43 +182,91 @@ const KIRO: Spec = {
 const ZCODE: Spec = {
   id: "zcode",
   title: "ZCode",
-  emptyBody: `在官方 ZCode 客户端登录一次就能导入，${EMPTY_TAIL}`,
+  emptyBody: `打开浏览器登录智谱或 Z.ai 账号，或导入本机 ZCode 客户端就行，${EMPTY_TAIL}`,
   addSubtitle:
-    "ZCode 没有单独的授权流程：在官方客户端里登录一次，这里直接读它留下的凭证。也可以自己贴一把 API key。",
-  // 没有 loginStart，这两条用不上，但 Spec 要求非空。
-  oauthHint: "",
-  waitingHint: "",
+    "可以直接在浏览器里登录智谱或 Z.ai 账号，也可以读取本机 ZCode 客户端凭证或粘贴编码套餐密钥。凭证只存在这台电脑上。",
+  oauthHint: "打开浏览器登录并同意授权后会自动回到这里，把账号下的编码套餐与体验套餐一并收进来。",
+  waitingHint: "浏览器已打开。在网页完成登录并同意后会自动回到这里。",
   cliTab: "从本机 ZCode 客户端",
   cliHint: (
     <>
-      读取 <code className="mono">~/.zcode/v2/credentials.json</code>，也就是官方客户端登录后留下的态。文件不动，只把凭证收进 Nexus。一次会把里面所有套餐都收进来——个人版、团队版各算一个号，额度是分开的。
+      读取 <code className="mono">~/.zcode/v2/credentials.json</code>，也就是官方客户端登录后留下的文件。原文件不动，只把凭证收进 Nexus；个人版、团队版各算一个号，额度分开统计。
       <br />
-      这个文件的加密密钥绑了本机用户名与主目录，<strong>不能从别的电脑拷过来</strong>。
+      这个文件的加密密钥绑定了本机用户名与主目录，<strong>不能从别的电脑拷过来</strong>。
     </>
   ),
   pastePlaceholder:
-    "三种写法都认：\n· 一行 {apiKeyId}.{apiKeySecret}\n· 一整份 credentials.json 的原文\n· 体验套餐的 JWT",
+    "三种写法都认：\n· 一行 {apiKeyId}.{apiKeySecret}\n· 一整份 credentials.json 的原文\n· 体验套餐的登录令牌",
+  pasteBackends: [
+    { id: "bigmodel", label: "智谱开放平台" },
+    { id: "zai", label: "Z.ai" },
+  ],
   labelPrefix: "zcode",
-  api: zcode,
+  api: {
+    list: zcode.list,
+    loginCancel: () => zcode.loginCancel(),
+    importLocal: zcode.importLocal,
+    importText: zcode.importText,
+    refreshQuota: zcode.refreshQuota,
+    remove: zcode.remove,
+    setEnabled: zcode.setEnabled,
+    setNote: zcode.setNote,
+    setCurrent: zcode.setCurrent,
+    resetLane: zcode.resetLane,
+  },
+  prepareOauth: (note, provider) => zcode.loginStart(provider, note),
+  listenPkce: onZcodeLogin,
+  oauthProviders: [
+    { id: "bigmodel", label: "智谱开放平台", desc: "国内 open.bigmodel.cn 账号下的 GLM 编码套餐与赠送额度。" },
+    { id: "zai_cn", label: "Z.ai 国内", desc: "Z.ai 国内登录入口。" },
+    { id: "zai", label: "Z.ai 国际", desc: "Z.ai 国际站账号下的编码套餐。" },
+  ],
   probeLocal: zcode.probeClient,
 };
 
 const QODER: Spec = {
   id: "qoder",
   title: "Qoder",
-  emptyBody: `贴一把 Qoder 的 Personal Access Token 就行，${EMPTY_TAIL}`,
-  addSubtitle: "在 Qoder 的集成页创建一把 Personal Access Token。国际版和国内版要分开贴，各算一个号。",
-  oauthHint: "",
-  waitingHint: "",
-  cliTab: "",
-  cliHint: null,
-  pastePlaceholder: "一行一把 Personal Access Token。\n某一行想换边，写成 cn pt-… 或 global pt-…",
+  emptyBody: `用浏览器登录 Qoder / 千问办公，或导入本机客户端、粘贴个人令牌都行，${EMPTY_TAIL}`,
+  addSubtitle: "支持浏览器直接登录（国内版、国际版、团队版、千问办公），也可以读取本机客户端登录态或粘贴个人令牌。",
+  oauthHint: "浏览器会打开对应站点的登录页，登录同意后自动回到这里，无需手动复制粘贴。",
+  waitingHint: "浏览器已打开。在页面里登录并确认授权后会自动回到这里。",
+  cliTab: "从本机 Qoder 客户端",
+  cliHint: (
+    <>
+      读取本机 Qoder 桌面端留下的登录缓存，文件原处不动，只把登录态收进 Nexus。
+    </>
+  ),
+  pastePlaceholder:
+    "这几种都认：\n· 一行一把个人令牌（pt-…）\n· 授权完成后跳转地址栏里的整条链接\n· 某一行想指定站点，写成 cn pt-… / global pt-… / team pt-… / qwenwork pt-…",
   pasteBackends: [
-    { id: "global", label: "国际版" },
     { id: "cn", label: "国内版" },
+    { id: "global", label: "国际版" },
+    { id: "team", label: "团队版" },
+    { id: "qwenwork", label: "千问办公" },
   ],
   labelPrefix: "qoder",
-  api: qoder,
+  api: {
+    list: qoder.list,
+    loginCancel: () => qoder.loginCancel(),
+    importLocal: qoder.importLocal,
+    importText: qoder.importText,
+    refreshQuota: qoder.refreshQuota,
+    remove: qoder.remove,
+    setEnabled: qoder.setEnabled,
+    setNote: qoder.setNote,
+    setCurrent: qoder.setCurrent,
+    resetLane: qoder.resetLane,
+  },
+  prepareOauth: (note, provider) => qoder.loginStart(provider, note),
+  listenPkce: onQoderLogin,
+  oauthProviders: [
+    { id: "cn", label: "国内版", desc: "qoder.cn 国内个人订阅与额度。" },
+    { id: "global", label: "国际版", desc: "qoder.com 国际站个人与团队订阅。" },
+    { id: "team", label: "团队版", desc: "qoder.com.cn 国内企业与团队席位。" },
+    { id: "qwenwork", label: "千问办公", desc: "千问办公账号登录。" },
+  ],
+  probeLocal: qoder.probeLocal,
 };
 
 const CLAUDE: Spec = {
@@ -335,11 +388,12 @@ const CARD_HEIGHT: Record<string, number> = { grok: 186, kiro: 186, zcode: 161, 
 
 function DeviceAccounts({ spec }: { spec: Spec; tabs: ReactNode; onGo: (r: Route) => void }) {
   const [kiroActiveId, setKiroActiveId] = useState<string | null>(null);
+  const [grokActiveId, setGrokActiveId] = useState<string | null>(null);
   const page = useDevicePage({
     platform: spec.id,
     title: spec.title,
     list: spec.api.list,
-    // Kiro：本机 IDE 此刻登着哪个号。读的是本机一个小文件，跟着列表一起读、一起轮询也不贵。
+    // Kiro / Grok Build CLI：本机客户端此刻登着哪个号。读的是本机一个小文件，跟着列表一起读、一起轮询也不贵。
     also:
       spec.id === "kiro"
         ? async () => {
@@ -349,7 +403,15 @@ function DeviceAccounts({ spec }: { spec: Spec; tabs: ReactNode; onGo: (r: Route
               /* 读不到就当 IDE 没登着这里的号，卡上不标。 */
             }
           }
-        : undefined,
+        : spec.id === "grok"
+          ? async () => {
+              try {
+                setGrokActiveId((await grok.activeClient())?.accountId ?? null);
+              } catch {
+                /* 读不到就当本机终端没登着这里的号，卡上不标。 */
+              }
+            }
+          : undefined,
     nameOf: (a) => labelOf(a, spec.labelPrefix),
     titleOf: spec.id === "qoder" ? qoderTitle : undefined,
     api: spec.api,
@@ -408,7 +470,7 @@ function DeviceAccounts({ spec }: { spec: Spec; tabs: ReactNode; onGo: (r: Route
     };
     switch (spec.id) {
       case "grok":
-        return <GrokAccountCard key={a.id} {...base} prefix={spec.labelPrefix} />;
+        return <GrokAccountCard key={a.id} {...base} prefix={spec.labelPrefix} isClientActive={grokActiveId === a.id} />;
       case "kiro":
         return <KiroAccountCard key={a.id} {...base} prefix={spec.labelPrefix} isClientActive={kiroActiveId === a.id} />;
       case "zcode":
@@ -438,7 +500,14 @@ function DeviceAccounts({ spec }: { spec: Spec; tabs: ReactNode; onGo: (r: Route
         <KiroDrawer {...base} clientActive={kiroActiveId === selected.id} onSwitchedClient={page.reload} />
       ) : null}
 
-      {base && spec.id === "grok" ? <GrokDrawer {...base} onMediaChanged={page.reload} /> : null}
+      {selected && base && spec.id === "grok" ? (
+        <GrokDrawer
+          {...base}
+          clientActive={grokActiveId === selected.id}
+          onSwitchedClient={page.reload}
+          onMediaChanged={page.reload}
+        />
+      ) : null}
 
       {base && spec.id === "qoder" ? <QoderDrawer {...base} /> : null}
 
@@ -700,7 +769,7 @@ export function AddModal({
 
   async function startPkce() {
     await snapshot();
-    const started = await spec.prepareOauth!(noteArg);
+    const started = await spec.prepareOauth!(noteArg, oauthProvider);
     setPkceUrl(started.authorizeUrl);
     setPkceId(started.loginId ?? null);
     setPkceListening(!!started.callbackListening);
@@ -708,7 +777,7 @@ export function AddModal({
   }
 
   async function completePkce() {
-    await spec.api.importText(callback, noteArg);
+    await spec.api.importText(callback, noteArg, spec.oauthProviders ? oauthProvider : undefined);
     pkceRef.current = null;
     await finish.current();
   }
@@ -833,9 +902,22 @@ export function AddModal({
 
   let oauthBody: ReactNode = null;
   if (spec.prepareOauth) {
-    // PKCE（Claude / Antigravity）：本机回调口在听就只等着；口被占了才露出「贴地址」。
+    // 浏览器回调 / 轮询授权：本机在听或后台轮询时只等着；本机端口被占才露出「贴地址」。
     oauthBody = !pkceUrl ? (
       <div className="dev-add-sect">
+        {spec.oauthProviders ? (
+          <div className="dev-add-field">
+            <span className="dev-add-k">登录站点</span>
+            <Segmented<string>
+              size="sm"
+              value={oauthProvider}
+              items={spec.oauthProviders.map((p) => ({ value: p.id, label: p.label, disabled: working }))}
+              onChange={setOauthProvider}
+              label="登录站点"
+            />
+            {provider?.desc ? <span className="faint tiny">{provider.desc}</span> : null}
+          </div>
+        ) : null}
         <p className="muted dev-add-p">{spec.oauthHint}</p>
         {noteInput}
       </div>

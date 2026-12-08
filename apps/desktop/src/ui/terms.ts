@@ -22,7 +22,7 @@ export const T = {
   works: "作品库",
   sourcesGroup: "号源",
   /** 准备下线：侧栏已不摆它，只剩两页顶上那组页签还这么叫。 */
-  cursorHub: "Cursor 专属",
+  cursorHub: "桌面切号与补丁",
   cursorSwitch: "切号",
   cursorPatch: "计费补丁",
   gateway: "本地网关",

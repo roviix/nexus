@@ -89,6 +89,46 @@ id_type!(
     GeminiWebAccountId,
     "一个 Gemini 网页账号的 id。凭证是浏览器 Cookie，和反重力的 OAuth 不是同一套。"
 );
+id_type!(
+    DoubaoAccountId,
+    "一个豆包工作账号的 id。凭证是浏览器 Cookie，分表存放。"
+);
+id_type!(
+    WorkbuddyAccountId,
+    "一个腾讯 WorkBuddy / CodeBuddy 账号的 id。国内版与国际版是两条独立账号，凭证分表存放。"
+);
+id_type!(
+    CopilotAccountId,
+    "一个 GitHub Copilot 账号的 id。支持 GitHub.com 与企业版独立域名，凭证分表存放。"
+);
+id_type!(
+    TraeAccountId,
+    "一个 Trae 账号的 id。国内版与国际版独立分账号，凭证分表存放。"
+);
+id_type!(
+    TabbitAccountId,
+    "一个 Tabbit 浏览器账号的 id。国内站与国际站分账号存放，Cookie 独立进密码库。"
+);
+id_type!(
+    QuickAccountId,
+    "一个 Amazon Quick 账号的 id。支持浏览器授权与本地会话导入，凭证独立存放。"
+);
+id_type!(
+    KimiWorkAccountId,
+    "一个 Kimi Work 桌面套餐账号的 id。支持桌面端会话导入与月度共享额度查询，凭证分表存放。"
+);
+id_type!(
+    MinimaxAccountId,
+    "一个 MiniMax Code 账号的 id。国内版与国际版独立分账号，凭证分表存放。"
+);
+id_type!(
+    StepcodeAccountId,
+    "一个阶跃星辰 StepCode 账号的 id。国内版与国际版独立分账号，凭证分表存放。"
+);
+id_type!(
+    CatpawAccountId,
+    "一个美团妙手 CatPaw 账号的 id。浏览器授权与本机会话导入共用，凭证分表存放。"
+);
 
 #[cfg(test)]
 mod tests {

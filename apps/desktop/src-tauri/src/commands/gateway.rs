@@ -69,7 +69,7 @@ pub fn gateway_models(state: State<'_, AppState>) -> Vec<CatalogEntry> {
 }
 
 #[tauri::command]
-pub async fn gateway_start(state: State<'_, AppState>) -> Result<GatewayStatus> {
+pub async fn gateway_start(app: AppHandle, state: State<'_, AppState>) -> Result<GatewayStatus> {
     let proxy = state.gateway.settings().proxy_url;
     nexus_playground::set_outbound_proxy(proxy.clone());
     nexus_grokbot::set_outbound_proxy(proxy);
@@ -82,24 +82,28 @@ pub async fn gateway_start(state: State<'_, AppState>) -> Result<GatewayStatus> 
             format!("网关已开：{}", r.base_url),
         );
     }
+    crate::tray::refresh(&app);
     Ok(status)
 }
 
 #[tauri::command]
-pub async fn gateway_stop(state: State<'_, AppState>) -> Result<GatewayStatus> {
+pub async fn gateway_stop(app: AppHandle, state: State<'_, AppState>) -> Result<GatewayStatus> {
     let status = state.gateway.stop().await?;
     activity::info(&state.db, "gateway", None, "网关已关");
+    crate::tray::refresh(&app);
     Ok(status)
 }
 
 #[tauri::command(async)]
 pub fn gateway_update_settings(
+    app: AppHandle,
     state: State<'_, AppState>,
     patch: SettingsPatch,
 ) -> Result<GatewaySettings> {
     let settings = state.gateway.update_settings(patch)?;
     nexus_playground::set_outbound_proxy(settings.proxy_url.clone());
     nexus_grokbot::set_outbound_proxy(settings.proxy_url.clone());
+    crate::tray::refresh(&app);
     Ok(settings)
 }
 
@@ -394,6 +398,17 @@ pub fn gateway_mint_cursor_jwt(
     sub_key_id: Option<String>,
 ) -> Result<String> {
     state.gateway.mint_cursor_jwt(sub_key_id.as_deref())
+}
+
+#[tauri::command(async)]
+pub fn gateway_ensure_default_channel(
+    state: State<'_, AppState>,
+    platform: String,
+    account_ids: Vec<String>,
+) -> Result<Option<String>> {
+    state
+        .gateway
+        .ensure_accounts_in_default_channel(&platform, &account_ids)
 }
 
 #[tauri::command]

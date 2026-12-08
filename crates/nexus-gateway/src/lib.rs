@@ -57,12 +57,16 @@
 
 pub mod antigravity;
 pub mod bundle;
+pub mod catpaw;
 pub mod channel;
 pub mod channel_store;
 pub mod claude;
 pub mod codex;
 pub mod connect;
+pub mod copilot;
 pub mod cursor;
+pub mod doubao;
+pub mod dsml;
 pub mod error;
 pub mod gemini_web;
 pub mod grok;
@@ -71,13 +75,16 @@ pub mod identity;
 pub mod images;
 pub mod inbound;
 pub mod inference;
+pub mod kimi_work;
 pub mod kiro;
 pub mod lane;
 pub mod ledger;
 pub mod media;
 pub mod mesh;
+pub mod minimax;
 pub mod models;
 pub mod normalized;
+pub mod ollama;
 pub mod outbound;
 pub mod platform;
 pub mod playground;
@@ -87,6 +94,7 @@ pub mod proto;
 mod proto_tests;
 pub mod provider;
 pub mod qoder;
+pub mod quick;
 pub mod reqlog;
 pub mod routes;
 #[cfg(test)]
@@ -94,15 +102,19 @@ mod scope_tests;
 pub mod server;
 pub mod service;
 pub mod sse;
+pub mod stepcode;
 pub mod sub_keys;
 pub mod subscriptions;
+pub mod tabbit;
+pub mod trae;
 pub mod upstream;
+pub mod workbuddy;
 pub mod zcode;
 
 pub use antigravity::AntigravityUpstream;
 pub use bundle::{
-    local_lan_ipv4s, BundleExportOptions, BundleExportResult, BundleFormat, BundleImportOptions,
-    BundleImportResult, PlatformImportStats,
+    local_lan_ipv4s, BundleExportFile, BundleExportOptions, BundleExportResult, BundleFormat,
+    BundleImportOptions, BundleImportResult, PlatformImportStats,
 };
 pub use channel::{
     Capability, Channel, ChannelGate, ChannelId, ChannelRegistry, Channels, OpenGate,

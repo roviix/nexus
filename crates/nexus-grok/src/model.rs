@@ -110,3 +110,25 @@ fn tail(s: &str, n: usize) -> String {
     }
     chars[chars.len() - n..].iter().collect()
 }
+
+/// 切号到本机 Grok Build CLI（`~/.grok/auth.json`）的结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrokSwitchOutcome {
+    pub success: bool,
+    pub account_id: String,
+    pub label: String,
+    pub auth_path: String,
+    pub cli_running: bool,
+    pub message: String,
+}
+
+/// 本机 Grok Build CLI（`~/.grok/auth.json`）当前生效的登录态摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrokActiveInfo {
+    pub account_id: Option<String>,
+    pub email: Option<String>,
+    pub user_id: Option<String>,
+    pub auth_mode: Option<String>,
+}

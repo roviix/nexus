@@ -155,6 +155,10 @@ pub struct PairingCodeInfo {
     pub ttl_secs: u64,
 }
 
+/// 当前 Mesh 应用层网关流协议代次（2 = 全平台统一 E2EE `SealedStream` 无损流）。
+/// 目录同步未上报该字段或版本低于此值的远端节点视为旧版，直接提示用户升级对端。
+pub const CURRENT_MESH_PROTOCOL: u32 = 2;
+
 /// 已配对的受信任对等设备 (Trusted Peer)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeshPeer {
@@ -174,6 +178,12 @@ pub struct MeshPeer {
     pub fingerprint: String,
     pub paired_at: i64,
     pub last_seen_at: i64,
+    /// 远端节点同步目录时上报的客户端版本号（如 `"0.10.3"`）；旧版未上报时为 `None`。
+    #[serde(default)]
+    pub peer_version: Option<String>,
+    /// 远端节点协议版本是否过低（需要升级对方 Nexus 后才能走完整加密流）。
+    #[serde(default)]
+    pub outdated: bool,
 }
 
 /// 远端对等设备类型别名（与 [`MeshPeer`] 等价）。

@@ -3,16 +3,93 @@
 //! 没有设备码登录：聊天要的是 Personal Access Token 换成的 job token。
 //! 用户在 Qoder 的集成页创建一把 PAT，贴进来。国际版和国内版是两条号。
 
+use crate::commands::events;
 use crate::state::AppState;
-use nexus_core::{QoderAccountId, Result};
+use nexus_core::{ErrorCode, QoderAccountId, Result};
 use nexus_qoder::service::ImportReport;
-use nexus_qoder::{QoderAccount, QoderBackend};
+use nexus_qoder::{ClientProbe, LoginStart, LoginState, QoderAccount, QoderBackend};
 use nexus_store::activity;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 #[tauri::command(async)]
 pub fn qoder_list(state: State<'_, AppState>) -> Result<Vec<QoderAccount>> {
     state.qoder.list()
+}
+
+#[tauri::command]
+pub async fn qoder_login_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    backend: Option<String>,
+    note: Option<String>,
+) -> Result<LoginStart> {
+    let backend = backend
+        .as_deref()
+        .map(QoderBackend::parse)
+        .unwrap_or(QoderBackend::Cn);
+    let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    let started = state.qoder.start_login(backend, note)?;
+    activity::info(&state.db, "qoder", None, "发起 Qoder 浏览器授权");
+    if started.callback_listening {
+        let qoder = state.qoder.clone();
+        let db = state.db.clone();
+        let emitter = app.clone();
+        let session_id = started.login_id.clone();
+        tauri::async_runtime::spawn(async move {
+            let result = qoder
+                .wait_login(&session_id, &|st: LoginState| {
+                    let _ = emitter.emit(events::QODER_LOGIN, st);
+                })
+                .await;
+            match result {
+                Ok(account) => {
+                    activity::info(
+                        &db,
+                        "qoder",
+                        Some(&account.label()),
+                        "已通过浏览器登录添加 Qoder 账号",
+                    );
+                }
+                Err(err) if err.code != ErrorCode::Cancelled => activity::warn(
+                    &db,
+                    "qoder",
+                    None,
+                    format!("Qoder 授权未完成：{}", err.message),
+                ),
+                Err(_) => {}
+            }
+        });
+    }
+    Ok(started)
+}
+
+#[tauri::command(async)]
+pub fn qoder_login_cancel(state: State<'_, AppState>) -> Result<()> {
+    state.qoder.cancel_login();
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn qoder_probe_local(state: State<'_, AppState>) -> Result<ClientProbe> {
+    Ok(state.qoder.probe_local())
+}
+
+#[tauri::command(async)]
+pub async fn qoder_import_local(
+    state: State<'_, AppState>,
+    note: Option<String>,
+) -> Result<ImportReport> {
+    let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    let report = state.qoder.import_local(note.as_deref()).await?;
+    for a in &report.accounts {
+        activity::info(
+            &state.db,
+            "qoder",
+            Some(&a.label()),
+            "从本机客户端导入 Qoder 账号",
+        );
+    }
+    Ok(report)
 }
 
 #[tauri::command(async)]

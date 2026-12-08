@@ -38,6 +38,12 @@ pub trait CursorControl: Send + Sync {
     ///
     /// 调用方必须保证 Cursor 在跑；没在跑时这条路无效，应改走冷切写库。
     fn inject_login(&self, access_token: &str, refresh_token: &str) -> Result<()>;
+    /// 当前客户端是否允许通过深链无重启热切。
+    ///
+    /// Grok Build / Cursor 3.33+ 拦截带 token 的登录深链，返回 `false`，由切号器直接走重启写库。
+    fn supports_hot_login(&self) -> bool {
+        true
+    }
 }
 
 /// 真机实现。
@@ -53,10 +59,10 @@ impl SystemCursor {
     }
 }
 
-/// 主进程退了之后，helper 进程还要一会儿才放开文件。这段等待是实测出来的，
-/// 省掉它会偶发「写进去又被覆盖」。
-const SETTLE: Duration = Duration::from_millis(1200);
-const POLL: Duration = Duration::from_millis(400);
+/// 主进程退了之后，helper 进程还要一小会儿才放开文件。配合 StateDb 的 2 秒 SQLite busy_timeout，
+/// 等 500ms 既能稳住写入、又能把重启切号压在 2 秒以内。
+const SETTLE: Duration = Duration::from_millis(500);
+const POLL: Duration = Duration::from_millis(150);
 
 const MACOS_PROCESS_NAMES: [&str; 3] = ["Grok Build", "Cursor", "grok-build"];
 const WINDOWS_PROCESS_IMAGES_LOWER: [&str; 4] = [
@@ -87,40 +93,87 @@ fn macos_bundle_exec_name(app: &std::path::Path) -> Option<String> {
 
 /// 扫描 `ps -axo comm=`，识别正在跑的 macOS 应用名（`"Grok Build"` / `"Cursor"` 等），
 /// 严格只认 `.app/Contents/MacOS/` 主进程，忽略 `Contents/Frameworks/.../Helpers/` 渲染器。
+///
+/// 重要：Grok Build 3.33 的主进程二进制名仍是 `Cursor`（路径为
+/// `/Applications/Grok Build.app/Contents/MacOS/Cursor`）。若先跑 `pgrep -x Cursor`，
+/// 会误判成 `Cursor.app` 也在运行，导致 `osascript` 执行 `tell application "Cursor" to quit`
+/// 时弹出「Cursor 在哪里？」或退出失败。因此必须优先以 `ps` 完整路径判别所属 `.app` 包名，
+/// 只有在 `ps` 不可用时才退回 `pgrep`。
 fn running_macos_apps(configured_app: Option<&std::path::Path>) -> Result<Vec<String>> {
+    if let Ok(out) = command("ps").args(["-axo", "comm="]).output() {
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            return Ok(macos_apps_from_ps(&stdout, configured_app));
+        }
+    }
+
     let mut found: Vec<String> = Vec::new();
-    let mut push_unique = |name: &str| {
-        if !found.iter().any(|x| x == name) {
-            found.push(name.to_string());
+    let push_unique = |list: &mut Vec<String>, name: &str| {
+        if !list.iter().any(|x| x == name) {
+            list.push(name.to_string());
         }
     };
 
-    for &candidate in &["Grok Build", "Cursor"] {
-        if pgrep_exact(candidate)? {
-            push_unique(candidate);
-        }
-    }
     if let Some(app) = configured_app {
         if let Some(exec_name) = macos_bundle_exec_name(app) {
             if pgrep_exact(&exec_name)? {
                 if let Some(stem) = app.file_stem().and_then(|s| s.to_str()) {
-                    push_unique(stem);
+                    push_unique(&mut found, stem);
                 } else {
-                    push_unique(&exec_name);
+                    push_unique(&mut found, &exec_name);
                 }
             }
         }
     }
-
-    if let Ok(out) = command("ps").args(["-axo", "comm="]).output() {
-        if out.status.success() {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            for app_name in macos_apps_from_ps(&stdout, configured_app) {
-                push_unique(&app_name);
+    if found.is_empty() {
+        for &candidate in &["Grok Build", "Cursor"] {
+            if pgrep_exact(candidate)? {
+                push_unique(&mut found, candidate);
             }
         }
     }
     Ok(found)
+}
+
+/// 从 `ps -axo pid=,comm=` 提取正在运行的 Cursor / Grok Build 主进程 PID（不含 Helper）。
+/// 当 macOS 自动化权限未授权导致 AppleScript `tell application ... to quit` 失败时，
+/// 对主进程发 `SIGTERM` 可触发 Electron 正常退出并刷盘，避免白等 20 秒超时强杀。
+fn macos_main_pids_from_ps(stdout: &str, configured_app: Option<&std::path::Path>) -> Vec<u32> {
+    let custom_prefix = configured_app.map(|p| format!("{}/Contents/MacOS/", p.display()));
+    let mut pids = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let Some((pid_str, comm)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let comm = comm.trim();
+        if comm.contains("/Contents/Frameworks/") || comm.contains("Helper.app/") {
+            continue;
+        }
+        let matched = comm.contains("/Grok Build.app/Contents/MacOS/")
+            || comm.contains("/Cursor.app/Contents/MacOS/")
+            || custom_prefix
+                .as_deref()
+                .is_some_and(|prefix| comm.starts_with(prefix));
+        if matched {
+            if let Ok(pid) = pid_str.parse::<u32>() {
+                if !pids.contains(&pid) {
+                    pids.push(pid);
+                }
+            }
+        }
+    }
+    pids
+}
+
+fn running_macos_main_pids(configured_app: Option<&std::path::Path>) -> Vec<u32> {
+    match command("ps").args(["-axo", "pid=,comm="]).output() {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            macos_main_pids_from_ps(&stdout, configured_app)
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// 从 `ps -axo comm=` 输出提取正在运行的 `.app` 名称（纯函数，便于测试）。
@@ -206,6 +259,15 @@ impl CursorControl for SystemCursor {
     fn inject_login(&self, access_token: &str, refresh_token: &str) -> Result<()> {
         let scheme = self.resolve_url_protocol();
         open_cursor_auth_login(scheme.as_deref(), access_token, refresh_token)
+    }
+
+    fn supports_hot_login(&self) -> bool {
+        self.app
+            .clone()
+            .or_else(crate::locate::find_app)
+            .as_deref()
+            .map(crate::locate::app_supports_hot_login)
+            .unwrap_or(true)
     }
 
     fn quit(&self, timeout: Duration) -> Result<QuitOutcome> {
@@ -381,11 +443,23 @@ fn csv_lists_process(stdout: &str, image_lower: &str) -> bool {
 fn request_quit(configured_app: Option<&std::path::Path>) -> Result<()> {
     if cfg!(target_os = "macos") {
         let running = running_macos_apps(configured_app).unwrap_or_default();
+        let mut any_osascript_failed = running.is_empty();
         for app_name in running {
             let safe_name = app_name.replace('\\', "\\\\").replace('"', "\\\"");
-            let _ = command("osascript")
+            let ok = command("osascript")
                 .args(["-e", &format!(r#"tell application "{safe_name}" to quit"#)])
-                .output();
+                .output()
+                .is_ok_and(|out| out.status.success());
+            if !ok {
+                any_osascript_failed = true;
+            }
+        }
+        // 若未授权 AppleEvents 自动化权限，osascript 会立刻失败；退回给主进程发 SIGTERM，
+        // Electron 会正常收尾并刷盘，不必白等 20 秒超时强杀。
+        if any_osascript_failed {
+            for pid in running_macos_main_pids(configured_app) {
+                let _ = command("kill").args(["-TERM", &pid.to_string()]).output();
+            }
         }
         Ok(())
     } else if cfg!(target_os = "windows") {
@@ -480,11 +554,15 @@ fn open_cursor_auth_login(
     access_token: &str,
     refresh_token: &str,
 ) -> Result<()> {
-    let url = build_auth_login_url(scheme, access_token, refresh_token)?;
-    open_url_scheme(&url)
+    let proto = scheme
+        .map(str::trim)
+        .filter(|s| crate::locate::is_valid_url_scheme(s))
+        .unwrap_or("cursor");
+    let url = build_auth_login_url(Some(proto), access_token, refresh_token)?;
+    open_url_scheme(&url, proto)
 }
 
-fn open_url_scheme(url: &str) -> Result<()> {
+fn open_url_scheme(url: &str, proto: &str) -> Result<()> {
     // Windows 不走 `cmd /C start`：登录深链的 query 里有 `&`，Rust 只给含空格的参数加引号，
     // 于是 cmd 把它当命令分隔符——`start` 只收到 `…?route=login`，后面的
     // `accessToken=…` / `refreshToken=…` 被当成两条不存在的命令执行，exit code 1。
@@ -492,6 +570,7 @@ fn open_url_scheme(url: &str) -> Result<()> {
     // ShellExecuteW 把 URL 当数据而不是命令行文本，不存在这层解析。
     #[cfg(windows)]
     {
+        let _ = proto;
         return shell_execute_url(url);
     }
 
@@ -501,20 +580,23 @@ fn open_url_scheme(url: &str) -> Result<()> {
     } else if cfg!(target_os = "linux") {
         command("xdg-open").arg(url).status()
     } else {
-        return Err(AppError::unsupported_platform("打开 Cursor 登录深链"));
+        return Err(AppError::unsupported_platform(
+            "打开 Grok Build 桌面端（Cursor）登录深链",
+        ));
     };
+    let hint = format!("确认 Grok Build 桌面端（或 Cursor）已安装且 `{proto}://` 协议已注册。");
     match result {
         Ok(status) if status.success() => Ok(()),
         Ok(status) => Err(AppError::new(
             ErrorCode::CursorControl,
-            format!("打开 Cursor 深链失败（exit {status}）。"),
+            format!("打开桌面端深链失败（exit {status}）。"),
         )
-        .with_hint("确认 Cursor 已安装且 `cursor://` 协议已注册。")),
+        .with_hint(hint)),
         Err(err) => Err(AppError::new(
             ErrorCode::CursorControl,
-            format!("打不开 Cursor 深链：{err}"),
+            format!("打不开桌面端深链：{err}"),
         )
-        .with_hint("确认 Cursor 已安装且 `cursor://` 协议已注册。")),
+        .with_hint(hint)),
     }
 }
 
@@ -627,6 +709,8 @@ pub mod testing {
         pub launch_fails: AtomicBool,
         /// 设成 true 时 `inject_login` 报错。
         pub inject_fails: AtomicBool,
+        /// 设成 true 时 `supports_hot_login` 返回 false（模拟 Grok Build 3.33+ 拦截带 token 的深链）。
+        pub hot_login_unsupported: AtomicBool,
         on_inject: Mutex<Option<InjectHandler>>,
     }
 
@@ -676,6 +760,10 @@ pub mod testing {
             self.inject_fails.store(true, Ordering::SeqCst);
         }
 
+        pub fn disable_hot_login(&self) {
+            self.hot_login_unsupported.store(true, Ordering::SeqCst);
+        }
+
         /// 挂上「收到热登录时把 token 落到盘上」的回调。
         pub fn on_inject(&self, handler: InjectHandler) {
             *self.on_inject.lock().expect("inject lock") = Some(handler);
@@ -717,6 +805,10 @@ pub mod testing {
                 handler(access_token, refresh_token);
             }
             Ok(())
+        }
+
+        fn supports_hot_login(&self) -> bool {
+            !self.hot_login_unsupported.load(Ordering::SeqCst)
         }
     }
 }
@@ -767,12 +859,22 @@ mod tests {
     fn macos_ps_detects_both_cursor_and_grok_build_while_ignoring_helpers() {
         let ps = "\
 /Applications/Grok Build.app/Contents/Frameworks/Grok Build Helper (Renderer).app/Contents/MacOS/Grok Build Helper (Renderer)\n\
-/Applications/Grok Build.app/Contents/MacOS/Grok Build\n\
+/Applications/Grok Build.app/Contents/MacOS/Cursor\n\
 /Applications/Cursor.app/Contents/Frameworks/Cursor Helper.app/Contents/MacOS/Cursor Helper\n";
-        assert_eq!(macos_apps_from_ps(ps, None), vec!["Grok Build"]);
+        assert_eq!(
+            macos_apps_from_ps(ps, None),
+            vec!["Grok Build"],
+            "Grok Build 3.33 内部二进制叫 Cursor，但包名必须是 Grok Build 且不能混入 Cursor"
+        );
 
         let helper_only = "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper.app/Contents/MacOS/Cursor Helper\n";
         assert!(macos_apps_from_ps(helper_only, None).is_empty());
+
+        let pid_ps = "\
+  101 /Applications/Grok Build.app/Contents/MacOS/Cursor\n\
+  102 /Applications/Grok Build.app/Contents/Frameworks/Cursor Helper (Renderer).app/Contents/MacOS/Cursor Helper (Renderer)\n\
+  103 /usr/bin/zsh\n";
+        assert_eq!(macos_main_pids_from_ps(pid_ps, None), vec![101]);
     }
 
     #[test]

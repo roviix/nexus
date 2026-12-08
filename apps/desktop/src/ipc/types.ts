@@ -135,6 +135,8 @@ export interface Overview {
   hasOriginalMachine: boolean;
   /** Cursor 此刻在不在跑。热切需要它在跑；界面据此决定确认文案。 */
   cursorRunning: boolean;
+  /** 本机版本是否支持无重启热切（Grok Build 3.33+ 为 false，直接重启换号）。 */
+  hotSwitchSupported?: boolean;
   check: SchemaCheck;
 }
 
@@ -1017,7 +1019,26 @@ export type GatewayChannelId = string;
  * 能建通道的平台。与 Rust `platform::PLATFORMS` 对齐；也是账号页签的平台 id。
  * `provider` 是用户自己的 API Key 供应商——它的「号」是一家家供应商。
  */
-export type ChannelPlatform = "chatgpt" | "grok" | "kiro" | "zcode" | "qoder" | "claude" | "antigravity" | "gemini-web" | "provider";
+export type ChannelPlatform =
+  | "chatgpt"
+  | "grok"
+  | "kiro"
+  | "zcode"
+  | "qoder"
+  | "claude"
+  | "antigravity"
+  | "gemini-web"
+  | "doubao"
+  | "workbuddy"
+  | "copilot"
+  | "trae"
+  | "tabbit"
+  | "quick"
+  | "kimi-work"
+  | "minimax-code"
+  | "stepcode"
+  | "catpaw"
+  | "provider";
 
 /** 用户挑进一条通道的号。`id` 是平台账号表里的主键（供应商是供应商 id），`label` 是加进来时的显示名。 */
 export interface ChannelMember {
@@ -1461,6 +1482,24 @@ export interface KiroActiveInfo {
   provider: string | null;
 }
 
+/** Grok Build CLI 切号结果。与 Rust `nexus_grok::GrokSwitchOutcome` 对齐。 */
+export interface GrokSwitchOutcome {
+  success: boolean;
+  accountId: string;
+  label: string;
+  authPath: string;
+  cliRunning: boolean;
+  message: string;
+}
+
+/** 本机 Grok Build CLI 当前生效登录态摘要。与 Rust `nexus_grok::GrokActiveInfo` 对齐。 */
+export interface GrokActiveInfo {
+  accountId: string | null;
+  email: string | null;
+  userId: string | null;
+  authMode: string | null;
+}
+
 /** Grok 的额度快照。与 Rust `nexus_grok::GrokQuota` 对齐。 */
 export interface GrokQuota {
   /** 当前周期已用百分比（0–100）。 */
@@ -1478,6 +1517,34 @@ export interface GrokQuota {
   checkedAt: string;
   /** billing / headers。 */
   source: string;
+}
+
+/** ZCode 套餐窗口与赠送额度快照。与 Rust `nexus_zcode::ZcodeUsage` 对齐。 */
+export interface ZcodeUsageWindow {
+  id: string;
+  label: string;
+  usedPercent: number;
+  resetAtMs?: number | null;
+}
+
+export interface ZcodeGiftBalance {
+  name: string;
+  remaining: number;
+  total: number;
+  expiresAt?: number | null;
+}
+
+export interface ZcodeUsage {
+  level?: string | null;
+  windows: ZcodeUsageWindow[];
+  gifts: ZcodeGiftBalance[];
+  checkedAt: string;
+}
+
+export interface ZcodeClaimReport {
+  claimed: number;
+  already: number;
+  message: string;
 }
 
 /**
@@ -1522,6 +1589,8 @@ export interface DeviceAccount {
   hasApiKey?: boolean;
   /** ZCode：有体验套餐的 JWT。 */
   hasJwt?: boolean;
+  /** ZCode：5h / 7d 窗口与赠送额度快照。 */
+  zcodeUsage?: ZcodeUsage | null;
   /** Grok：额度快照。 */
   usage?: GrokQuota | null;
   /** Kiro：套餐和额度快照。没拉过是 null。 */
@@ -1532,10 +1601,10 @@ export interface DeviceAccount {
   mediaOverride?: boolean | null;
   /** Grok：生效的媒体资格（覆盖 > 探测）。null = 未知，让它去撞一次。 */
   mediaEligible?: boolean | null;
-  /** Qoder：有 Personal Access Token。短票过期会用它再换，界面不需要看见票本身。 */
+  /** Qoder：有登录凭证或个人令牌。短票过期会自动续期，界面不需要看见票本身。 */
   hasToken?: boolean;
-  /** Qoder：global（国际版）/ cn（国内版）。 */
-  backend?: "global" | "cn";
+  /** Qoder：global（国际版）/ cn（国内版）/ team（团队版）/ qwenwork（千问办公）。 */
+  backend?: "global" | "cn" | "team" | "qwenwork";
   /** Qoder：上游给的显示名。 */
   displayName?: string | null;
   /** Qoder：上游 user id。 */
@@ -1649,7 +1718,9 @@ export interface EnvConflict {
 }
 
 export interface ClientState {
-  tool: "claude" | "codex" | "opencode" | "grok" | "pi" | "dsh";
+  tool: "claude" | "codex" | "gemini" | "opencode" | "zed" | "qwen" | "grok" | "pi" | "dsh" | "workbuddy" | "kimi" | string;
+  /** 本机是否已检测到安装或配置目录。 */
+  installed?: boolean;
   /** 主配置文件（Claude 的 settings.json / Codex 的 config.toml / Pi 的 models.json / dsh 的 cordis.patch.yml）。 */
   path: string;
   exists: boolean;
@@ -1675,9 +1746,27 @@ export interface ConnectResult {
   gatewayStarted: boolean;
   /** 这一步把「随应用启动」打开了。 */
   autostartEnabled: boolean;
+  /** 这一步为 WSL 2 NAT 访问把网关监听从 127.0.0.1 升成了 0.0.0.0。 */
+  lanBindEnabled?: boolean;
   /** 顺手补了 Claude Code 的首次引导标记。 */
   onboarded: boolean;
   baseUrl: string;
+}
+
+export type WslNetworkMode = "wsl1" | "mirrored" | "nat";
+
+export interface WslDistroInfo {
+  name: string;
+  isDefault: boolean;
+  running: boolean;
+  version: number;
+  homeLinux: string;
+  networkMode: WslNetworkMode;
+  gatewayHost: string;
+  gatewayUrl: string;
+  needsLanBind: boolean;
+  lanBindReady: boolean;
+  installedCount: number;
 }
 
 export interface ConnectTest {
@@ -1703,7 +1792,7 @@ export interface ConnectApplied {
   files: AppliedFile[];
 }
 
-export type ApiFormat = "anthropic" | "openai_chat" | "openai_responses";
+export type ApiFormat = "anthropic" | "openai_chat" | "openai_responses" | "gemini";
 export type AuthField = "auth_token" | "api_key";
 
 /** 一家 API Key 供应商——网关 `provider/` 通道里的一个「号」。与 Rust `key_providers::KeyProvider` 对齐。 */
@@ -1903,6 +1992,10 @@ export interface MeshPeer {
   fingerprint: string;
   paired_at: number;
   last_seen_at: number;
+  /** 远端节点同步目录时上报的客户端版本号（旧版未上报时为空）。 */
+  peer_version?: string | null;
+  /** 远端节点协议版本是否过低（需要升级对方 Nexus 后再使用）。 */
+  outdated?: boolean;
 }
 
 /** 出借方授权过的使用方设备。 */
@@ -1974,7 +2067,7 @@ export interface MeshStatus {
 
 /* ── 统一 JSON 凭证包（导入 / 导出） ───────────────────────────────────────── */
 
-export type BundleFormat = "nexus" | "sub2api";
+export type BundleFormat = "nexus" | "sub2api" | "cpa";
 
 export interface BundleExportOptions {
   format?: BundleFormat;
@@ -1982,12 +2075,20 @@ export interface BundleExportOptions {
   ids?: string[];
 }
 
+export interface BundleExportFile {
+  filename: string;
+  json: string;
+}
+
 export interface BundleExportResult {
   format: BundleFormat;
   total: number;
   byPlatform: Record<string, number>;
+  skipped?: number;
+  skippedByPlatform?: Record<string, number>;
   hasSingleUseRefresh: boolean;
   json: string;
+  files?: BundleExportFile[];
 }
 
 export interface PlatformImportStats {
@@ -2004,5 +2105,591 @@ export interface BundleImportResult {
   defaultChannel: string;
   errors?: string[];
 }
+
+/* ── 豆包工作账号（nexus-doubao） ──────────────────────────────────────────── */
+
+export type DoubaoStatus = "active" | "needs_login" | "dead";
+
+export interface DoubaoQuotaGroup {
+  name: string;
+  total: number;
+  used: number;
+  percent: number;
+  endTime?: number | null;
+}
+
+export interface DoubaoUsageSnapshot {
+  total: number;
+  used: number;
+  remaining: number;
+  percent: number;
+  groups: DoubaoQuotaGroup[];
+  checkinStatus?: string | null;
+  checkinMessage?: string | null;
+  checkinDays?: number | null;
+}
+
+export interface DoubaoCheckinResult {
+  id: string;
+  status: string;
+  message: string;
+  reward?: string | null;
+  days?: number | null;
+}
+
+export interface DoubaoAccount {
+  id: string;
+  accountRef: string;
+  displayName: string | null;
+  deviceId: string;
+  webId: string | null;
+  status: DoubaoStatus;
+  enabled: boolean;
+  note: string | null;
+  label: string;
+  usage: DoubaoUsageSnapshot | null;
+  lastCheckedAt: string | null;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DoubaoQrSession {
+  id: string;
+  status: "waiting" | "scanned" | "confirmed" | "expired" | "canceled" | string;
+  image?: string | null;
+  qrcodeUrl?: string | null;
+  message?: string | null;
+  account?: DoubaoAccount | null;
+}
+
+export interface DoubaoImportReport {
+  scannedPaths: string[];
+  imported: DoubaoAccount[];
+}
+
+/* ── 腾讯 WorkBuddy / CodeBuddy 账号（nexus-workbuddy） ───────────────────── */
+
+export type WorkbuddyBackend = "domestic" | "global";
+export type WorkbuddyStatus = "active" | "needs_login" | "dead";
+
+export interface WorkbuddyPackageQuota {
+  name?: string | null;
+  remaining: number;
+  total?: number | null;
+  expireAt?: number | null;
+}
+
+export interface WorkbuddyUsageSnapshot {
+  remaining: number;
+  total?: number | null;
+  packages: WorkbuddyPackageQuota[];
+}
+
+export interface WorkbuddyAccount {
+  id: string;
+  accountRef: string;
+  backend: WorkbuddyBackend;
+  endpoint: string;
+  uid: string | null;
+  nickname: string | null;
+  email: string | null;
+  enterpriseId: string | null;
+  domain: string | null;
+  machineId: string;
+  status: WorkbuddyStatus;
+  enabled: boolean;
+  note: string | null;
+  label: string;
+  hasRefresh: boolean;
+  accessExpiresAt: string | null;
+  usage: WorkbuddyUsageSnapshot | null;
+  models: string[];
+  lastCheckedAt: string | null;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkbuddyLoginSession {
+  id: string;
+  backend: WorkbuddyBackend;
+  authUrl: string;
+  status: "waiting" | "confirmed" | "expired" | "error" | string;
+  message?: string | null;
+  account?: WorkbuddyAccount | null;
+}
+
+export interface WorkbuddyImportReport {
+  accounts: WorkbuddyAccount[];
+  imported: number;
+  skipped: string[];
+}
+
+/* ── GitHub Copilot 账号（nexus-copilot） ──────────────────────────────────── */
+
+export type CopilotStatus = "active" | "auth_failed" | "disabled";
+
+export interface CopilotQuotaWindow {
+  id: string;
+  label: string;
+  used?: number | null;
+  limit?: number | null;
+  remaining?: number | null;
+  usedPercent?: number | null;
+  unlimited: boolean;
+  overagePermitted?: boolean | null;
+  overageCount?: number | null;
+}
+
+export interface CopilotUsageSnapshot {
+  plan?: string | null;
+  login?: string | null;
+  resetAt?: string | null;
+  windows: CopilotQuotaWindow[];
+}
+
+export interface CopilotAccount {
+  id: string;
+  label: string;
+  githubHost: string;
+  login?: string | null;
+  email?: string | null;
+  plan?: string | null;
+  apiEndpoint: string;
+  status: CopilotStatus;
+  enabled: boolean;
+  note?: string | null;
+  tokenExpiresAt?: string | null;
+  usage?: CopilotUsageSnapshot | null;
+  models: string[];
+  lastCheckedAt?: string | null;
+  lastError?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CopilotDeviceSession {
+  sessionId: string;
+  githubHost: string;
+  userCode: string;
+  verificationUri: string;
+  expiresIn: number;
+  intervalSecs: number;
+}
+
+export type CopilotDevicePollStatus =
+  | { state: "pending"; interval_secs: number }
+  | { state: "complete"; account: CopilotAccount };
+
+export interface CopilotImportReport {
+  scannedPaths: string[];
+  imported: CopilotAccount[];
+}
+
+/* ── Trae 账号（nexus-trae） ───────────────────────────────────────────────── */
+
+export type TraeBackend = "domestic" | "global";
+export type TraeStatus = "active" | "auth_failed" | "disabled";
+
+export interface TraeUsageSnapshot {
+  plan?: string | null;
+  unit: string;
+  used: number;
+  limit: number;
+  remaining: number;
+  usedPercent?: number | null;
+  unlimited: boolean;
+  resetAt?: string | null;
+}
+
+export interface TraeCheckinSnapshot {
+  outcome: string;
+  checkedInToday: boolean;
+  rewardCredits?: number | null;
+  message: string;
+  checkedAt: string;
+}
+
+export interface TraeAccount {
+  id: string;
+  label: string;
+  backend: TraeBackend;
+  endpoint: string;
+  authHost: string;
+  uid?: string | null;
+  screenName?: string | null;
+  region?: string | null;
+  enterpriseHost?: string | null;
+  clientId: string;
+  deviceId: string;
+  machineId: string;
+  status: TraeStatus;
+  enabled: boolean;
+  note?: string | null;
+  hasRefresh: boolean;
+  accessExpiresAt?: string | null;
+  usage?: TraeUsageSnapshot | null;
+  checkin?: TraeCheckinSnapshot | null;
+  models: string[];
+  lastCheckedAt?: string | null;
+  lastError?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TraeLoginSession {
+  sessionId: string;
+  backend: TraeBackend;
+  enterprise: boolean;
+  authUrl: string;
+  callbackUrl: string;
+}
+
+export type TraeLoginPollStatus =
+  | { state: "pending" }
+  | { state: "complete"; account: TraeAccount }
+  | { state: "failed"; message: string };
+
+export interface TraeImportReport {
+  scannedPaths: string[];
+  imported: TraeAccount[];
+}
+
+/* ── Tabbit 浏览器账号（nexus-tabbit） ─────────────────────────────────────── */
+
+export type TabbitStatus = "active" | "auth_failed" | "disabled";
+
+export interface TabbitUsageSnapshot {
+  usedPercent: number;
+  usageText?: string | null;
+  cycleStart?: string | null;
+  cycleEnd?: string | null;
+  plan?: string | null;
+}
+
+export interface TabbitCheckinSnapshot {
+  outcome: string;
+  signedToday: boolean;
+  streakDays?: number | null;
+  reward?: number | null;
+  message: string;
+  checkedAt: string;
+}
+
+export interface TabbitAccount {
+  id: string;
+  label: string;
+  site: string;
+  siteLabel: string;
+  uid?: string | null;
+  displayName?: string | null;
+  deviceHash: string;
+  status: TabbitStatus;
+  enabled: boolean;
+  note?: string | null;
+  expiresAt?: string | null;
+  usage?: TabbitUsageSnapshot | null;
+  checkin?: TabbitCheckinSnapshot | null;
+  models: string[];
+  lastCheckedAt?: string | null;
+  lastError?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TabbitImportReport {
+  scannedPaths: string[];
+  imported: TabbitAccount[];
+}
+
+/* ── Amazon Quick 账号（nexus-quick） ──────────────────────────────────────── */
+
+export type QuickStatus = "active" | "auth_failed" | "disabled";
+
+export interface QuickQuotaWindow {
+  label: string;
+  used: number;
+  limit: number;
+  unit: string;
+  usedPercent: number;
+  resetAt?: string | null;
+}
+
+export interface QuickUsageSnapshot {
+  plan?: string | null;
+  trialExpiresAt?: string | null;
+  windows: QuickQuotaWindow[];
+}
+
+export interface QuickAccount {
+  id: string;
+  label: string;
+  email?: string | null;
+  displayName?: string | null;
+  awsAccountId?: string | null;
+  actorArn?: string | null;
+  tenantUrl: string;
+  wsHost: string;
+  region: string;
+  deviceId: string;
+  plan?: string | null;
+  status: QuickStatus;
+  enabled: boolean;
+  note?: string | null;
+  hasRefresh: boolean;
+  accessExpiresAt?: string | null;
+  usage?: QuickUsageSnapshot | null;
+  models: string[];
+  lastCheckedAt?: string | null;
+  lastError?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface QuickLoginSession {
+  sessionId: string;
+  authUrl: string;
+  redirectUri: string;
+}
+
+export type QuickLoginPollStatus =
+  | { state: "pending" }
+  | { state: "complete"; account: QuickAccount }
+  | { state: "failed"; message: string };
+
+export interface QuickImportReport {
+  scannedPaths: string[];
+  imported: QuickAccount[];
+}
+
+/* ── Kimi Work 账号（nexus-kimi-work） ─────────────────────────────────────── */
+
+export type KimiWorkStatus = "active" | "needs_login" | "dead";
+
+export interface KimiWorkUsage {
+  percentUsed: number;
+  codePercentUsed?: number | null;
+  expireAt?: string | null;
+  checkedAt: string;
+}
+
+export interface KimiWorkAccount {
+  id: string;
+  accountRef: string;
+  label: string;
+  userId?: string | null;
+  deviceId?: string | null;
+  status: KimiWorkStatus;
+  enabled: boolean;
+  note?: string | null;
+  hasWorkToken: boolean;
+  hasWebToken: boolean;
+  hasWebRefresh: boolean;
+  usage?: KimiWorkUsage | null;
+  models: string[];
+  lastCheckedAt?: string | null;
+  lastError?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface KimiWorkProbe {
+  present: boolean;
+  path: string;
+}
+
+export interface KimiWorkImportReport {
+  accounts: KimiWorkAccount[];
+  created: number;
+  updated: number;
+}
+
+/* ── MiniMax Code 账号（nexus-minimax） ────────────────────────────────────── */
+
+export type MinimaxRegion = "cn" | "global";
+export type MinimaxStatus = "active" | "needs_login" | "dead";
+
+export interface MinimaxQuotaWindow {
+  id: string;
+  label: string;
+  usedPercent: number;
+  resetAtMs?: number | null;
+  unlimited: boolean;
+}
+
+export interface MinimaxUsage {
+  planTitle?: string | null;
+  hasTokenPlan: boolean;
+  windows: MinimaxQuotaWindow[];
+  creditBalance?: number | null;
+  checkinBalance?: number | null;
+  checkedAt: string;
+}
+
+export interface MinimaxAccount {
+  id: string;
+  accountRef: string;
+  label: string;
+  region: MinimaxRegion;
+  email?: string | null;
+  userId?: string | null;
+  workspaceId?: string | null;
+  groupId?: string | null;
+  planType?: string | null;
+  status: MinimaxStatus;
+  enabled: boolean;
+  note?: string | null;
+  hasAccess: boolean;
+  hasRefresh: boolean;
+  accessExpiresAt?: number | null;
+  usage?: MinimaxUsage | null;
+  models: string[];
+  lastCheckedAt?: string | null;
+  lastError?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MinimaxDeviceSession {
+  sessionId: string;
+  region: MinimaxRegion;
+  userCode: string;
+  authorizeUrl: string;
+  intervalMs: number;
+  expiresInSecs: number;
+}
+
+export type MinimaxPollStatus =
+  | { state: "pending"; intervalMs: number }
+  | { state: "authorized"; account: MinimaxAccount }
+  | { state: "failed"; message: string };
+
+/* ── 阶跃星辰 StepCode 账号（nexus-stepcode） ──────────────────────────────── */
+
+export type StepcodeBackend = "step_plan" | "step_plan_oversea" | "platform_cn" | "platform_oversea";
+export type StepcodeStatus = "active" | "needs_login" | "dead";
+
+export interface StepcodeQuotaWindow {
+  id: string;
+  label: string;
+  usedPercent: number;
+  resetAtMs?: number | null;
+}
+
+export interface StepcodeUsage {
+  planName?: string | null;
+  windows: StepcodeQuotaWindow[];
+  grantRemaining?: number | null;
+  grantTotal?: number | null;
+  grantExpiresAtMs?: number | null;
+  paygBalance?: number | null;
+  checkedAt: string;
+}
+
+export interface StepcodeAccount {
+  id: string;
+  accountRef: string;
+  label: string;
+  backend: StepcodeBackend;
+  uid?: string | null;
+  deviceId: string;
+  plan?: string | null;
+  status: StepcodeStatus;
+  enabled: boolean;
+  note?: string | null;
+  hasApiKey: boolean;
+  hasOasis: boolean;
+  usage?: StepcodeUsage | null;
+  models: string[];
+  lastCheckedAt?: string | null;
+  lastError?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StepcodeProbe {
+  present: boolean;
+  path: string;
+}
+
+export interface StepcodeImportReport {
+  accounts: StepcodeAccount[];
+  created: number;
+  updated: number;
+}
+
+export interface StepcodeLoginSession {
+  sessionId: string;
+  backend: StepcodeBackend;
+  authorizeUrl: string;
+  intervalMs: number;
+}
+
+export type StepcodeLoginPollStatus =
+  | { state: "pending"; intervalMs: number }
+  | { state: "authorized"; account: StepcodeAccount }
+  | { state: "failed"; message: string };
+
+/* ── 美团妙手 CatPaw 账号（nexus-catpaw） ──────────────────────────────────── */
+
+export type CatpawStatus = "active" | "needs_login" | "dead";
+
+export interface CatpawModelEntry {
+  slug: string;
+  modelType: number;
+  displayName?: string | null;
+}
+
+export interface CatpawUsage {
+  availableCredits: number;
+  planName?: string | null;
+  nextRefreshMs?: number | null;
+  checkedAt: string;
+}
+
+export interface CatpawAccount {
+  id: string;
+  accountRef: string;
+  label: string;
+  uid?: string | null;
+  displayName?: string | null;
+  plan?: string | null;
+  status: CatpawStatus;
+  enabled: boolean;
+  note?: string | null;
+  hasToken: boolean;
+  usage?: CatpawUsage | null;
+  modelEntries: CatpawModelEntry[];
+  lastCheckedAt?: string | null;
+  lastError?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CatpawProbe {
+  present: boolean;
+  path: string;
+}
+
+export interface CatpawImportReport {
+  accounts: CatpawAccount[];
+  created: number;
+  updated: number;
+}
+
+export interface CatpawLoginSession {
+  sessionId: string;
+  authorizeUrl: string;
+  intervalMs: number;
+}
+
+export type CatpawLoginPollStatus =
+  | { state: "pending"; intervalMs: number }
+  | { state: "authorized"; account: CatpawAccount }
+  | { state: "failed"; message: string };
+
+
+
 
 

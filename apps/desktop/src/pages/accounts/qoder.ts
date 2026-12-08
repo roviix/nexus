@@ -14,7 +14,10 @@ export function qoderTitle(a: Pick<DeviceAccount, "email" | "displayName" | "lab
 }
 
 export function qoderRegion(backend: DeviceAccount["backend"]): string {
-  return backend === "cn" ? "国内版" : "国际版";
+  if (backend === "cn") return "国内版";
+  if (backend === "team") return "团队版";
+  if (backend === "qwenwork") return "千问办公";
+  return "国际版";
 }
 
 export function qoderPlan(a: DeviceAccount): string {

@@ -3,17 +3,82 @@
 //! 没有「授权登录」：官方 ZCode 客户端登录后把凭证写在 `~/.zcode/v2/credentials.json`，
 //! 用户在那边登录一次，这里直接读。所以入口只有两个——从本机客户端导入，或者粘贴一把 key。
 
+use crate::commands::events;
 use crate::state::AppState;
-use nexus_core::{Result, ZcodeAccountId};
+use nexus_core::{ErrorCode, Result, ZcodeAccountId};
 use nexus_store::activity;
 use nexus_zcode::service::ImportReport;
-use nexus_zcode::{ZcodeAccount, ZcodeProvider};
+use nexus_zcode::{ClaimReport, LoginStart, LoginState, ZcodeAccount, ZcodeProvider};
 use serde::Serialize;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 #[tauri::command(async)]
 pub fn zcode_list(state: State<'_, AppState>) -> Result<Vec<ZcodeAccount>> {
     state.zcode.list()
+}
+
+#[tauri::command]
+pub async fn zcode_login_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    provider: Option<String>,
+    note: Option<String>,
+) -> Result<LoginStart> {
+    let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    let started = state.zcode.start_login(provider.as_deref(), note).await?;
+    activity::info(&state.db, "zcode", None, "发起 ZCode 浏览器授权");
+    if started.callback_listening {
+        let zcode = state.zcode.clone();
+        let db = state.db.clone();
+        let emitter = app.clone();
+        let session_id = started.login_id.clone();
+        tauri::async_runtime::spawn(async move {
+            let result = zcode
+                .wait_login(&session_id, &|st: LoginState| {
+                    let _ = emitter.emit(events::ZCODE_LOGIN, st);
+                })
+                .await;
+            match result {
+                Ok(accounts) => {
+                    for a in accounts {
+                        activity::info(
+                            &db,
+                            "zcode",
+                            Some(&a.label()),
+                            "已通过浏览器登录添加 ZCode 账号",
+                        );
+                    }
+                }
+                Err(err) if err.code != ErrorCode::Cancelled => activity::warn(
+                    &db,
+                    "zcode",
+                    None,
+                    format!("ZCode 授权未完成：{}", err.message),
+                ),
+                Err(_) => {}
+            }
+        });
+    }
+    Ok(started)
+}
+
+#[tauri::command(async)]
+pub fn zcode_login_cancel(state: State<'_, AppState>) -> Result<()> {
+    state.zcode.cancel_login();
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub async fn zcode_refresh_quota(state: State<'_, AppState>, id: String) -> Result<ZcodeAccount> {
+    state
+        .zcode
+        .refresh_quota(&ZcodeAccountId::from_raw(id))
+        .await
+}
+
+#[tauri::command(async)]
+pub async fn zcode_claim_gifts(state: State<'_, AppState>, id: String) -> Result<ClaimReport> {
+    state.zcode.claim_gifts(&ZcodeAccountId::from_raw(id)).await
 }
 
 /// 本机官方客户端的状态。界面据此决定「从 ZCode 导入」这个按钮能不能点，

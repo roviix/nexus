@@ -16,8 +16,15 @@ pub fn gemini_web_import(
     cookie: String,
     email: Option<String>,
     note: Option<String>,
+    auto_channel: Option<bool>,
 ) -> Result<GeminiWebAccount> {
-    state.gemini_web.import_cookie(&cookie, email, note)
+    let account = state.gemini_web.import_cookie(&cookie, email, note)?;
+    if auto_channel.unwrap_or(true) {
+        let _ = state
+            .gateway
+            .ensure_accounts_in_default_channel("gemini-web", &[account.id.as_str().to_string()]);
+    }
+    Ok(account)
 }
 
 #[tauri::command]

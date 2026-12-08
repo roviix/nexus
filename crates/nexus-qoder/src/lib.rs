@@ -29,5 +29,5 @@ pub mod usage;
 pub use model::{QoderAccount, QoderBackend, QoderIdentity, QoderStatus};
 pub use protocol::{catalog, resolve_model, ResolvedModel, ROUTE_PREFIXES};
 pub use repo::{QoderAccounts, Upserted};
-pub use service::{ImportReport, QoderService};
+pub use service::{ClientProbe, ImportReport, LoginStart, LoginState, QoderService};
 pub use usage::QoderUsage;

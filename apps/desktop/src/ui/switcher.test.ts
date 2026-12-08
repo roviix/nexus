@@ -224,17 +224,22 @@ describe("buildUnifiedSwitchList", () => {
 });
 
 describe("switchKind", () => {
-  it("hot-switches only when Cursor is running and machine ids stay", () => {
+  it("hot-switches only when Cursor is running, machine ids stay, and hot login is supported", () => {
     expect(switchKind(true, false)).toBe("hot");
+    expect(switchKind(true, false, true)).toBe("hot");
+    // Grok Build 3.33+ 拦截带 token 的深链 → 直接走重启换号（不动机器码）。
+    expect(switchKind(true, false, false)).toBe("restart");
     // 勾了重置机器码，不管 Cursor 在不在跑都要走冷切。
     expect(switchKind(true, true)).toBe("reset");
     expect(switchKind(false, true)).toBe("reset");
     // Cursor 没在跑就谈不上热切：写盘后把它启动起来。
     expect(switchKind(false, false)).toBe("launch");
+    expect(switchKind(false, false, false)).toBe("launch");
   });
 
   it("names the button after what will actually happen", () => {
     expect(SWITCH_ACTION_LABEL.hot).toBe("热切上号");
+    expect(SWITCH_ACTION_LABEL.restart).toContain("重启");
     expect(SWITCH_ACTION_LABEL.reset).toContain("重启");
     expect(SWITCH_ACTION_LABEL.launch).toContain("启动");
   });
@@ -243,10 +248,16 @@ describe("switchKind", () => {
 describe("switchConsequence", () => {
   it("tells whether Cursor restarts, in one sentence", () => {
     expect(switchConsequence("hot", true)).toContain("不会重启");
-    expect(switchConsequence("reset", true)).toContain("退出 Cursor");
+    expect(switchConsequence("restart", true)).toContain("重启");
+    expect(switchConsequence("reset", true)).toContain("退出 Grok Build 桌面端（Cursor）");
     expect(switchConsequence("reset", false)).not.toContain("退出");
     expect(switchConsequence("launch", false)).toContain("启动");
-    for (const text of [switchConsequence("hot", true), switchConsequence("reset", true), switchConsequence("launch", false)]) {
+    for (const text of [
+      switchConsequence("hot", true),
+      switchConsequence("restart", true),
+      switchConsequence("reset", true),
+      switchConsequence("launch", false),
+    ]) {
       // 文案规范：不用半角括号夹注释。
       expect(text).not.toMatch(/[()]/);
     }

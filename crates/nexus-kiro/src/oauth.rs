@@ -44,6 +44,7 @@ pub struct TokenSet {
     pub refresh_token: Option<Secret>,
     pub client_id: Option<Secret>,
     pub client_secret: Option<Secret>,
+    pub region: Option<Secret>,
     pub expires_at: Option<OffsetDateTime>,
 }
 
@@ -200,15 +201,40 @@ impl TokenClient {
         client_secret: &str,
         refresh_token: &str,
     ) -> Result<TokenSet, AppError> {
+        self.refresh_oidc_in_region(client_id, client_secret, refresh_token, None)
+            .await
+    }
+
+    pub async fn refresh_oidc_in_region(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+        refresh_token: &str,
+        region: Option<&str>,
+    ) -> Result<TokenSet, AppError> {
         let body = json!({
             "clientId": client_id,
             "clientSecret": client_secret,
             "refreshToken": refresh_token,
             "grantType": "refresh_token",
         });
+        let valid_region = region.map(str::trim).filter(|r| {
+            !r.is_empty()
+                && r.len() <= 32
+                && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+        let token_url = if self.oidc_base == OIDC_BASE {
+            if let Some(reg) = valid_region {
+                format!("https://oidc.{reg}.amazonaws.com/token")
+            } else {
+                self.url("/token")
+            }
+        } else {
+            self.url("/token")
+        };
         let res = self
             .http
-            .post(self.url("/token"))
+            .post(token_url)
             .timeout(HTTP_TIMEOUT)
             .json(&body)
             .send()
@@ -217,7 +243,11 @@ impl TokenClient {
         let status = res.status().as_u16();
         let v: Value = res.json().await.map_err(net)?;
         if (200..300).contains(&status) {
-            return tokens_from(&v, Some(client_id), Some(client_secret));
+            let mut ts = tokens_from(&v, Some(client_id), Some(client_secret))?;
+            if ts.region.is_none() {
+                ts.region = valid_region.map(|r| Secret::new(r.to_string()));
+            }
+            return Ok(ts);
         }
         let err = error_code(&v);
         Err(oauth_err(
@@ -482,6 +512,7 @@ fn tokens_from(
             .map(str::to_string)
             .or_else(|| pick(body, &["clientSecret", "client_secret"]))
             .map(Secret::new),
+        region: pick(body, &["region", "idcRegion", "idc_region"]).map(Secret::new),
         expires_at,
     })
 }
@@ -659,6 +690,7 @@ mod tests {
             refresh_token: None,
             client_id: None,
             client_secret: None,
+            region: None,
             expires_at: None,
         };
         let id = identity_from_tokens(&tokens, None);

@@ -12,7 +12,7 @@ pub mod quota;
 pub mod repo;
 pub mod service;
 
-pub use model::{GrokAccount, GrokAuthKind, GrokStatus};
+pub use model::{GrokAccount, GrokActiveInfo, GrokAuthKind, GrokStatus, GrokSwitchOutcome};
 pub use oauth::{Identity, TokenSet};
 pub use protocol::{
     api_key_chat_headers, chat_headers, is_grok_image_model, is_grok_media_model, is_grok_model,

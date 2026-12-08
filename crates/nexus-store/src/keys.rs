@@ -4,8 +4,10 @@
 //! 而且 grep 不出来谁在读谁在写。
 
 use nexus_core::{
-    AccountId, AntigravityAccountId, BackupId, ChatGptAccountId, ClaudeAccountId,
-    GeminiWebAccountId, GrokAccountId, KiroAccountId, ProfileId, QoderAccountId, ZcodeAccountId,
+    AccountId, AntigravityAccountId, BackupId, CatpawAccountId, ChatGptAccountId, ClaudeAccountId,
+    CopilotAccountId, DoubaoAccountId, GeminiWebAccountId, GrokAccountId, KimiWorkAccountId,
+    KiroAccountId, MinimaxAccountId, ProfileId, QoderAccountId, QuickAccountId, StepcodeAccountId,
+    TabbitAccountId, TraeAccountId, WorkbuddyAccountId, ZcodeAccountId,
 };
 
 /// 一条秘密的引用。SQLite 里存的就是它的字符串形式。
@@ -148,6 +150,7 @@ pub enum KiroSecret {
     Access,
     ClientId,
     ClientSecret,
+    Region,
 }
 
 impl KiroSecret {
@@ -157,14 +160,16 @@ impl KiroSecret {
             KiroSecret::Access => "access",
             KiroSecret::ClientId => "client_id",
             KiroSecret::ClientSecret => "client_secret",
+            KiroSecret::Region => "region",
         }
     }
 
-    pub const ALL: [KiroSecret; 4] = [
+    pub const ALL: [KiroSecret; 5] = [
         KiroSecret::Refresh,
         KiroSecret::Access,
         KiroSecret::ClientId,
         KiroSecret::ClientSecret,
+        KiroSecret::Region,
     ];
 }
 
@@ -298,6 +303,222 @@ pub fn gemini_web_secret(id: &GeminiWebAccountId, kind: GeminiWebSecret) -> Secr
     SecretRef(format!("gemini-web/{}/{}", id.as_str(), kind.slug()))
 }
 
+/// 豆包工作账号的浏览器 Cookie。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DoubaoSecret {
+    Cookie,
+}
+
+impl DoubaoSecret {
+    fn slug(self) -> &'static str {
+        "cookie"
+    }
+}
+
+pub fn doubao_secret(id: &DoubaoAccountId, kind: DoubaoSecret) -> SecretRef {
+    SecretRef(format!("doubao/{}/{}", id.as_str(), kind.slug()))
+}
+
+/// 腾讯 WorkBuddy / CodeBuddy 账号的 OAuth 令牌。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WorkbuddySecret {
+    Access,
+    Refresh,
+}
+
+impl WorkbuddySecret {
+    fn slug(self) -> &'static str {
+        match self {
+            WorkbuddySecret::Access => "access",
+            WorkbuddySecret::Refresh => "refresh",
+        }
+    }
+
+    pub const ALL: [WorkbuddySecret; 2] = [WorkbuddySecret::Access, WorkbuddySecret::Refresh];
+}
+
+pub fn workbuddy_secret(id: &WorkbuddyAccountId, kind: WorkbuddySecret) -> SecretRef {
+    SecretRef(format!("workbuddy/{}/{}", id.as_str(), kind.slug()))
+}
+
+/// GitHub Copilot 账号的双层令牌：GitHub OAuth 令牌长期有效，Copilot 推理短票约 30 分钟一换。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CopilotSecret {
+    GithubToken,
+    CopilotToken,
+}
+
+impl CopilotSecret {
+    fn slug(self) -> &'static str {
+        match self {
+            CopilotSecret::GithubToken => "github_token",
+            CopilotSecret::CopilotToken => "copilot_token",
+        }
+    }
+
+    pub const ALL: [CopilotSecret; 2] = [CopilotSecret::GithubToken, CopilotSecret::CopilotToken];
+}
+
+pub fn copilot_secret(id: &CopilotAccountId, kind: CopilotSecret) -> SecretRef {
+    SecretRef(format!("copilot/{}/{}", id.as_str(), kind.slug()))
+}
+
+/// Trae 账号的凭证：Cloud-IDE-JWT、刷新令牌与设备签名私钥。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TraeSecret {
+    Access,
+    Refresh,
+    DeviceKey,
+}
+
+impl TraeSecret {
+    fn slug(self) -> &'static str {
+        match self {
+            TraeSecret::Access => "access",
+            TraeSecret::Refresh => "refresh",
+            TraeSecret::DeviceKey => "device_key",
+        }
+    }
+
+    pub const ALL: [TraeSecret; 3] = [
+        TraeSecret::Access,
+        TraeSecret::Refresh,
+        TraeSecret::DeviceKey,
+    ];
+}
+
+pub fn trae_secret(id: &TraeAccountId, kind: TraeSecret) -> SecretRef {
+    SecretRef(format!("trae/{}/{}", id.as_str(), kind.slug()))
+}
+
+/// Tabbit 浏览器账号的登录 Cookie。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TabbitSecret {
+    Cookie,
+}
+
+impl TabbitSecret {
+    fn slug(self) -> &'static str {
+        "cookie"
+    }
+}
+
+pub fn tabbit_secret(id: &TabbitAccountId, kind: TabbitSecret) -> SecretRef {
+    SecretRef(format!("tabbit/{}/{}", id.as_str(), kind.slug()))
+}
+
+/// Amazon Quick 账号的完整 OAuth 会话 JSON（含 jwt、refresh_token 与动态客户端密钥）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QuickSecret {
+    SessionJson,
+}
+
+impl QuickSecret {
+    fn slug(self) -> &'static str {
+        "session_json"
+    }
+}
+
+pub fn quick_secret(id: &QuickAccountId, kind: QuickSecret) -> SecretRef {
+    SecretRef(format!("quick/{}/{}", id.as_str(), kind.slug()))
+}
+
+/// Kimi Work 桌面套餐账号的凭证：出站推理 `work_token`、月度用量与模型列表用的 `web_token` / `web_refresh`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KimiWorkSecret {
+    WorkToken,
+    WebToken,
+    WebRefresh,
+}
+
+impl KimiWorkSecret {
+    fn slug(self) -> &'static str {
+        match self {
+            KimiWorkSecret::WorkToken => "work_token",
+            KimiWorkSecret::WebToken => "web_token",
+            KimiWorkSecret::WebRefresh => "web_refresh",
+        }
+    }
+
+    pub const ALL: [KimiWorkSecret; 3] = [
+        KimiWorkSecret::WorkToken,
+        KimiWorkSecret::WebToken,
+        KimiWorkSecret::WebRefresh,
+    ];
+}
+
+pub fn kimi_work_secret(id: &KimiWorkAccountId, kind: KimiWorkSecret) -> SecretRef {
+    SecretRef(format!("kimi-work/{}/{}", id.as_str(), kind.slug()))
+}
+
+/// MiniMax Code 账号的 OAuth 双令牌（`refresh` 单次消费旋转）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MinimaxSecret {
+    Access,
+    Refresh,
+}
+
+impl MinimaxSecret {
+    fn slug(self) -> &'static str {
+        match self {
+            MinimaxSecret::Access => "access",
+            MinimaxSecret::Refresh => "refresh",
+        }
+    }
+
+    pub const ALL: [MinimaxSecret; 2] = [MinimaxSecret::Access, MinimaxSecret::Refresh];
+}
+
+pub fn minimax_secret(id: &MinimaxAccountId, kind: MinimaxSecret) -> SecretRef {
+    SecretRef(format!("minimax/{}/{}", id.as_str(), kind.slug()))
+}
+
+/// 阶跃星辰 StepCode 账号的凭证：套餐 `api_key` 及可选活动额度查询用的 `oasis_access` / `oasis_refresh`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StepcodeSecret {
+    ApiKey,
+    OasisAccess,
+    OasisRefresh,
+}
+
+impl StepcodeSecret {
+    fn slug(self) -> &'static str {
+        match self {
+            StepcodeSecret::ApiKey => "api_key",
+            StepcodeSecret::OasisAccess => "oasis_access",
+            StepcodeSecret::OasisRefresh => "oasis_refresh",
+        }
+    }
+
+    pub const ALL: [StepcodeSecret; 3] = [
+        StepcodeSecret::ApiKey,
+        StepcodeSecret::OasisAccess,
+        StepcodeSecret::OasisRefresh,
+    ];
+}
+
+pub fn stepcode_secret(id: &StepcodeAccountId, kind: StepcodeSecret) -> SecretRef {
+    SecretRef(format!("stepcode/{}/{}", id.as_str(), kind.slug()))
+}
+
+/// 美团妙手 CatPaw 账号的通行令牌（同时用于 `X-Passport-Token` Cookie 与 `X-Auth-Token` 头）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CatpawSecret {
+    AccessToken,
+}
+
+impl CatpawSecret {
+    fn slug(self) -> &'static str {
+        "access_token"
+    }
+
+    pub const ALL: [CatpawSecret; 1] = [CatpawSecret::AccessToken];
+}
+
+pub fn catpaw_secret(id: &CatpawAccountId, kind: CatpawSecret) -> SecretRef {
+    SecretRef(format!("catpaw/{}/{}", id.as_str(), kind.slug()))
+}
+
 /// 一个切号档的整套 `cursorAuth/*`（JSON）。
 pub fn profile_auth(id: &ProfileId) -> SecretRef {
     SecretRef(format!("switch/{}/auth", id.as_str()))
@@ -382,7 +603,7 @@ mod tests {
             zcode_secret(&ZcodeAccountId::from_raw(same), ZcodeSecret::ApiKey).as_str(),
             "zcode/X1/api_key"
         );
-        assert_eq!(KiroSecret::ALL.len(), 4);
+        assert_eq!(KiroSecret::ALL.len(), 5);
         assert_eq!(ZcodeSecret::ALL.len(), 2);
         assert_eq!(
             qoder_secret(&QoderAccountId::from_raw(same), QoderSecret::Pat).as_str(),

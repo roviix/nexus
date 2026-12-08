@@ -19,6 +19,7 @@ pub enum Dialect {
     OpenAiChat,
     AnthropicMessages,
     OpenAiResponses,
+    GoogleGemini,
 }
 
 /// 一帧 SSE。`event` 为 `None` 时只写 `data:`（OpenAI 的写法）；`data` 已经是最终文本

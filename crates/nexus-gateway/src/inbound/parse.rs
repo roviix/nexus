@@ -555,8 +555,280 @@ fn parse_chat_like_messages(body: &Value) -> Result<Vec<Message>, ParseError> {
 fn parse_messages(dialect: Dialect, body: &Value) -> Result<Vec<Message>, ParseError> {
     match dialect {
         Dialect::OpenAiResponses => parse_responses_input(body),
+        Dialect::GoogleGemini => parse_gemini_contents(body),
         Dialect::OpenAiChat | Dialect::AnthropicMessages => parse_chat_like_messages(body),
     }
+}
+
+fn gemini_parts_text(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Object(o)) => {
+            if let Some(parts) = o.get("parts").and_then(Value::as_array) {
+                parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                content_to_text(Some(Value::Object(o.clone())).as_ref())
+            }
+        }
+        other => content_to_text(other),
+    }
+}
+
+fn parse_gemini_inline_media(part: &serde_json::Map<String, Value>) -> Option<ImageInput> {
+    if let Some(inline) = part
+        .get("inlineData")
+        .or_else(|| part.get("inline_data"))
+        .and_then(Value::as_object)
+    {
+        let data = inline.get("data").and_then(Value::as_str)?.trim();
+        if data.is_empty() {
+            return None;
+        }
+        let mime = inline
+            .get("mimeType")
+            .or_else(|| inline.get("mime_type"))
+            .and_then(Value::as_str)
+            .unwrap_or("image/png")
+            .trim();
+        return Some(ImageInput {
+            data: data.to_string(),
+            mime_type: if mime.is_empty() {
+                "image/png".into()
+            } else {
+                mime.to_string()
+            },
+        });
+    }
+    if let Some(file) = part
+        .get("fileData")
+        .or_else(|| part.get("file_data"))
+        .and_then(Value::as_object)
+    {
+        let uri = file
+            .get("fileUri")
+            .or_else(|| file.get("file_uri"))
+            .and_then(Value::as_str)?
+            .trim();
+        if uri.starts_with("http://") || uri.starts_with("https://") {
+            let mime = file
+                .get("mimeType")
+                .or_else(|| file.get("mime_type"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            return Some(ImageInput {
+                data: uri.to_string(),
+                mime_type: mime,
+            });
+        }
+    }
+    None
+}
+
+fn parse_gemini_contents(body: &Value) -> Result<Vec<Message>, ParseError> {
+    let mut out = Vec::new();
+    let sys = gemini_parts_text(
+        body.get("systemInstruction")
+            .or_else(|| body.get("system_instruction")),
+    );
+    if !sys.is_empty() {
+        out.push(Message::text(Role::System, sys));
+    }
+
+    let Some(Value::Array(contents)) = body.get("contents") else {
+        return Ok(out);
+    };
+
+    let mut call_seq = 0usize;
+    let mut pending_by_name: HashMap<String, Vec<String>> = HashMap::new();
+
+    for entry in contents {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let raw_role = obj
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("user")
+            .to_ascii_lowercase();
+        let parts = obj
+            .get("parts")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        if raw_role == "model" || raw_role == "assistant" {
+            let mut texts = Vec::new();
+            let mut reasoning = Vec::new();
+            let mut tool_calls = Vec::new();
+            for p in &parts {
+                let Some(po) = p.as_object() else { continue };
+                if po.get("thought").and_then(Value::as_bool) == Some(true) {
+                    let t = po.get("text").and_then(Value::as_str).unwrap_or("");
+                    let sig = po
+                        .get("thoughtSignature")
+                        .or_else(|| po.get("thought_signature"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if !t.is_empty() || sig.is_some() {
+                        reasoning.push(Reasoning {
+                            text: t.to_string(),
+                            signature: sig,
+                            redacted: None,
+                        });
+                    }
+                    continue;
+                }
+                if let Some(fc) = po
+                    .get("functionCall")
+                    .or_else(|| po.get("function_call"))
+                    .and_then(Value::as_object)
+                {
+                    let name = str_of(fc.get("name")).trim().to_string();
+                    if !name.is_empty() {
+                        call_seq += 1;
+                        let id = fc
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("gemini_call_{call_seq}"));
+                        let args = match fc.get("args") {
+                            Some(v @ Value::Object(_)) => v.to_string(),
+                            Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+                            _ => "{}".to_string(),
+                        };
+                        pending_by_name
+                            .entry(name.clone())
+                            .or_default()
+                            .push(id.clone());
+                        tool_calls.push(ToolCall {
+                            id,
+                            name,
+                            arguments: args,
+                        });
+                    }
+                    continue;
+                }
+                if let Some(t) = po.get("text").and_then(Value::as_str) {
+                    if !t.is_empty() {
+                        texts.push(t.to_string());
+                    }
+                }
+            }
+            out.push(Message {
+                role: Role::Assistant,
+                text: texts.join("\n"),
+                images: Vec::new(),
+                tool_calls,
+                tool_results: Vec::new(),
+                reasoning,
+            });
+        } else {
+            let mut user_texts = Vec::new();
+            let mut user_images = Vec::new();
+            let mut tool_results = Vec::new();
+            for p in &parts {
+                let Some(po) = p.as_object() else { continue };
+                if let Some(fr) = po
+                    .get("functionResponse")
+                    .or_else(|| po.get("function_response"))
+                    .and_then(Value::as_object)
+                {
+                    let name = str_of(fr.get("name")).trim().to_string();
+                    let explicit_id = fr
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let id = explicit_id
+                        .or_else(|| {
+                            pending_by_name.get_mut(&name).and_then(|q| {
+                                if q.is_empty() {
+                                    None
+                                } else {
+                                    Some(q.remove(0))
+                                }
+                            })
+                        })
+                        .unwrap_or_else(|| {
+                            call_seq += 1;
+                            format!("gemini_call_{call_seq}")
+                        });
+                    let resp_val = fr.get("response").cloned().unwrap_or(Value::Null);
+                    let text = match &resp_val {
+                        Value::String(s) => s.clone(),
+                        Value::Object(ro) => ro
+                            .get("output")
+                            .or_else(|| ro.get("result"))
+                            .or_else(|| ro.get("content"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| resp_val.to_string()),
+                        Value::Null => String::new(),
+                        other => other.to_string(),
+                    };
+                    let mut nested_imgs = Vec::new();
+                    if let Some(sub_parts) = fr.get("parts").and_then(Value::as_array) {
+                        for sp in sub_parts {
+                            if let Some(spo) = sp.as_object() {
+                                if let Some(img) = parse_gemini_inline_media(spo) {
+                                    nested_imgs.push(img);
+                                }
+                            }
+                        }
+                    }
+                    tool_results.push(ToolResult {
+                        tool_call_id: id,
+                        tool_name: name,
+                        text,
+                        is_error: false,
+                        images: nested_imgs,
+                    });
+                    continue;
+                }
+                if let Some(img) = parse_gemini_inline_media(po) {
+                    user_images.push(img);
+                    continue;
+                }
+                if let Some(t) = po.get("text").and_then(Value::as_str) {
+                    if !t.is_empty() {
+                        user_texts.push(t.to_string());
+                    }
+                }
+            }
+            if !tool_results.is_empty() {
+                out.push(Message {
+                    role: Role::Tool,
+                    text: String::new(),
+                    images: Vec::new(),
+                    tool_calls: Vec::new(),
+                    tool_results,
+                    reasoning: Vec::new(),
+                });
+            }
+            if !user_texts.is_empty() || !user_images.is_empty() {
+                out.push(Message {
+                    role: Role::User,
+                    text: user_texts.join("\n"),
+                    images: user_images,
+                    tool_calls: Vec::new(),
+                    tool_results: Vec::new(),
+                    reasoning: Vec::new(),
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Responses 的 `input` 是一个异构数组：字符串、消息、函数调用、函数结果、reasoning
@@ -970,6 +1242,15 @@ fn parse_tools(dialect: Dialect, body: &Value) -> Vec<ToolDef> {
         };
         for t in items {
             let Value::Object(t) = t else { continue };
+            // Gemini 工具声明壳：{ functionDeclarations: [ { name, description, parameters | parametersJsonSchema } ] }
+            if let Some(decls) = t
+                .get("functionDeclarations")
+                .or_else(|| t.get("function_declarations"))
+                .filter(|v| v.is_array())
+            {
+                walk(Some(decls), ns, out, seen);
+                continue;
+            }
             // 命名空间壳：{ type: "namespace", name, tools: [...] }。真东西在下一层，
             // 但壳的名字要带下去——回程的调用得原样带回这个命名空间。
             if t.get("tools").map(Value::is_array).unwrap_or(false) {
@@ -1020,12 +1301,14 @@ fn parse_tools(dialect: Dialect, body: &Value) -> Vec<ToolDef> {
                             true,
                         )
                     }
-                    // Responses 扁平形态 / Anthropic：{ name, description, parameters | input_schema }
+                    // Responses 扁平形态 / Anthropic / Gemini：{ name, description, parameters | input_schema | parametersJsonSchema }
                     _ => (
                         str_of(t.get("name")),
                         str_of(t.get("description")),
                         t.get("input_schema")
                             .or_else(|| t.get("parameters"))
+                            .or_else(|| t.get("parametersJsonSchema"))
+                            .or_else(|| t.get("parameters_json_schema"))
                             .cloned(),
                         false,
                     ),
@@ -1091,6 +1374,37 @@ fn parse_tool_choice(body: &Value, tools: &[ToolDef]) -> ToolChoice {
         }
         ToolChoice::Auto
     };
+    if let Some(fcc) = body
+        .get("toolConfig")
+        .or_else(|| body.get("tool_config"))
+        .and_then(|tc| {
+            tc.get("functionCallingConfig")
+                .or_else(|| tc.get("function_calling_config"))
+        })
+        .and_then(Value::as_object)
+    {
+        match fcc
+            .get("mode")
+            .and_then(Value::as_str)
+            .map(str::to_ascii_uppercase)
+            .as_deref()
+        {
+            Some("NONE") => return ToolChoice::None,
+            Some("ANY") => {
+                if let Some(names) = fcc
+                    .get("allowedFunctionNames")
+                    .or_else(|| fcc.get("allowed_function_names"))
+                    .and_then(Value::as_array)
+                {
+                    if names.len() == 1 {
+                        return named(names.first());
+                    }
+                }
+                return ToolChoice::Required;
+            }
+            _ => return ToolChoice::Auto,
+        }
+    }
     match body.get("tool_choice") {
         None | Some(Value::Null) => ToolChoice::Auto,
         Some(Value::String(s)) => match s.as_str() {
@@ -1115,9 +1429,43 @@ fn parse_tool_choice(body: &Value, tools: &[ToolDef]) -> ToolChoice {
 }
 
 fn parse_sampling(dialect: Dialect, body: &Value) -> Sampling {
+    if dialect == Dialect::GoogleGemini {
+        let gen = body
+            .get("generationConfig")
+            .or_else(|| body.get("generation_config"));
+        let raw_stop = gen.and_then(|g| g.get("stopSequences").or_else(|| g.get("stop_sequences")));
+        let stop_sequences = match raw_stop {
+            Some(Value::String(s)) => vec![s.clone()],
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        };
+        let max_output_tokens = gen
+            .and_then(|g| {
+                g.get("maxOutputTokens")
+                    .or_else(|| g.get("max_output_tokens"))
+            })
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .map(|n| n as u32);
+        let f32_gen = |a: &str, b: &str| {
+            gen.and_then(|g| g.get(a).or_else(|| g.get(b)))
+                .and_then(Value::as_f64)
+                .map(|n| n as f32)
+        };
+        return Sampling {
+            max_output_tokens,
+            temperature: f32_gen("temperature", "temperature"),
+            top_p: f32_gen("topP", "top_p"),
+            stop_sequences,
+        };
+    }
     let raw_stop = match dialect {
         Dialect::AnthropicMessages => body.get("stop_sequences"),
-        Dialect::OpenAiChat | Dialect::OpenAiResponses => body.get("stop"),
+        Dialect::OpenAiChat | Dialect::OpenAiResponses | Dialect::GoogleGemini => body.get("stop"),
     };
     let stop_sequences = match raw_stop {
         Some(Value::String(s)) => vec![s.clone()],
@@ -1164,11 +1512,18 @@ fn conversation_key(
         .map(str::to_string)
         .filter(|s| !s.is_empty())
         .or_else(|| {
-            ["conversation_id", "previous_response_id", "user"]
-                .iter()
-                .find_map(|k| body.get(*k).and_then(Value::as_str))
-                .map(str::to_string)
-                .filter(|s| !s.is_empty())
+            [
+                "conversation_id",
+                "session_id",
+                "prompt_cache_key",
+                "previous_response_id",
+                "user",
+            ]
+            .iter()
+            .find_map(|k| body.get(*k).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
         })
         .or_else(|| session_id_from_metadata(body));
     if let Some(g) = given {
@@ -2157,6 +2512,30 @@ mod tests {
         assert_eq!(
             p.request.messages[1].reasoning[0].text,
             "first call calculator"
+        );
+    }
+
+    #[test]
+    fn prompt_cache_key_and_session_id_keep_conversation_key_stable_across_turns() {
+        let turn1 = responses(json!({
+            "model": "gpt-5.4",
+            "prompt_cache_key": "sess_stable_42",
+            "input": [{ "role": "user", "content": "hi" }],
+        }));
+        let turn2 = responses(json!({
+            "model": "gpt-5.4",
+            "prompt_cache_key": "sess_stable_42",
+            "previous_response_id": "resp_turn1",
+            "input": [
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": "hello" },
+                { "role": "user", "content": "next" }
+            ],
+        }));
+        assert_eq!(turn1.request.conversation_id, turn2.request.conversation_id);
+        assert_eq!(
+            turn1.request.conversation_id.as_deref(),
+            Some("gpt-5.4:sess_stable_42")
         );
     }
 }

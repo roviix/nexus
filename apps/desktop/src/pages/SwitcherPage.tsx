@@ -38,22 +38,22 @@ const STEP_LABEL: Record<string, string> = {
   started: "开始切换",
   backedUp: "已备份当前登录",
   backupSkipped: "当前没有登录态，跳过备份",
-  hotLoginSent: "已通知 Cursor 换号",
-  hotLoginConfirmed: "Cursor 已吃进新登录态",
+  hotLoginSent: "已通知桌面端换号",
+  hotLoginConfirmed: "桌面端已吃进新登录态",
   hotProfileWritten: "已刷新账号名与档位缓存",
-  cursorQuit: "Cursor 已退出",
+  cursorQuit: "桌面端已退出",
   authWritten: "已写入登录态",
   machineSwitched: "已切换机器码",
-  cursorLaunched: "已启动 Cursor",
+  cursorLaunched: "已启动桌面端",
   done: "完成",
   failed: "失败",
 };
 
 const FAILED_AT_LABEL: Record<string, string> = {
   prepare: "准备",
-  "hot-login": "通知 Cursor 换号",
+  "hot-login": "通知桌面端换号",
   "hot-confirm": "确认新登录态",
-  quit: "退出 Cursor",
+  quit: "退出桌面端",
   "write-auth": "写入登录态",
   "write-machine": "写入机器码",
 };
@@ -63,8 +63,8 @@ function describe(p: SwitchProgress): string {
     case "backedUp":
       return p.email ? `已备份当前登录：${p.email}` : "已备份当前登录";
     case "cursorQuit":
-      if (!p.wasRunning) return "Cursor 本来没在运行";
-      return p.forced ? "已强制结束 Cursor" : "Cursor 已退出";
+      if (!p.wasRunning) return "桌面端本来没在运行";
+      return p.forced ? "已强制结束桌面端" : "桌面端已退出";
     case "authWritten":
       return `已写入登录态，共 ${p.keys} 个键`;
     case "machineSwitched":
@@ -170,10 +170,11 @@ export function SwitcherPage({ route, onGo }: { route: Route; onGo: (r: Route) =
     overview?.current?.email && !current?.profile ? overview.current.email : null;
   const readOnly = overview ? !overview.check.writable : false;
   const readOnlyReason = readOnly
-    ? overview?.check.blockedReason ?? "Cursor 状态库不可写，暂时不能切号"
+    ? overview?.check.blockedReason ?? "Grok Build 桌面端（Cursor）状态库不可写，暂时不能切号"
     : null;
   const cursorRunning = Boolean(overview?.cursorRunning);
-  const kind = switchKind(cursorRunning, switchMachineIds);
+  const hotSwitchSupported = overview?.hotSwitchSupported ?? true;
+  const kind = switchKind(cursorRunning, switchMachineIds, hotSwitchSupported);
   const show = (email: string) => shownEmail(email, masked);
 
   const wanted = route.email?.toLowerCase();
@@ -185,7 +186,7 @@ export function SwitcherPage({ route, onGo }: { route: Route; onGo: (r: Route) =
     setNotice(null);
 
     if (entry?.isCurrent) {
-      setNotice(`Cursor 当前已登录 ${show(entry.email)}`);
+      setNotice(`桌面端当前已登录 ${show(entry.email)}`);
       return;
     }
     if (entry && entry.canSwitch) {
@@ -285,7 +286,7 @@ export function SwitcherPage({ route, onGo }: { route: Route; onGo: (r: Route) =
   async function restoreBackup(b: AuthBackup) {
     const who = b.email ? show(b.email) : "未登录状态";
     const ok = await confirm(
-      `还原到 ${who}，这份是${REASON_LABEL[b.reason] ?? b.reason}备份，${timeAgo(b.createdAt)}存的。\n会退出并重启 Cursor，机器码不动；还原前会先把当前登录态再备份一份。`,
+      `还原到 ${who}，这份是${REASON_LABEL[b.reason] ?? b.reason}备份，${timeAgo(b.createdAt)}存的。\n会退出并重启 Grok Build 桌面端（Cursor），机器码不动；还原前会先把当前登录态再备份一份。`,
       { title: "还原登录态备份？", okLabel: "还原并重启", danger: true },
     );
     if (!ok) return;
@@ -345,7 +346,7 @@ export function SwitcherPage({ route, onGo }: { route: Route; onGo: (r: Route) =
 
       <div className="page-head">
         <div className="page-title-line">
-          <h1>Cursor 切号</h1>
+          <h1>桌面切号（Grok Build / Cursor）</h1>
           {loaded ? <span className="page-title-meta">{unifiedList.length} 个账号</span> : null}
         </div>
         <div className="row" style={{ gap: 8 }}>
@@ -383,14 +384,14 @@ export function SwitcherPage({ route, onGo }: { route: Route; onGo: (r: Route) =
       ) : null}
 
       {/* 当前 IDE 身份与机器码设置 */}
-      <section className="cx-id" aria-label="Cursor 当前登录">
+      <section className="cx-id" aria-label="Grok Build 桌面端当前登录">
         <div className="cx-id-main">
           <div className="cx-id-cap">
             <span>当前登录</span>
             {overview ? (
               <span className={`cx-live${cursorRunning ? " is-on" : ""}`}>
                 <i aria-hidden />
-                {cursorRunning ? "Cursor 运行中" : "Cursor 未运行"}
+                {cursorRunning ? "桌面端运行中" : "桌面端未运行"}
               </span>
             ) : null}
           </div>
@@ -398,7 +399,7 @@ export function SwitcherPage({ route, onGo }: { route: Route; onGo: (r: Route) =
             {overview?.current?.email ? (
               <span className="cx-id-email mono selectable">{show(overview.current.email)}</span>
             ) : (
-              <span className="cx-id-email is-none">{overview ? "Cursor 当前未登录任何账号" : "—"}</span>
+              <span className="cx-id-email is-none">{overview ? "桌面端当前未登录任何账号" : "—"}</span>
             )}
             {currentAccount?.usage?.plan ? (
               <span className={`plan ${planTone(currentAccount.usage)}`}>
@@ -412,7 +413,7 @@ export function SwitcherPage({ route, onGo }: { route: Route; onGo: (r: Route) =
                 总用量 <span className="mono">{Math.round(currentAccount.usage.totalPercentUsed)}%</span>
               </span>
             ) : null}
-            <span className="cx-id-kv" title="本机当前 Cursor 机器标识">
+            <span className="cx-id-kv" title="本机当前 Grok Build 桌面端（Cursor）机器标识">
               机器码 <span className="mono">{overview?.machineIdShort || "—"}</span>
             </span>
           </div>
@@ -439,7 +440,7 @@ export function SwitcherPage({ route, onGo }: { route: Route; onGo: (r: Route) =
           <div className="cx-set">
             <div className="cx-set-copy">
               <span className="cx-set-title">切号时重置机器码</span>
-              <span className="cx-set-sub">需要重启 Cursor</span>
+              <span className="cx-set-sub">需要重启编辑器</span>
             </div>
             <Switch
               checked={switchMachineIds}
@@ -458,15 +459,15 @@ export function SwitcherPage({ route, onGo }: { route: Route; onGo: (r: Route) =
         </div>
       ) : unifiedList.length === 0 ? (
         <Empty
-          title="暂无 Cursor 账号"
+          title="暂无桌面端账号"
           action={
             <button type="button" className="btn btn-sm btn-primary" onClick={() => onGo(go("accounts"))}>
               <Icon name="plus" size={13} />
-              添加 Cursor 账号
+              添加桌面端账号
             </button>
           }
         >
-          在账号库里添加或导入 Cursor 账号，就能在这里一键切号。
+          在账号库里添加或导入 Grok Build 桌面端（Cursor）账号，就能在这里一键切号。
         </Empty>
       ) : (
         <div className="accts">
@@ -495,7 +496,7 @@ export function SwitcherPage({ route, onGo }: { route: Route; onGo: (r: Route) =
           onSwitch={() => {
             setOpenKey(null);
             if (openEntry.isCurrent) {
-              setNotice(`Cursor 当前已登录 ${show(openEntry.email)}`);
+              setNotice(`桌面端当前已登录 ${show(openEntry.email)}`);
             } else if (readOnlyReason) {
               toast.error("现在不能切号", { detail: readOnlyReason });
             } else if (openEntry.canSwitch) {
@@ -555,7 +556,7 @@ function switcherAccountView(entry: UnifiedSwitchEntry): AccountView {
       kind: "switcher",
       label: "切号",
       detail: entry.isCurrent
-        ? "Cursor 当前登录"
+        ? "桌面端当前登录"
         : entry.profile?.lastSwitchedAt
           ? `${timeAgo(entry.profile.lastSwitchedAt)}切过`
           : "可随时一键上号",
@@ -567,9 +568,10 @@ function switcherAccountView(entry: UnifiedSwitchEntry): AccountView {
 }
 
 const SWITCH_TIP: Record<SwitchKind, string> = {
-  hot: "不重启 Cursor；点两下执行",
-  reset: "重置机器码并重启 Cursor",
-  launch: "写入登录态后启动 Cursor",
+  hot: "不重启桌面端；点两下执行",
+  restart: "重启桌面端完成换号（不动机器码）",
+  reset: "重置机器码并重启桌面端",
+  launch: "写入登录态后启动桌面端",
 };
 
 function UnifiedPoolRow({

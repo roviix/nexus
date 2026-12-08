@@ -43,7 +43,6 @@ impl QoderRouting for FixedIdentity {
 }
 
 pub struct QoderUpstream {
-    client: reqwest::Client,
     routing: Arc<dyn QoderRouting>,
     endpoint_override: Option<String>,
     idle_timeout: Duration,
@@ -53,7 +52,6 @@ pub struct QoderUpstream {
 impl QoderUpstream {
     pub fn new(routing: Arc<dyn QoderRouting>) -> Self {
         Self {
-            client: crate::outbound::http_client(),
             routing,
             endpoint_override: None,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
@@ -126,7 +124,8 @@ impl QoderUpstream {
             .endpoint_override
             .clone()
             .unwrap_or_else(|| protocol::chat_url(identity.backend));
-        let headers = cosy::auth_headers(
+        let headers = cosy::auth_headers_for_backend(
+            identity.backend,
             &encoded,
             &url,
             &CosyIdentity {
@@ -139,8 +138,7 @@ impl QoderUpstream {
         )
         .map_err(|message| UpstreamError::new(UpstreamKind::BadRequest, 400, message))?;
 
-        let mut req = self
-            .client
+        let mut req = crate::outbound::http_client()
             .post(&url)
             .timeout(self.max_turn)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -179,8 +177,24 @@ impl QoderUpstream {
             }
             return Err(map_status(status, &text));
         }
+        let dsml_tools = if !resolved.tools.is_empty()
+            && !matches!(resolved.tool_choice, crate::normalized::ToolChoice::None)
+        {
+            Some(resolved.tools.clone())
+        } else {
+            None
+        };
         on_delta(Delta::Headers(Vec::new()));
-        match read_sse(res, Instant::now(), self.idle_timeout, &model, on_delta).await {
+        match read_sse(
+            res,
+            Instant::now(),
+            self.idle_timeout,
+            &model,
+            dsml_tools,
+            on_delta,
+        )
+        .await
+        {
             Err(err) if err.kind == UpstreamKind::Auth => {
                 self.routing.invalidate(&credential.label);
                 Err(err)
@@ -204,7 +218,7 @@ impl Upstream for QoderUpstream {
 fn other_region(backend: QoderBackend) -> &'static str {
     match backend {
         QoderBackend::Global => "国内版",
-        QoderBackend::Cn => "国际版",
+        QoderBackend::Cn | QoderBackend::Team | QoderBackend::Qwenwork => "国际版",
     }
 }
 
@@ -300,6 +314,7 @@ struct Collected {
     finish: Option<String>,
     ttft: Option<u64>,
     splitter: ThinkingSplit,
+    dsml_filter: Option<crate::dsml::DsmlStreamFilter>,
     failed: Option<String>,
     auth_failed: bool,
 }
@@ -315,6 +330,7 @@ async fn read_sse(
     started: Instant,
     idle: Duration,
     model: &ResolvedModel,
+    dsml_tools: Option<Vec<crate::normalized::ToolDef>>,
     on_delta: DeltaSink<'_>,
 ) -> Result<Completion, UpstreamError> {
     let mut decoder = SseDecoder::default();
@@ -327,6 +343,7 @@ async fn read_sse(
         finish: None,
         ttft: None,
         splitter: ThinkingSplit::default(),
+        dsml_filter: dsml_tools.map(crate::dsml::DsmlStreamFilter::new),
         failed: None,
         auth_failed: false,
     };
@@ -364,6 +381,14 @@ async fn read_sse(
     }
     for piece in collected.splitter.finish() {
         apply_split(piece, &mut collected, started, on_delta);
+    }
+    if let Some(mut filter) = collected.dsml_filter.take() {
+        let (tail_text, dsml_calls) = filter.finish();
+        if !tail_text.is_empty() {
+            collected.text.push_str(&tail_text);
+            note_ttft(&mut collected, started, on_delta, Delta::Text(tail_text));
+        }
+        emit_qoder_dsml_calls(&mut collected, dsml_calls, started, on_delta);
     }
     if collected.auth_failed {
         return Err(UpstreamError::new(
@@ -472,7 +497,7 @@ fn handle_event(
                     cache_read_tokens: usage.cache_read_tokens,
                     cache_write_tokens: usage.cache_write_tokens,
                     reasoning_tokens: usage.reasoning_tokens,
-                    input_basis: InputBasis::ExcludesCache,
+                    input_basis: InputBasis::IncludesCache,
                 };
                 collected.usage_measured = true;
             }
@@ -499,6 +524,15 @@ fn apply_split(
             if text.is_empty() {
                 return;
             }
+            if let Some(ref mut filter) = collected.dsml_filter {
+                let (visible, dsml_calls) = filter.push(&text);
+                if !visible.is_empty() {
+                    collected.text.push_str(&visible);
+                    note_ttft(collected, started, on_delta, Delta::Text(visible));
+                }
+                emit_qoder_dsml_calls(collected, dsml_calls, started, on_delta);
+                return;
+            }
             collected.text.push_str(&text);
             note_ttft(collected, started, on_delta, Delta::Text(text));
         }
@@ -509,6 +543,39 @@ fn apply_split(
             collected.thinking.push_str(&text);
             note_ttft(collected, started, on_delta, Delta::Thinking(text));
         }
+    }
+}
+
+fn emit_qoder_dsml_calls(
+    collected: &mut Collected,
+    calls: Vec<ToolCall>,
+    started: Instant,
+    on_delta: DeltaSink<'_>,
+) {
+    for call in calls {
+        let next_idx = collected.calls.keys().next_back().map_or(0, |k| k + 1);
+        collected.calls.insert(
+            next_idx,
+            ToolAcc {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+            },
+        );
+        note_ttft(
+            collected,
+            started,
+            on_delta,
+            Delta::ToolStart {
+                block_index: next_idx,
+                id: call.id,
+                name: call.name,
+            },
+        );
+        on_delta(Delta::ToolArguments {
+            block_index: next_idx,
+            fragment: call.arguments,
+        });
     }
 }
 
@@ -532,16 +599,61 @@ fn is_auth(status: u16, text: &str) -> bool {
         || lower.contains("invalid token")
 }
 
+fn is_qoder_quota_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("quota")
+        || lower.contains("credit")
+        || lower.contains("insufficient")
+        || text.contains("额度")
+        || text.contains("积分")
+    {
+        return true;
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
+        let code = v
+            .get("code")
+            .or_else(|| v.pointer("/error/code"))
+            .and_then(|c| {
+                c.as_i64()
+                    .or_else(|| c.as_str().and_then(|s| s.parse::<i64>().ok()))
+            });
+        if matches!(code, Some(110 | 112..=119 | 122)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_qoder_queue_busy(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if text.contains("10605") || lower.contains("queue") || text.contains("排队") {
+        return true;
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
+        let code = v
+            .get("code")
+            .or_else(|| v.pointer("/error/code"))
+            .and_then(|c| {
+                c.as_i64()
+                    .or_else(|| c.as_str().and_then(|s| s.parse::<i64>().ok()))
+            });
+        if code == Some(10605) {
+            return true;
+        }
+    }
+    false
+}
+
 fn map_status(status: u16, text: &str) -> UpstreamError {
     let message = clip(text);
     let kind = if is_auth(status, text) {
         UpstreamKind::Auth
+    } else if is_qoder_queue_busy(text) || status == 429 {
+        UpstreamKind::RateLimit
+    } else if status == 402 || is_qoder_quota_error(text) {
+        UpstreamKind::Quota
     } else if status == 403 {
         UpstreamKind::Forbidden
-    } else if status == 402 || message.to_ascii_lowercase().contains("quota") {
-        UpstreamKind::Quota
-    } else if status == 429 {
-        UpstreamKind::RateLimit
     } else if status == 404 {
         UpstreamKind::ModelUnsupported
     } else if status == 400 {
@@ -552,7 +664,7 @@ fn map_status(status: u16, text: &str) -> UpstreamError {
     let http = match kind {
         UpstreamKind::Auth => 401,
         UpstreamKind::Forbidden => 403,
-        UpstreamKind::Quota => 402,
+        UpstreamKind::Quota => 429,
         UpstreamKind::RateLimit => 429,
         UpstreamKind::ModelUnsupported => 404,
         UpstreamKind::BadRequest => 400,

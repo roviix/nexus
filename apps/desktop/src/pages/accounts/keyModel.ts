@@ -16,11 +16,13 @@ export function formatLabel(format: ApiFormat): string {
       return "OpenAI Chat";
     case "openai_responses":
       return "Responses";
+    case "gemini":
+      return "Gemini";
   }
 }
 
 /** 筛子和下拉里的顺序。 */
-export const FORMAT_ORDER: ApiFormat[] = ["anthropic", "openai_chat", "openai_responses"];
+export const FORMAT_ORDER: ApiFormat[] = ["anthropic", "openai_chat", "openai_responses", "gemini"];
 
 /** 下拉里每种格式右边那一小段：网关打的是它哪个路径。 */
 export function formatPath(format: ApiFormat): string {
@@ -31,12 +33,16 @@ export function formatPath(format: ApiFormat): string {
       return "/chat/completions";
     case "openai_responses":
       return "/responses";
+    case "gemini":
+      return "/v1beta/models";
   }
 }
 
-/** Key 放在哪个请求头里。OpenAI 兼容的两种只认 Bearer，`authField` 只对 Anthropic 有意义。 */
+/** Key 放在哪个请求头里。OpenAI 兼容的两种只认 Bearer；Anthropic 可选 x-api-key，Gemini 可选 x-goog-api-key。 */
 export function authHeaderLabel(format: ApiFormat, auth: AuthField): string {
-  return format === "anthropic" && auth === "api_key" ? "x-api-key" : "Authorization: Bearer";
+  if (format === "anthropic" && auth === "api_key") return "x-api-key";
+  if (format === "gemini" && auth === "api_key") return "x-goog-api-key";
+  return "Authorization: Bearer";
 }
 
 /** 卡上只放主机名：完整地址在抽屉里。解析不了就原样给。 */
@@ -96,9 +102,13 @@ export function providerMatches(p: Pick<KeyProvider, "name" | "baseUrl" | "model
 
 /** 地址框下面那句提示：各格式填什么形状的地址。 */
 export function baseUrlHint(format: ApiFormat): string {
-  return format === "anthropic"
-    ? "根地址，后面会接 /v1/messages。填成 …/v1 也行，会自动去掉。"
-    : "OpenAI SDK 里的 base URL，一般以 /v1 结尾（智谱是 /api/paas/v4）。没写版本段时会补 /v1。";
+  if (format === "anthropic") {
+    return "根地址，后面会接 /v1/messages。填成 …/v1 也行，会自动去掉。";
+  }
+  if (format === "gemini") {
+    return "根地址，后面会接 /v1beta/models/…。填成 …/v1beta 或 …/v1 也行。";
+  }
+  return "OpenAI SDK 里的 base URL，一般以 /v1 结尾（智谱是 /api/paas/v4，火山方舟是 /api/v3）。没写版本段时会补 /v1。";
 }
 
 /** 模型清单去空白、去 `[1m]`、去重（大小写不敏感），保留顺序。与 Rust `clean_models` 同一条规则。 */
@@ -130,17 +140,80 @@ export interface Preset {
   baseUrl: string;
   format: ApiFormat;
   auth: AuthField;
+  /** 包月套餐端点常不开放 /models 列表，选预设时顺带填上常用模型，省得手敲。 */
+  models?: string[];
 }
 
-/** 常见的几家。模型清单不预填：各家改名快，点「获取模型列表」从它那里拉最准。 */
+/** 常见的几家与国内包月编码套餐。普通 API 点「获取模型列表」从它那里拉最准；编码套餐顺手预填常用模型。 */
 export const PRESETS: Preset[] = [
   { id: "custom", label: "自定义", website: "", baseUrl: "", format: "openai_chat", auth: "auth_token" },
+  {
+    id: "volcengine-coding",
+    label: "火山方舟编码套餐",
+    website: "https://www.volcengine.com/product/ark",
+    baseUrl: "https://ark.cn-beijing.volces.com/api/coding",
+    format: "anthropic",
+    auth: "auth_token",
+    models: ["ark-code-latest", "doubao-seed-2.0-code", "deepseek-v4", "glm-5.3", "kimi-k2.5"],
+  },
+  {
+    id: "dashscope-coding",
+    label: "阿里云百炼编码套餐",
+    website: "https://bailian.console.aliyun.com",
+    baseUrl: "https://coding.dashscope.aliyuncs.com/apps/anthropic",
+    format: "anthropic",
+    auth: "auth_token",
+    models: ["qwen3.7-plus", "qwen3-coder-plus", "glm-5", "kimi-k2.5"],
+  },
+  {
+    id: "zhipu-coding",
+    label: "智谱 GLM 编码套餐",
+    website: "https://open.bigmodel.cn",
+    baseUrl: "https://open.bigmodel.cn/api/anthropic",
+    format: "anthropic",
+    auth: "auth_token",
+    models: ["glm-5.3", "glm-5.3-flash", "glm-4.7"],
+  },
+  {
+    id: "kimi-coding",
+    label: "Kimi 编码套餐",
+    website: "https://www.kimi.com/coding",
+    baseUrl: "https://api.kimi.com/coding",
+    format: "anthropic",
+    auth: "auth_token",
+    models: ["kimi-for-coding", "k3", "kimi-k3.1-pro"],
+  },
+  {
+    id: "minimax-coding",
+    label: "MiniMax 编码套餐",
+    website: "https://platform.minimaxi.com",
+    baseUrl: "https://api.minimaxi.com/anthropic",
+    format: "anthropic",
+    auth: "auth_token",
+    models: ["MiniMax-M3", "MiniMax-M3.1-Flash", "MiniMax-M2.7"],
+  },
   { id: "deepseek", label: "DeepSeek", website: "https://api-docs.deepseek.com", baseUrl: "https://api.deepseek.com/anthropic", format: "anthropic", auth: "auth_token" },
-  { id: "kimi", label: "Kimi", website: "https://platform.moonshot.cn", baseUrl: "https://api.moonshot.cn/anthropic", format: "anthropic", auth: "auth_token" },
-  { id: "zhipu", label: "智谱 GLM", website: "https://open.bigmodel.cn", baseUrl: "https://open.bigmodel.cn/api/anthropic", format: "anthropic", auth: "auth_token" },
-  { id: "openrouter", label: "OpenRouter", website: "https://openrouter.ai", baseUrl: "https://openrouter.ai/api/v1", format: "openai_chat", auth: "auth_token" },
+  { id: "kimi", label: "Kimi 开放平台", website: "https://platform.moonshot.cn", baseUrl: "https://api.moonshot.cn/anthropic", format: "anthropic", auth: "auth_token" },
+  { id: "zhipu", label: "智谱开放平台", website: "https://open.bigmodel.cn", baseUrl: "https://open.bigmodel.cn/api/paas/v4", format: "openai_chat", auth: "auth_token" },
+  { id: "minimax", label: "MiniMax 开放平台", website: "https://platform.minimaxi.com", baseUrl: "https://api.minimaxi.com/anthropic", format: "anthropic", auth: "auth_token" },
+  { id: "volcengine", label: "火山方舟", website: "https://www.volcengine.com/product/ark", baseUrl: "https://ark.cn-beijing.volces.com/api/v3", format: "openai_chat", auth: "auth_token" },
+  { id: "dashscope", label: "通义千问（百炼）", website: "https://dashscope.aliyun.com", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", format: "openai_chat", auth: "auth_token" },
+  {
+    id: "iflow",
+    label: "阿里心流 iFlow",
+    website: "https://platform.iflow.cn",
+    baseUrl: "https://apis.iflow.cn/v1",
+    format: "openai_chat",
+    auth: "auth_token",
+    models: ["qwen3-coder-plus", "deepseek-v3.2", "glm-4.7", "kimi-k2.5"],
+  },
+  { id: "stepfun", label: "阶跃星辰", website: "https://platform.stepfun.com", baseUrl: "https://api.stepfun.com/v1", format: "openai_chat", auth: "auth_token" },
   { id: "siliconflow", label: "硅基流动", website: "https://siliconflow.cn", baseUrl: "https://api.siliconflow.cn/v1", format: "openai_chat", auth: "auth_token" },
-  { id: "dashscope", label: "通义千问", website: "https://dashscope.aliyun.com", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", format: "openai_chat", auth: "auth_token" },
+  { id: "openrouter", label: "OpenRouter", website: "https://openrouter.ai", baseUrl: "https://openrouter.ai/api/v1", format: "openai_chat", auth: "auth_token" },
+  { id: "gemini", label: "Google Gemini", website: "https://aistudio.google.com", baseUrl: "https://generativelanguage.googleapis.com", format: "gemini", auth: "api_key" },
   { id: "anthropic", label: "Anthropic", website: "https://docs.anthropic.com", baseUrl: "https://api.anthropic.com", format: "anthropic", auth: "api_key" },
   { id: "openai", label: "OpenAI", website: "https://platform.openai.com", baseUrl: "https://api.openai.com/v1", format: "openai_responses", auth: "auth_token" },
+  { id: "xai", label: "xAI Grok", website: "https://console.x.ai", baseUrl: "https://api.x.ai/v1", format: "openai_chat", auth: "auth_token" },
+  { id: "ollama", label: "本机 Ollama", website: "https://ollama.com", baseUrl: "http://127.0.0.1:11434/v1", format: "openai_chat", auth: "auth_token" },
+  { id: "lmstudio", label: "LM Studio", website: "https://lmstudio.ai", baseUrl: "http://127.0.0.1:1234/v1", format: "openai_chat", auth: "auth_token" },
 ];

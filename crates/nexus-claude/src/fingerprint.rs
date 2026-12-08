@@ -509,6 +509,7 @@ pub fn prepare(
         }
     }
     crate::cch::normalize_dateline(body);
+    enforce_model_parameter_constraints(body);
     if native {
         crate::cch::ensure_cch_placeholder_in_value(body);
         crate::cch::normalize_cache_control_ttl_order(body);
@@ -907,15 +908,71 @@ fn rename_field(value: &mut Value, field: &str, map: &mut ToolMap, server_tool_n
     }
 }
 
-fn ensure_defaults(body: &mut Value) {
-    if body.get("max_tokens").is_none() {
-        body["max_tokens"] = json!(128000);
-    }
+fn enforce_model_parameter_constraints(body: &mut Value) {
     let model = body
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_ascii_lowercase();
+    let is_haiku = model.contains("haiku");
+    let is_legacy_3x = model.contains("claude-3-");
+    // Haiku 4.5 与 Claude 3.x 不支持 adaptive 思考与 output_config.effort，当客户端通过路由把
+    // Opus/Sonnet 请求映射到 Haiku 时需自动降级，避免上游 400。
+    if is_haiku || is_legacy_3x {
+        let remove_oc =
+            if let Some(oc) = body.get_mut("output_config").and_then(Value::as_object_mut) {
+                oc.remove("effort");
+                oc.is_empty()
+            } else {
+                false
+            };
+        if remove_oc {
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("output_config");
+            }
+        }
+        if body
+            .pointer("/thinking/type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case("adaptive"))
+        {
+            body["thinking"] = json!({ "type": "enabled", "budget_tokens": 10240 });
+        }
+    }
+    let max_cap: u64 = if model.contains("claude-3-5") || model.contains("claude-3-opus") {
+        8192
+    } else if is_haiku || model.contains("4-5") || model.contains("4.5") || model.contains("3-7") {
+        64000
+    } else {
+        128000
+    };
+    if let Some(cur_max) = body.get("max_tokens").and_then(Value::as_u64) {
+        if cur_max > max_cap {
+            body["max_tokens"] = json!(max_cap);
+        }
+    }
+}
+
+fn ensure_defaults(body: &mut Value) {
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if body.get("max_tokens").is_none() {
+        let default_max = if model.contains("claude-3-5") || model.contains("claude-3-opus") {
+            8192
+        } else if model.contains("haiku")
+            || model.contains("4-5")
+            || model.contains("4.5")
+            || model.contains("3-7")
+        {
+            64000
+        } else {
+            128000
+        };
+        body["max_tokens"] = json!(default_max);
+    }
     if body.get("temperature").is_none() && !model.contains("opus-5-5") {
         body["temperature"] = json!(1);
     }

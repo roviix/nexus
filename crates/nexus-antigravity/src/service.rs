@@ -549,6 +549,7 @@ impl AntigravityService {
                 .map(str::to_string);
             let tier_hint = val
                 .get("tier")
+                .or_else(|| val.get("paid_tier"))
                 .or_else(|| extra_node.and_then(|e| e.get("tier")))
                 .and_then(|v| v.as_str())
                 .map(str::trim)
@@ -1411,19 +1412,32 @@ async fn onboard_project(
             "pluginType": "GEMINI"
         }
     });
-    match post_cloud(
-        client,
-        access_token,
-        crate::protocol::RPC_ONBOARD_USER,
-        &body,
-        false,
-    )
-    .await
-    {
-        CloudReply::Ok(val) => project_id_from_load(&val)
-            .or_else(|| val.get("response").and_then(project_id_from_load)),
-        _ => None,
+    for attempt in 0..5 {
+        match post_cloud(
+            client,
+            access_token,
+            crate::protocol::RPC_ONBOARD_USER,
+            &body,
+            false,
+        )
+        .await
+        {
+            CloudReply::Ok(val) => {
+                if let Some(pid) = project_id_from_load(&val)
+                    .or_else(|| val.get("response").and_then(project_id_from_load))
+                {
+                    return Some(pid);
+                }
+                let done = val.get("done").and_then(Value::as_bool).unwrap_or(true);
+                if done || attempt + 1 >= 5 {
+                    return None;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            _ => return None,
+        }
     }
+    None
 }
 
 fn project_id_from_load(val: &Value) -> Option<String> {

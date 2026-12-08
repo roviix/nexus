@@ -51,7 +51,9 @@ import type {
   GatewaySettings,
   GatewayStatus,
   ProxyTestOutcome,
+  GrokActiveInfo,
   GrokManifestModel,
+  GrokSwitchOutcome,
   ImportOutcome,
   ImportPreview,
   KickOutcome,
@@ -108,6 +110,48 @@ import type {
   SubKeyPatch,
   SubKeyStatement,
   SubKeyView,
+  DoubaoAccount,
+  DoubaoCheckinResult,
+  DoubaoImportReport,
+  DoubaoQrSession,
+  WorkbuddyAccount,
+  WorkbuddyBackend,
+  WorkbuddyImportReport,
+  WorkbuddyLoginSession,
+  WslDistroInfo,
+  CopilotAccount,
+  CopilotDevicePollStatus,
+  CopilotDeviceSession,
+  CopilotImportReport,
+  TraeAccount,
+  TraeBackend,
+  TraeImportReport,
+  TraeLoginPollStatus,
+  TraeLoginSession,
+  TabbitAccount,
+  TabbitImportReport,
+  QuickAccount,
+  QuickImportReport,
+  QuickLoginPollStatus,
+  QuickLoginSession,
+  KimiWorkAccount,
+  KimiWorkImportReport,
+  KimiWorkProbe,
+  MinimaxAccount,
+  MinimaxDeviceSession,
+  MinimaxPollStatus,
+  MinimaxRegion,
+  StepcodeAccount,
+  StepcodeBackend,
+  StepcodeImportReport,
+  StepcodeLoginPollStatus,
+  StepcodeLoginSession,
+  StepcodeProbe,
+  CatpawAccount,
+  CatpawImportReport,
+  CatpawLoginPollStatus,
+  CatpawLoginSession,
+  CatpawProbe,
 } from "./types";
 
 /** Rust 侧返回的错误都是 `AppError`；这里把它认出来，别让界面显示 `[object Object]`。 */
@@ -442,6 +486,9 @@ export const gateway = {
   /** 一个号在这个平台的哪几条通道里（整份换掉）。 */
   setAccountChannels: (platform: string, accountId: string, channels: GatewayChannelId[]) =>
     call<GatewayStatus>("gateway_account_channels", { platform, accountId, channels }),
+  /** 确保某个平台存在默认通道并把指定新号放入（不重塞用户手动移出的旧号）。 */
+  ensureDefaultChannel: (platform: string, accountIds: string[]) =>
+    call<string | null>("gateway_ensure_default_channel", { platform, accountIds }),
   /** 账号页「用这个」：它在这个平台的哪几条通道里，就在哪几条里当当前号。 */
   platformSetCurrent: (platform: string, label: string) =>
     call<GatewayStatus>("gateway_platform_set_current", { platform, label }),
@@ -539,6 +586,10 @@ export const grok = {
     call<DeviceAccount>("grok_set_media_override", { id, value }),
   models: () => call<GrokManifestModel[]>("grok_models"),
   refreshModels: () => call<GrokManifestModel[]>("grok_refresh_models"),
+  /** 切号到本机 Grok Build CLI（`~/.grok/auth.json`）。 */
+  switchToClient: (id: string) => call<GrokSwitchOutcome>("grok_switch_to_client", { id }),
+  /** 获取本机 Grok Build CLI 当前生效账号信息。 */
+  activeClient: () => call<GrokActiveInfo | null>("grok_active_client"),
   setCurrent: (label: string) => gateway.platformSetCurrent("grok", label),
   resetLane: () => gateway.platformResetLane("grok"),
 };
@@ -577,11 +628,17 @@ export const kiro = {
  */
 export const zcode = {
   list: () => call<DeviceAccount[]>("zcode_list"),
+  loginStart: (provider?: string, note?: string) =>
+    call<{ loginId: string; authorizeUrl: string; callbackListening: boolean }>("zcode_login_start", { provider, note }),
+  loginCancel: () => call<void>("zcode_login_cancel"),
+  refreshQuota: (id: string) => call<DeviceAccount>("zcode_refresh_quota", { id }),
+  claimGifts: (id: string) => call<import("./types").ZcodeClaimReport>("zcode_claim_gifts", { id }),
   /** 本机官方客户端在不在、凭证文件在哪。 */
   probeClient: () => call<ZcodeClientProbe>("zcode_probe_client"),
   importLocal: (note?: string) => call<ZcodeImportReport>("zcode_import_client", { note }),
   /** 一行 `{apiKeyId}.{apiKeySecret}`、一个 JWT，或一整份 credentials.json 都认。 */
-  importText: (text: string, note?: string) => call<ZcodeImportReport>("zcode_import_text", { text, note }),
+  importText: (text: string, note?: string, provider?: string) =>
+    call<ZcodeImportReport>("zcode_import_text", { text, note, provider }),
   remove: (id: string) => call<void>("zcode_remove", { id }),
   setEnabled: (id: string, enabled: boolean) => call<DeviceAccount>("zcode_set_enabled", { id, enabled }),
   setNote: (id: string, note: string | null) => call<DeviceAccount>("zcode_set_note", { id, note }),
@@ -637,8 +694,8 @@ export const antigravity = {
 /** Gemini 网页协议。Cookie 打 gemini.google.com，和反重力分开。 */
 export const geminiWeb = {
   list: () => call<DeviceAccount[]>("gemini_web_list"),
-  importCookie: (cookie: string, email?: string, note?: string) =>
-    call<DeviceAccount>("gemini_web_import", { cookie, email, note }),
+  importCookie: (cookie: string, email?: string, note?: string, autoChannel?: boolean) =>
+    call<DeviceAccount>("gemini_web_import", { cookie, email, note, autoChannel }),
   remove: (id: string) => call<void>("gemini_web_remove", { id }),
   setEnabled: (id: string, enabled: boolean) => call<DeviceAccount>("gemini_web_set_enabled", { id, enabled }),
   setNote: (id: string, note: string | null) => call<DeviceAccount>("gemini_web_set_note", { id, note }),
@@ -650,6 +707,11 @@ export const geminiWeb = {
  */
 export const qoder = {
   list: () => call<DeviceAccount[]>("qoder_list"),
+  loginStart: (backend?: string, note?: string) =>
+    call<{ loginId: string; authorizeUrl: string; callbackListening: boolean }>("qoder_login_start", { backend, note }),
+  loginCancel: () => call<void>("qoder_login_cancel"),
+  probeLocal: () => call<{ present: boolean; path: string; also?: string | null }>("qoder_probe_local"),
+  importLocal: (note?: string) => call<ZcodeImportReport>("qoder_import_local", { note }),
   importText: (text: string, note?: string, backend?: string) =>
     call<ZcodeImportReport>("qoder_import_text", { text, note, backend }),
   remove: (id: string) => call<void>("qoder_remove", { id }),
@@ -660,23 +722,293 @@ export const qoder = {
   resetLane: () => gateway.platformResetLane("qoder"),
 };
 
+/** 豆包工作模式：手机豆包扫码登录、Cookie 导入、剩余额度查询与每日签到。 */
+export const doubao = {
+  list: () => call<DoubaoAccount[]>("doubao_list"),
+  importCookie: (cookie: string, displayName?: string, note?: string, autoChannel?: boolean) =>
+    call<DoubaoAccount>("doubao_import", { cookie, displayName, note, autoChannel }),
+  importLocal: (autoChannel?: boolean) =>
+    call<DoubaoImportReport>("doubao_import_local", { autoChannel }),
+  qrStart: () => call<DoubaoQrSession>("doubao_qr_start"),
+  qrPoll: (sessionId: string, note?: string, autoChannel?: boolean) =>
+    call<DoubaoQrSession>("doubao_qr_poll", { sessionId, note, autoChannel }),
+  refreshQuota: (id: string) => call<DoubaoAccount>("doubao_refresh_quota", { id }),
+  checkin: (id: string) => call<DoubaoCheckinResult>("doubao_checkin", { id }),
+  remove: (id: string) => call<void>("doubao_remove", { id }),
+  setEnabled: (id: string, enabled: boolean) => call<DoubaoAccount>("doubao_set_enabled", { id, enabled }),
+  setNote: (id: string, note: string | null) => call<DoubaoAccount>("doubao_set_note", { id, note }),
+  setCurrent: (label: string) => gateway.platformSetCurrent("doubao", label),
+  resetLane: () => gateway.platformResetLane("doubao"),
+};
+
+/** 腾讯 WorkBuddy / CodeBuddy（国内版与国际版）：浏览器授权、扫描本机登录会话、令牌自动续期与套餐余量查询。 */
+export const workbuddy = {
+  list: () => call<WorkbuddyAccount[]>("workbuddy_list"),
+  importJson: (text: string, backend?: WorkbuddyBackend | string, note?: string, autoChannel?: boolean) =>
+    call<WorkbuddyAccount>("workbuddy_import_json", { text, backend, note, autoChannel }),
+  importLocal: (autoChannel?: boolean) =>
+    call<WorkbuddyImportReport>("workbuddy_import_local", { autoChannel }),
+  loginStart: (backend?: WorkbuddyBackend | string) =>
+    call<WorkbuddyLoginSession>("workbuddy_login_start", { backend }),
+  loginPoll: (sessionId: string, note?: string, autoChannel?: boolean) =>
+    call<WorkbuddyLoginSession>("workbuddy_login_poll", { sessionId, note, autoChannel }),
+  refreshQuota: (id: string) => call<WorkbuddyAccount>("workbuddy_refresh_quota", { id }),
+  remove: (id: string) => call<void>("workbuddy_remove", { id }),
+  setEnabled: (id: string, enabled: boolean) =>
+    call<WorkbuddyAccount>("workbuddy_set_enabled", { id, enabled }),
+  setNote: (id: string, note: string | null) =>
+    call<WorkbuddyAccount>("workbuddy_set_note", { id, note }),
+  setCurrent: (label: string) => gateway.platformSetCurrent("workbuddy", label),
+  resetLane: () => gateway.platformResetLane("workbuddy"),
+};
+
+/** GitHub Copilot：设备码登录（支持 GitHub.com 与企业域名）、扫描本机 IDE 配置、粘贴令牌与高级请求余量查询。 */
+export const copilot = {
+  list: () => call<CopilotAccount[]>("copilot_list"),
+  deviceStart: (enterpriseHost?: string) =>
+    call<CopilotDeviceSession>("copilot_device_start", { enterpriseHost }),
+  devicePoll: (sessionId: string, note?: string, autoChannel?: boolean) =>
+    call<CopilotDevicePollStatus>("copilot_device_poll", { sessionId, note, autoChannel }),
+  importLocal: (autoChannel?: boolean) =>
+    call<CopilotImportReport>("copilot_import_local", { autoChannel }),
+  importText: (
+    text: string,
+    opts?: { enterpriseHost?: string; label?: string; note?: string; autoChannel?: boolean },
+  ) =>
+    call<CopilotAccount>("copilot_import", {
+      text,
+      enterpriseHost: opts?.enterpriseHost,
+      label: opts?.label,
+      note: opts?.note,
+      autoChannel: opts?.autoChannel,
+    }),
+  refreshQuota: (id: string) => call<CopilotAccount>("copilot_refresh_quota", { id }),
+  remove: (id: string) => call<void>("copilot_remove", { id }),
+  setEnabled: (id: string, enabled: boolean) =>
+    call<CopilotAccount>("copilot_set_enabled", { id, enabled }),
+  setNote: (id: string, note: string | null) =>
+    call<CopilotAccount>("copilot_set_note", { id, note }),
+  setCurrent: (label: string) => gateway.platformSetCurrent("copilot", label),
+  resetLane: () => gateway.platformResetLane("copilot"),
+};
+
+/** Trae（国内版与国际版）：浏览器登录、扫描本机 Trae 客户端、额度查询与每日签到领积分。 */
+export const trae = {
+  list: () => call<TraeAccount[]>("trae_list"),
+  loginStart: (backend?: TraeBackend | string, enterprise?: boolean) =>
+    call<TraeLoginSession>("trae_login_start", { backend, enterprise }),
+  loginPoll: (sessionId: string, note?: string, autoChannel?: boolean) =>
+    call<TraeLoginPollStatus>("trae_login_poll", { sessionId, note, autoChannel }),
+  importLocal: (autoChannel?: boolean) =>
+    call<TraeImportReport>("trae_import_local", { autoChannel }),
+  importText: (text: string, backend?: TraeBackend | string, note?: string, autoChannel?: boolean) =>
+    call<TraeAccount>("trae_import", { text, backend, note, autoChannel }),
+  refreshQuota: (id: string) => call<TraeAccount>("trae_refresh_quota", { id }),
+  checkin: (id: string) => call<TraeAccount>("trae_checkin", { id }),
+  remove: (id: string) => call<void>("trae_remove", { id }),
+  setEnabled: (id: string, enabled: boolean) =>
+    call<TraeAccount>("trae_set_enabled", { id, enabled }),
+  setNote: (id: string, note: string | null) =>
+    call<TraeAccount>("trae_set_note", { id, note }),
+  setCurrent: (label: string) => gateway.platformSetCurrent("trae", label),
+  resetLane: () => gateway.platformResetLane("trae"),
+};
+
+/** Tabbit 浏览器（国内站与国际站）：一键读取本机 Tabbit 浏览器登录态、粘贴 Cookie/Token、周期用量查询与每日签到。 */
+export const tabbit = {
+  list: () => call<TabbitAccount[]>("tabbit_list"),
+  importLocal: (autoChannel?: boolean) =>
+    call<TabbitImportReport>("tabbit_import_local", { autoChannel }),
+  importText: (
+    text: string,
+    opts?: { site?: string; displayName?: string; note?: string; autoChannel?: boolean },
+  ) =>
+    call<TabbitAccount>("tabbit_import", {
+      text,
+      site: opts?.site,
+      displayName: opts?.displayName,
+      note: opts?.note,
+      autoChannel: opts?.autoChannel,
+    }),
+  refreshQuota: (id: string) => call<TabbitAccount>("tabbit_refresh_quota", { id }),
+  checkin: (id: string) => call<TabbitAccount>("tabbit_checkin", { id }),
+  remove: (id: string) => call<void>("tabbit_remove", { id }),
+  setEnabled: (id: string, enabled: boolean) =>
+    call<TabbitAccount>("tabbit_set_enabled", { id, enabled }),
+  setNote: (id: string, note: string | null) =>
+    call<TabbitAccount>("tabbit_set_note", { id, note }),
+  setCurrent: (label: string) => gateway.platformSetCurrent("tabbit", label),
+  resetLane: () => gateway.platformResetLane("tabbit"),
+};
+
+/** Amazon Quick：浏览器一键授权、扫描本机会话、粘贴会话 JSON 与 5 小时 / 月度额度查询。 */
+export const quick = {
+  list: () => call<QuickAccount[]>("quick_list"),
+  loginStart: () => call<QuickLoginSession>("quick_login_start"),
+  loginPoll: (sessionId: string, note?: string, autoChannel?: boolean) =>
+    call<QuickLoginPollStatus>("quick_login_poll", { sessionId, note, autoChannel }),
+  importLocal: (autoChannel?: boolean) =>
+    call<QuickImportReport>("quick_import_local", { autoChannel }),
+  importText: (text: string, note?: string, autoChannel?: boolean) =>
+    call<QuickAccount>("quick_import", { text, note, autoChannel }),
+  refreshQuota: (id: string) => call<QuickAccount>("quick_refresh_quota", { id }),
+  remove: (id: string) => call<void>("quick_remove", { id }),
+  setEnabled: (id: string, enabled: boolean) =>
+    call<QuickAccount>("quick_set_enabled", { id, enabled }),
+  setNote: (id: string, note: string | null) =>
+    call<QuickAccount>("quick_set_note", { id, note }),
+  setCurrent: (label: string) => gateway.platformSetCurrent("quick", label),
+  resetLane: () => gateway.platformResetLane("quick"),
+};
+
+/** Kimi Work：本机桌面客户端导入、粘贴凭证、自动续期与月度共享额度查询。 */
+export const kimiWork = {
+  list: () => call<KimiWorkAccount[]>("kimi_work_list"),
+  probeLocal: () => call<KimiWorkProbe>("kimi_work_probe_local"),
+  importLocal: (opts?: { note?: string; autoChannel?: boolean }) =>
+    call<KimiWorkImportReport>("kimi_work_import_local", {
+      note: opts?.note,
+      autoChannel: opts?.autoChannel,
+    }),
+  importText: (text: string, opts?: { note?: string; autoChannel?: boolean }) =>
+    call<KimiWorkImportReport>("kimi_work_import_text", {
+      text,
+      note: opts?.note,
+      autoChannel: opts?.autoChannel,
+    }),
+  refreshQuota: (id: string) => call<KimiWorkAccount>("kimi_work_refresh_quota", { id }),
+  remove: (id: string) => call<void>("kimi_work_remove", { id }),
+  setEnabled: (id: string, enabled: boolean) =>
+    call<KimiWorkAccount>("kimi_work_set_enabled", { id, enabled }),
+  setNote: (id: string, note: string | null) =>
+    call<KimiWorkAccount>("kimi_work_set_note", { id, note }),
+  setCurrent: (label: string) => gateway.platformSetCurrent("kimi-work", label),
+  resetLane: () => gateway.platformResetLane("kimi-work"),
+};
+
+/** MiniMax Code：国内站 / 国际站网页验证码登录、粘贴凭证、5 小时 / 7 天窗口与积分余量查询。 */
+export const minimax = {
+  list: () => call<MinimaxAccount[]>("minimax_list"),
+  deviceStart: (region?: MinimaxRegion) =>
+    call<MinimaxDeviceSession>("minimax_device_start", { region }),
+  devicePoll: (sessionId: string, opts?: { note?: string; autoChannel?: boolean }) =>
+    call<MinimaxPollStatus>("minimax_device_poll", {
+      sessionId,
+      note: opts?.note,
+      autoChannel: opts?.autoChannel,
+    }),
+  importText: (
+    text: string,
+    opts?: { region?: MinimaxRegion; note?: string; autoChannel?: boolean },
+  ) =>
+    call<MinimaxAccount>("minimax_import_text", {
+      text,
+      region: opts?.region,
+      note: opts?.note,
+      autoChannel: opts?.autoChannel,
+    }),
+  refreshQuota: (id: string) => call<MinimaxAccount>("minimax_refresh_quota", { id }),
+  remove: (id: string) => call<void>("minimax_remove", { id }),
+  setEnabled: (id: string, enabled: boolean) =>
+    call<MinimaxAccount>("minimax_set_enabled", { id, enabled }),
+  setNote: (id: string, note: string | null) =>
+    call<MinimaxAccount>("minimax_set_note", { id, note }),
+  setCurrent: (label: string) => gateway.platformSetCurrent("minimax-code", label),
+  resetLane: () => gateway.platformResetLane("minimax-code"),
+};
+
+/** 阶跃星辰 StepCode：国内 / 国际套餐网页一键登录、本机客户端导入、5 小时 / 7 天窗口与赠送额度查询。 */
+export const stepcode = {
+  list: () => call<StepcodeAccount[]>("stepcode_list"),
+  probeLocal: () => call<StepcodeProbe>("stepcode_probe_local"),
+  loginStart: (backend?: StepcodeBackend) =>
+    call<StepcodeLoginSession>("stepcode_login_start", { backend }),
+  loginPoll: (sessionId: string, opts?: { note?: string; autoChannel?: boolean }) =>
+    call<StepcodeLoginPollStatus>("stepcode_login_poll", {
+      sessionId,
+      note: opts?.note,
+      autoChannel: opts?.autoChannel,
+    }),
+  importLocal: (opts?: { note?: string; autoChannel?: boolean }) =>
+    call<StepcodeImportReport>("stepcode_import_local", {
+      note: opts?.note,
+      autoChannel: opts?.autoChannel,
+    }),
+  importText: (
+    text: string,
+    opts?: { backend?: StepcodeBackend; note?: string; autoChannel?: boolean },
+  ) =>
+    call<StepcodeImportReport>("stepcode_import_text", {
+      text,
+      backend: opts?.backend,
+      note: opts?.note,
+      autoChannel: opts?.autoChannel,
+    }),
+  refreshQuota: (id: string) => call<StepcodeAccount>("stepcode_refresh_quota", { id }),
+  remove: (id: string) => call<void>("stepcode_remove", { id }),
+  setEnabled: (id: string, enabled: boolean) =>
+    call<StepcodeAccount>("stepcode_set_enabled", { id, enabled }),
+  setNote: (id: string, note: string | null) =>
+    call<StepcodeAccount>("stepcode_set_note", { id, note }),
+  setCurrent: (label: string) => gateway.platformSetCurrent("stepcode", label),
+  resetLane: () => gateway.platformResetLane("stepcode"),
+};
+
+/** 美团妙手 CatPaw：网页一键登录、本机桌面客户端导入、粘贴令牌与可用积分查询。 */
+export const catpaw = {
+  list: () => call<CatpawAccount[]>("catpaw_list"),
+  probeLocal: () => call<CatpawProbe>("catpaw_probe_local"),
+  loginStart: () => call<CatpawLoginSession>("catpaw_login_start"),
+  loginPoll: (sessionId: string, opts?: { note?: string; autoChannel?: boolean }) =>
+    call<CatpawLoginPollStatus>("catpaw_login_poll", {
+      sessionId,
+      note: opts?.note,
+      autoChannel: opts?.autoChannel,
+    }),
+  importLocal: (opts?: { note?: string; autoChannel?: boolean }) =>
+    call<CatpawImportReport>("catpaw_import_local", {
+      note: opts?.note,
+      autoChannel: opts?.autoChannel,
+    }),
+  importText: (text: string, opts?: { note?: string; autoChannel?: boolean }) =>
+    call<CatpawImportReport>("catpaw_import_text", {
+      text,
+      note: opts?.note,
+      autoChannel: opts?.autoChannel,
+    }),
+  refreshQuota: (id: string) => call<CatpawAccount>("catpaw_refresh_quota", { id }),
+  remove: (id: string) => call<void>("catpaw_remove", { id }),
+  setEnabled: (id: string, enabled: boolean) =>
+    call<CatpawAccount>("catpaw_set_enabled", { id, enabled }),
+  setNote: (id: string, note: string | null) =>
+    call<CatpawAccount>("catpaw_set_note", { id, note }),
+  setCurrent: (label: string) => gateway.platformSetCurrent("catpaw", label),
+  resetLane: () => gateway.platformResetLane("catpaw"),
+};
+
 // ── 一键接入 ─────────────────────────────────────────────────────────────────
 
 /** 有能直接写的配置文件的客户端。 */
-export type ConnectTool = "claude" | "codex" | "opencode" | "grok" | "pi" | "dsh";
+export type ConnectTool = "claude" | "codex" | "gemini" | "opencode" | "zed" | "qwen" | "grok" | "pi" | "dsh" | "workbuddy" | "kimi";
 
 export const connect = {
+  /** 扫描 Windows 下的 WSL 发行版（macOS / Linux 返回空数组）。 */
+  wslDistros: () => call<WslDistroInfo[]>("connect_wsl_distros"),
   /** 这个工具的配置现在指向哪。不改任何东西。 */
-  inspect: (tool: ConnectTool) => call<ClientState>("connect_inspect", { tool }),
+  inspect: (tool: ConnectTool, wslDistro?: string | null) =>
+    call<ClientState>("connect_inspect", { tool, wslDistro: wslDistro ?? null }),
   /** 所有客户端一起查。 */
-  inspectAll: () => call<ClientState[]>("connect_inspect_all"),
+  inspectAll: (wslDistro?: string | null) =>
+    call<ClientState[]>("connect_inspect_all", { wslDistro: wslDistro ?? null }),
   /**
    * 接入 / 更新接入：记下这个客户端的路由、确保网关开着、备份原文件、合并写入。
    * 钥匙不经过前端。已经接好的客户端改路由也调它——路由即时生效，配置里的显示名跟着更新。
    */
-  apply: (tool: ConnectTool, route: ClientRoute) => call<ConnectResult>("connect_apply", { tool, route }),
+  apply: (tool: ConnectTool, route: ClientRoute, wslDistro?: string | null) =>
+    call<ConnectResult>("connect_apply", { tool, route, wslDistro: wslDistro ?? null }),
   /** 撤销：按清单还原备份 / 删掉我们建的文件；没清单就只剔我们的键。 */
-  revert: (tool: ConnectTool) => call<ConnectReverted>("connect_revert", { tool }),
+  revert: (tool: ConnectTool, wslDistro?: string | null) =>
+    call<ConnectReverted>("connect_revert", { tool, wslDistro: wslDistro ?? null }),
   /** 照这个客户端的样子（同一个口、同一种方言、配置里那个模型名）发一句。 */
   test: (tool: ConnectTool, prompt?: string) => call<ConnectTest>("connect_test", { tool, prompt: prompt ?? null }),
 };
@@ -726,6 +1058,8 @@ export const EVENTS = {
   antigravityLogin: "antigravity://login",
   grokLogin: "grok://login",
   kiroLogin: "kiro://login",
+  qoderLogin: "qoder://login",
+  zcodeLogin: "zcode://login",
   accountRefreshed: "accounts://refreshed",
   accountProvisioned: "accounts://provisioned",
   sandProgress: "sand://progress",
@@ -783,6 +1117,14 @@ export function onGrokLogin(cb: (s: DeviceLoginState) => void): Promise<Unlisten
 
 export function onKiroLogin(cb: (s: DeviceLoginState) => void): Promise<UnlistenFn> {
   return listen<DeviceLoginState>(EVENTS.kiroLogin, (e) => cb(e.payload));
+}
+
+export function onQoderLogin(cb: (s: ClaudeLoginState) => void): Promise<UnlistenFn> {
+  return listen<ClaudeLoginState>(EVENTS.qoderLogin, (e) => cb(e.payload));
+}
+
+export function onZcodeLogin(cb: (s: ClaudeLoginState) => void): Promise<UnlistenFn> {
+  return listen<ClaudeLoginState>(EVENTS.zcodeLogin, (e) => cb(e.payload));
 }
 
 export interface AccountRefreshed {
@@ -858,4 +1200,13 @@ export async function meshUpdateHostChannel(channel: HostChannel): Promise<boole
 export async function meshUpdateDeviceName(name: string): Promise<MeshStatus> {
   return invoke<MeshStatus>("mesh_update_device_name", { name });
 }
+
+export function onGatewayStateEvent(cb: (status: GatewayStatus) => void): Promise<UnlistenFn> {
+  return listen<GatewayStatus>("gateway://changed", (e) => cb(e.payload));
+}
+
+export function onAppNavigate(cb: (hash: string) => void): Promise<UnlistenFn> {
+  return listen<string>("app://navigate", (e) => cb(e.payload));
+}
+
 

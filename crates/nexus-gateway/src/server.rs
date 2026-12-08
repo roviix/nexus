@@ -42,6 +42,8 @@ use tokio::sync::mpsc;
 
 const MAX_CACHED_RESPONSE_TURNS: usize = 256;
 const RESPONSE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+const MAX_SESSION_AFFINITY_ENTRIES: usize = 4096;
+const SESSION_AFFINITY_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 #[derive(Clone)]
 struct CachedResponseTurn {
@@ -51,10 +53,19 @@ struct CachedResponseTurn {
     saved_at: std::time::Instant,
 }
 
-/// `/v1/responses` 的进程内有状态 `previous_response_id` 缓存（按鉴权身份隔离、最多 256 条、30 分钟 TTL）。
+#[derive(Clone)]
+struct SessionAffinityEntry {
+    channel_id: String,
+    session_key: String,
+    account_label: String,
+    saved_at: std::time::Instant,
+}
+
+/// `/v1/responses` 的进程内有状态 `previous_response_id` 缓存与跨请求会话粘性表。
 #[derive(Default)]
 pub struct ResponseTurnCache {
     entries: Mutex<VecDeque<CachedResponseTurn>>,
+    session_affinity: Mutex<VecDeque<SessionAffinityEntry>>,
 }
 
 impl ResponseTurnCache {
@@ -94,6 +105,49 @@ impl ResponseTurnCache {
             principal_id,
             response_id: rid,
             items,
+            saved_at: now,
+        });
+    }
+
+    /// 读取该会话在此通道上最近成功绑定的账号标签（命中时刷新滑动过期时间）。
+    pub fn lookup_session_account(&self, channel_id: &str, session_key: &str) -> Option<String> {
+        let sk = session_key.trim();
+        if sk.is_empty() {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        let mut guard = self.session_affinity.lock().expect("session affinity");
+        guard.retain(|e| now.duration_since(e.saved_at) <= SESSION_AFFINITY_TTL);
+        let pos = guard
+            .iter()
+            .position(|e| e.channel_id == channel_id && e.session_key == sk)?;
+        let mut entry = guard.remove(pos)?;
+        let acct = entry.account_label.clone();
+        entry.saved_at = now;
+        guard.push_back(entry);
+        Some(acct)
+    }
+
+    /// 记录会话在此通道上的最新服务账号（换号成功后更新，后续同会话请求继续粘在新号上）。
+    pub fn bind_session_account(&self, channel_id: &str, session_key: &str, account_label: &str) {
+        let sk = session_key.trim();
+        let acct = account_label.trim();
+        if sk.is_empty() || acct.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut guard = self.session_affinity.lock().expect("session affinity");
+        guard.retain(|e| {
+            now.duration_since(e.saved_at) <= SESSION_AFFINITY_TTL
+                && !(e.channel_id == channel_id && e.session_key == sk)
+        });
+        while guard.len() >= MAX_SESSION_AFFINITY_ENTRIES {
+            guard.pop_front();
+        }
+        guard.push_back(SessionAffinityEntry {
+            channel_id: channel_id.to_string(),
+            session_key: sk.to_string(),
+            account_label: acct.to_string(),
             saved_at: now,
         });
     }
@@ -237,11 +291,15 @@ impl Gateway {
     }
 }
 
-type Shared = Arc<Gateway>;
+pub(crate) type Shared = Arc<Gateway>;
 
 /// 请求从哪个客户端作用域进来。`/v1/…` 是 `None`。
 #[derive(Debug, Clone, Copy)]
-struct Scope(Option<&'static str>);
+pub(crate) struct Scope(pub(crate) Option<&'static str>);
+
+/// 网关当前是否只监听本机回环地址。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LoopbackOnly(pub(crate) bool);
 
 /// 一次方言口请求的来龙去脉：记账、记明细、回报 lane 都要用。
 #[derive(Clone)]
@@ -273,7 +331,10 @@ pub fn pick_client_headers(headers: &HeaderMap) -> std::collections::HashMap<Str
                     | "user-agent"
                     | "session-id"
                     | "session_id"
+                    | "x-session-id"
+                    | "x-conversation-id"
                     | "conversation_id"
+                    | "x-claude-code-session-id"
                     | "thread-id"
                     | "accept-language"
                     | "openai-beta"
@@ -318,6 +379,7 @@ fn dialect_name(d: Dialect) -> &'static str {
         Dialect::OpenAiChat => "openai",
         Dialect::AnthropicMessages => "anthropic",
         Dialect::OpenAiResponses => "responses",
+        Dialect::GoogleGemini => "gemini",
     }
 }
 
@@ -396,6 +458,7 @@ impl StreamProgress {
                             "/delta/thinking",
                             "/choices/0/delta/content",
                             "/choices/0/delta/reasoning_content",
+                            "/candidates/0/content/parts/0/text",
                         ] {
                             if let Some(txt) = v.pointer(ptr).and_then(Value::as_str) {
                                 s.emitted_text.push_str(txt);
@@ -681,7 +744,7 @@ fn log_unserved(gw: &Gateway, ctx: &Ctx, channel: &str, e: &UpstreamError) {
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 const CORS_ALLOW_METHODS: &str = "GET, POST, PUT, DELETE, OPTIONS";
-const CORS_ALLOW_HEADERS: &str = "authorization, x-api-key, content-type, accept, \
+const CORS_ALLOW_HEADERS: &str = "authorization, x-api-key, x-goog-api-key, content-type, accept, \
 anthropic-version, anthropic-beta, anthropic-dangerous-direct-browser-access, \
 openai-beta, openai-organization, openai-project, x-stainless-arch, x-stainless-lang, \
 x-stainless-os, x-stainless-package-version, x-stainless-runtime, \
@@ -761,37 +824,49 @@ async fn gateway_cors(req: Request, next: Next) -> Response {
     res
 }
 
-fn v1_routes(gw: Shared, scope: Scope) -> Router {
+fn bare_v1_routes(gw: Shared, scope: Scope) -> Router {
     Router::new()
         .route("/chat/completions", post(chat_completions))
         .route("/messages", post(messages))
         .route("/messages/count_tokens", post(count_tokens))
         .route("/responses", post(responses))
         .route("/responses/compact", post(responses_compact))
+        .route("/responses/input_tokens", post(responses_input_tokens))
         .route("/images/generations", post(image_generations))
         .route("/images/edits", post(image_edits))
+        .route("/videos", post(video_generations))
         .route("/videos/generations", post(video_generations))
         .route("/videos/edits", post(video_edits))
         .route("/videos/extensions", post(video_extensions))
         .route("/videos/{request_id}", get(video_status))
         .route("/videos/{request_id}/content", get(video_content))
         .route("/models", get(models))
-        .route("/models/{*model_id}", get(model_retrieve))
-        // 客户端把 /v1 写进 Base URL 后再拼一次的形态。
-        .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/messages", post(messages))
-        .route("/v1/messages/count_tokens", post(count_tokens))
-        .route("/v1/responses", post(responses))
-        .route("/v1/responses/compact", post(responses_compact))
-        .route("/v1/images/generations", post(image_generations))
-        .route("/v1/images/edits", post(image_edits))
-        .route("/v1/videos/generations", post(video_generations))
-        .route("/v1/videos/edits", post(video_edits))
-        .route("/v1/videos/extensions", post(video_extensions))
-        .route("/v1/videos/{request_id}", get(video_status))
-        .route("/v1/videos/{request_id}/content", get(video_content))
-        .route("/v1/models", get(models))
-        .route("/v1/models/{*model_id}", get(model_retrieve))
+        .route(
+            "/models/{*model_id}",
+            get(model_retrieve).post(gemini_model_action),
+        )
+        .layer(Extension(scope))
+        .with_state(gw)
+}
+
+fn v1_routes(gw: Shared, scope: Scope) -> Router {
+    // 同时容忍客户端把 /v1 写进 Base URL 后再拼一次的形态（/v1/v1/...）。
+    bare_v1_routes(gw.clone(), scope).nest("/v1", bare_v1_routes(gw, scope))
+}
+
+fn v1beta_routes(gw: Shared, scope: Scope) -> Router {
+    Router::new()
+        .route("/models", get(gemini_models))
+        .route(
+            "/models/{*rest}",
+            get(gemini_model_retrieve).post(gemini_model_action),
+        )
+        // 容忍客户端把 /v1beta 写进 Base URL 后再拼一次的形态。
+        .route("/v1beta/models", get(gemini_models))
+        .route(
+            "/v1beta/models/{*rest}",
+            get(gemini_model_retrieve).post(gemini_model_action),
+        )
         .layer(Extension(scope))
         .with_state(gw)
 }
@@ -864,6 +939,8 @@ fn verify_cursor_route_auth(
 /// - 一旦监听非回环地址，**或请求带反向代理转发头**，强制执行 `KeyRing` 鉴权（同时接受 `nx-…`、`nxk-…` 与三段式 Nexus Cursor JWT）。
 pub fn router_for_bind(gw: Shared, loopback_only: bool) -> Router {
     let v1 = v1_routes(gw.clone(), Scope(None));
+    let v1beta = v1beta_routes(gw.clone(), Scope(None));
+    let ollama = crate::ollama::routes(gw.clone(), Scope(None), loopback_only);
     let gw_cursor = gw.clone();
     let cursor = crate::cursor::cursor_routes(gw.clone()).layer(middleware::from_fn(
         move |mut req: Request, next: Next| {
@@ -900,17 +977,28 @@ pub fn router_for_bind(gw: Shared, loopback_only: bool) -> Router {
     );
     let mut app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        .merge(bare_v1_routes(gw.clone(), Scope(None)))
         .nest("/cursor", cursor)
         .nest("/v1", v1.clone())
         .nest("/openai/v1", v1.clone())
-        .nest("/anthropic/v1", v1);
+        .nest("/anthropic/v1", v1.clone())
+        .nest("/backend-api/codex", v1)
+        .nest("/v1beta", v1beta)
+        .nest("/api", ollama);
     // 每个客户端一组口。客户端名是固定的几个，逐个挂比在路径里取参数简单：作用域在进 handler
-    // 之前就定了，handler 不用再解析路径。
+    // 之前就定了，handler 不用再解析路径。同时兼容省略 `/v1` 与 Codex `/backend-api/codex` 形态。
     for client in routes::CLIENTS {
-        app = app.nest(
-            &format!("/client/{client}/v1"),
-            v1_routes(gw.clone(), Scope(Some(client))),
-        );
+        let scoped = Scope(Some(client));
+        let client_v1 = v1_routes(gw.clone(), scoped);
+        let client_router = bare_v1_routes(gw.clone(), scoped)
+            .nest("/v1", client_v1.clone())
+            .nest("/backend-api/codex", client_v1)
+            .nest("/v1beta", v1beta_routes(gw.clone(), scoped))
+            .nest(
+                "/api",
+                crate::ollama::routes(gw.clone(), scoped, loopback_only),
+            );
+        app = app.nest(&format!("/client/{client}"), client_router);
     }
     // 零补丁 `--test-backend-url=http://localhost:<port>` 模式下，Cursor 会直接请求根路径下的
     // `/aiserver.v1.*`、`/agent.v1.*`、`/auth/*`：在 fallback 里识别并交给双轨路由器（非 Connect 请求仍原样回 404）。
@@ -922,7 +1010,9 @@ pub fn router_for_bind(gw: Shared, loopback_only: bool) -> Router {
 }
 
 fn dialect_for_path(path: &str) -> Dialect {
-    if path.contains("/messages") {
+    if path.contains("/v1beta/") || path.ends_with("/v1beta") {
+        Dialect::GoogleGemini
+    } else if path.contains("/messages") {
         Dialect::AnthropicMessages
     } else if path.contains("/responses") {
         Dialect::OpenAiResponses
@@ -961,8 +1051,8 @@ async fn rewrite_payload_too_large(req: Request, next: Next) -> Response {
             dialect,
             404,
             &format!(
-                "本机网关没有这个接口：{method} {path}。提供的是 /v1/chat/completions、\
-                 /v1/messages、/v1/messages/count_tokens、/v1/responses、/v1/models 和生图生视频接口"
+                "本机网关没有这个接口：{method} {path}。支持 /v1/chat/completions、\
+                 /v1/messages、/v1/responses、/v1beta/models/*:generateContent、/api/chat、/v1/models 和生图生视频接口"
             ),
         ),
         StatusCode::METHOD_NOT_ALLOWED if from_axum => {
@@ -1018,6 +1108,122 @@ fn authenticate_billable(gw: &Gateway, headers: &HeaderMap) -> Result<AuthPrinci
         sk.enforce_budget(crate::ledger::now_ms())?;
     }
     Ok(principal)
+}
+
+fn is_untrusted_browser_origin(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers.get(axum::http::header::ORIGIN) else {
+        return false;
+    };
+    let Ok(s) = raw.to_str() else {
+        return true;
+    };
+    let origin = s.trim().to_ascii_lowercase();
+    if origin.is_empty() {
+        return false;
+    }
+    if origin == "null" {
+        return true;
+    }
+    if origin.starts_with("vscode-file://") || origin.starts_with("tauri://") {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(&origin) else {
+        return true;
+    };
+    match parsed.scheme() {
+        "http" | "https" => !matches!(
+            parsed.host_str(),
+            Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
+        ),
+        _ => true,
+    }
+}
+
+/// Ollama 本地兼容接口鉴权：
+/// - 纯本机回环、未经过反向代理、无外部网页 `Origin` 且未显式携带 `nx-` / `nxk-` 时，允许免密（含占位 `"ollama"` Key）调用；
+/// - 其余情况（外部网页 Origin、局域网监听、反向代理、或携带了正式密钥）强制校验口令与子密钥配额。
+pub(crate) fn authenticate_ollama_request(
+    gw: &Gateway,
+    headers: &HeaderMap,
+    loopback_only: bool,
+    billable: bool,
+) -> Result<AuthPrincipal, (u16, String)> {
+    let safe_loopback =
+        loopback_only && !is_reverse_proxied(headers) && !is_untrusted_browser_origin(headers);
+    if safe_loopback && !KeyRing::carries_nexus_credential(headers) {
+        let tok = KeyRing::extract_token(headers);
+        if tok.is_none() || tok.is_some_and(|t| t.eq_ignore_ascii_case("ollama")) {
+            return Ok(AuthPrincipal::Anonymous);
+        }
+    }
+    let principal = authenticate_principal(gw, headers, true)
+        .map_err(|e| (e.status(), e.message().to_string()))?;
+    if billable {
+        if let Some(sk) = principal.sub_key() {
+            sk.enforce_budget(crate::ledger::now_ms())
+                .map_err(|e| (e.status(), e.message().to_string()))?;
+        }
+    }
+    Ok(principal)
+}
+
+fn percent_decode_query_val(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Gemini 官方 SDK 与 REST 示例常把 API Key 挂在 `?key=…` 查询参数上；请求头未带凭证时补进 `x-goog-api-key`。
+fn inject_query_api_key(uri: &axum::http::Uri, headers: &mut HeaderMap) {
+    if KeyRing::extract_token(headers).is_some() {
+        return;
+    }
+    let Some(q) = uri.query() else {
+        return;
+    };
+    for pair in q.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if k.eq_ignore_ascii_case("key") {
+            let decoded = percent_decode_query_val(v);
+            let trimmed = decoded.trim();
+            if !trimmed.is_empty() {
+                if let Ok(hv) = HeaderValue::from_str(trimmed) {
+                    headers.insert("x-goog-api-key", hv);
+                }
+            }
+            return;
+        }
+    }
+}
+
+fn has_sse_query_param(uri: &axum::http::Uri) -> bool {
+    uri.query().is_some_and(|q| {
+        q.split('&').any(|pair| {
+            pair.split_once('=').is_some_and(|(k, v)| {
+                k.eq_ignore_ascii_case("alt") && v.eq_ignore_ascii_case("sse")
+            })
+        })
+    })
 }
 
 /// 智能裸模型回退：若默认通道仍是已停用对话的 `"cursor"`，且调用方传的是**裸模型名**（未显式写 `cursor/`），
@@ -1213,10 +1419,23 @@ async fn responses_compact(
         }
     }
     let client_headers = pick_client_headers(&headers);
+    let session_key = extract_session_key(Some(&headers), Some(&compact_body), None);
+    let prev_bound = session_key
+        .as_deref()
+        .and_then(|sk| gw.response_cache.lookup_session_account(route.id, sk));
     let mut last_err: Option<UpstreamError> = None;
     let mut tried: Vec<String> = Vec::new();
-    for _ in 1..=MAX_ACCOUNT_ATTEMPTS {
-        let cred = match route.lane.acquire(&model_label).await {
+    for attempt in 1..=MAX_ACCOUNT_ATTEMPTS {
+        let preferred = if attempt == 1 {
+            prev_bound.as_deref()
+        } else {
+            None
+        };
+        let cred = match route
+            .lane
+            .acquire_preferred(&model_label, preferred, &tried)
+            .await
+        {
             Ok(c) => c,
             Err(e) => return error_response(dialect, e.status, &last_err.unwrap_or(e)),
         };
@@ -1224,12 +1443,31 @@ async fn responses_compact(
             return error_response(dialect, e.status, e);
         }
         tried.push(cred.label.clone());
+        let switched_account = attempt > 1
+            || prev_bound
+                .as_deref()
+                .is_some_and(|prev| !prev.eq_ignore_ascii_case(&cred.label));
+        let cleaned_compact_body;
+        let effective_compact_body = if switched_account {
+            let mut cloned = compact_body.clone();
+            if let Some(map) = cloned.as_object_mut() {
+                crate::codex::protocol::strip_encrypted_reasoning(map);
+            }
+            cleaned_compact_body = cloned;
+            &cleaned_compact_body
+        } else {
+            &compact_body
+        };
         match route
             .upstream
-            .compact_responses(&cred, &compact_body, &client_headers)
+            .compact_responses(&cred, effective_compact_body, &client_headers)
             .await
         {
             Ok((json_out, relayed_headers)) => {
+                if let Some(sk) = session_key.as_deref() {
+                    gw.response_cache
+                        .bind_session_account(route.id, sk, &cred.label);
+                }
                 route
                     .lane
                     .report(&cred, &model_label, Outcome::Ok(&Usage::default()));
@@ -1272,6 +1510,10 @@ fn raw_error_frames(dialect: Dialect, e: &UpstreamError) -> Vec<SseFrame> {
         Dialect::OpenAiResponses => vec![SseFrame::json(
             Some("response.failed"),
             &responses_failed_event(e.status, &e.message),
+        )],
+        Dialect::GoogleGemini => vec![SseFrame::json(
+            None,
+            &protocol_error(dialect, e.status, &e.message),
         )],
     }
 }
@@ -1342,9 +1584,7 @@ async fn handle(
         responses_turn_input = normalize_responses_input_items(body.get("input"));
     }
 
-    let conversation = headers
-        .get("x-conversation-id")
-        .and_then(|v| v.to_str().ok());
+    let conversation = extract_session_header(&headers);
     let mut parsed = match parse_request(dialect, &body, conversation) {
         Ok(p) => p,
         Err(e) => {
@@ -1630,6 +1870,22 @@ fn with_retry_after(mut res: Response, e: &UpstreamError) -> Response {
             res.headers_mut().insert(axum::http::header::RETRY_AFTER, v);
         }
     }
+    if res.status() == StatusCode::TOO_MANY_REQUESTS {
+        const PREFIX: &str = "anthropic-ratelimit-";
+        for (name, value) in &e.passthrough_headers {
+            let lower = name.trim().to_ascii_lowercase();
+            let value = value.trim();
+            if lower.len() <= PREFIX.len() || !lower.starts_with(PREFIX) || value.is_empty() {
+                continue;
+            }
+            if let (Ok(k), Ok(v)) = (
+                axum::http::HeaderName::from_bytes(lower.as_bytes()),
+                axum::http::HeaderValue::from_str(value),
+            ) {
+                res.headers_mut().insert(k, v);
+            }
+        }
+    }
     res
 }
 
@@ -1705,8 +1961,25 @@ async fn relay(
         return Err(error);
     }
     let switch_on_upstream = route.lane.switch_helps_on_upstream_error();
+    let session_key = extract_session_key(
+        None,
+        request
+            .raw_inbound
+            .as_ref()
+            .map(|r| r.body.as_ref())
+            .or(request.raw_responses.as_deref()),
+        Some(request),
+    );
+    let prev_bound = session_key
+        .as_deref()
+        .and_then(|sk| gw.response_cache.lookup_session_account(route.id, sk));
     for attempt in 1..=MAX_ACCOUNT_ATTEMPTS {
-        let credential = match route.lane.acquire(model).await {
+        let preferred = if attempt == 1 {
+            prev_bound.as_deref()
+        } else {
+            None
+        };
+        let credential = match route.lane.acquire_preferred(model, preferred, &tried).await {
             Ok(c) => c,
             Err(e) => {
                 if last.is_none() {
@@ -1724,6 +1997,8 @@ async fn relay(
             p.begin_attempt(route.id, &credential.label, started, attempt as u8);
         }
         let mut emitted = false;
+        let cred_label_for_bind = credential.label.clone();
+        let sess_for_bind = session_key.clone();
         let mut sink = |d: Delta| {
             if let Some(p) = progress {
                 p.observe_delta(&d);
@@ -1733,10 +2008,18 @@ async fn relay(
                 if let Some(p) = progress {
                     p.mark_emitted();
                 }
+                if let Some(sk) = sess_for_bind.as_deref() {
+                    gw.response_cache
+                        .bind_session_account(route.id, sk, &cred_label_for_bind);
+                }
             }
         };
+        let switched_account = attempt > 1
+            || prev_bound
+                .as_deref()
+                .is_some_and(|prev| !prev.eq_ignore_ascii_case(&credential.label));
         let failover_cleaned;
-        let effective_req = if attempt > 1 {
+        let effective_req = if switched_account {
             failover_cleaned = sanitize_request_for_account_failover(request);
             &failover_cleaned
         } else {
@@ -1746,6 +2029,12 @@ async fn relay(
             .upstream
             .stream(&credential, effective_req, &mut sink)
             .await;
+        if result.is_ok() {
+            if let Some(sk) = session_key.as_deref() {
+                gw.response_cache
+                    .bind_session_account(route.id, sk, &credential.label);
+            }
+        }
         if let Some(p) = progress {
             p.mark_settled();
         }
@@ -1816,6 +2105,31 @@ pub(crate) fn reaches_the_client(d: &Delta) -> bool {
         Delta::Text(t) | Delta::Thinking(t) | Delta::RedactedThinking(t) => !t.is_empty(),
         Delta::Raw { .. } | Delta::ToolStart { .. } => true,
         Delta::ToolArguments { fragment, .. } => !fragment.is_empty(),
+    }
+}
+
+/// 供内部协议桥接层（如 `/api/chat`、`/api/generate`）复用完整的选号接力、账本记录与子密钥扣费。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_internal_chat(
+    gw: Shared,
+    client: Option<&'static str>,
+    principal: &AuthPrincipal,
+    requested: &str,
+    model_label: &str,
+    request: &ChatRequest,
+    stream: bool,
+    on_delta: &mut (dyn FnMut(Delta) -> bool + Send),
+) -> Result<Completion, (u16, String)> {
+    let ctx = Ctx {
+        client,
+        dialect: Dialect::OpenAiChat,
+        stream,
+        requested: requested.to_string(),
+        model_label: model_label.to_string(),
+    };
+    match relay(&gw, &ctx, principal, request, None, on_delta).await {
+        Ok(c) => Ok(c),
+        Err(e) => Err(told_to_client(e.status, &e)),
     }
 }
 
@@ -2086,10 +2400,11 @@ async fn count_tokens(
     }
     if matches!(
         channel.platform,
-        crate::channel::CLAUDE | crate::channel::ANTIGRAVITY
+        crate::channel::CLAUDE | crate::channel::ANTIGRAVITY | crate::channel::MESH
     ) {
         let model_label = qualify(channel.id, &base_model);
         return count_on_claude(
+            &gw,
             channel,
             &model_label,
             &base_model,
@@ -2102,8 +2417,134 @@ async fn count_tokens(
     Json(json!({ "input_tokens": estimate_tokens(&count_source(&body)) })).into_response()
 }
 
-/// `count_tokens` 问上游（`ClaudeUpstream` / `AntigravityUpstream`），问不到就回本地估算。
+/// OpenAI Responses `POST /v1/responses/input_tokens`：返回 `{"object": "response.input_tokens", "input_tokens": n}`。
+async fn responses_input_tokens(
+    State(gw): State<Shared>,
+    Extension(scope): Extension<Scope>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let dialect = Dialect::OpenAiResponses;
+    let principal = match authenticate_principal(&gw, &headers, is_reverse_proxied(&headers)) {
+        Ok(p) => p,
+        Err(err) => return err_json(dialect, err.status(), err.message()),
+    };
+    let body: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return err_json(dialect, 400, &format!("invalid JSON body: {e}")),
+    };
+    let asked = body.get("model").and_then(Value::as_str).unwrap_or("");
+    if !asked.trim().is_empty() {
+        let target = gw.scoped_model_for(&principal, scope.0, asked);
+        let reg = gw.registry();
+        let (channel, _, _) = resolve_for_capability(&reg, &target, asked, Capability::Chat);
+        if let Some(sk) = principal.sub_key() {
+            if !sk.allows_channel(channel.id) {
+                return err_json(
+                    dialect,
+                    403,
+                    &format!("sub-key is not allowed to access channel '{}'", channel.id),
+                );
+            }
+        }
+    }
+    let tokens = estimate_tokens(&count_source(&body));
+    Json(json!({
+        "object": "response.input_tokens",
+        "input_tokens": tokens,
+    }))
+    .into_response()
+}
+
+fn extract_session_header(headers: &HeaderMap) -> Option<&str> {
+    const SESSION_HEADERS: &[&str] = &[
+        "x-conversation-id",
+        "x-claude-code-session-id",
+        "session-id",
+        "session_id",
+        "x-session-id",
+        "conversation_id",
+    ];
+    for name in SESSION_HEADERS {
+        if let Some(v) = headers
+            .get(*name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn extract_session_key(
+    headers: Option<&HeaderMap>,
+    body: Option<&Value>,
+    request: Option<&ChatRequest>,
+) -> Option<String> {
+    if let Some(h) = headers.and_then(extract_session_header) {
+        return Some(h.to_string());
+    }
+    if let Some(r) = request {
+        for k in [
+            "x-conversation-id",
+            "x-claude-code-session-id",
+            "session-id",
+            "session_id",
+            "x-session-id",
+            "conversation_id",
+        ] {
+            if let Some(v) = r
+                .client_headers
+                .get(k)
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(v.to_string());
+            }
+        }
+    }
+    if let Some(b) = body {
+        for k in ["conversation_id", "session_id", "prompt_cache_key"] {
+            if let Some(v) = b
+                .get(k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(v.to_string());
+            }
+        }
+        if let Some(uid) = b.get("metadata").and_then(|m| m.get("user_id")) {
+            let sid = match uid {
+                Value::Object(o) => o
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                Value::String(s) => serde_json::from_str::<Value>(s).ok().and_then(|p| {
+                    p.get("session_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                }),
+                _ => None,
+            };
+            if let Some(sid) = sid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(sid.to_string());
+            }
+        }
+    }
+    request
+        .and_then(|r| r.conversation_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// `count_tokens` 问上游（`ClaudeUpstream` / `AntigravityUpstream` / `MeshUpstream`），问不到就回本地估算。
 async fn count_on_claude(
+    gw: &Gateway,
     channel: &Channel,
     model_label: &str,
     base_model: &str,
@@ -2113,7 +2554,15 @@ async fn count_on_claude(
 ) -> Response {
     let estimate = estimate_tokens(&count_source(&body));
     let fallback = move || Json(json!({ "input_tokens": estimate })).into_response();
-    let credential = match channel.lane.acquire(model_label).await {
+    let session_key = extract_session_key(Some(headers), Some(&body), Some(&request));
+    let preferred = session_key
+        .as_deref()
+        .and_then(|sk| gw.response_cache.lookup_session_account(channel.id, sk));
+    let credential = match channel
+        .lane
+        .acquire_preferred(model_label, preferred.as_deref(), &[])
+        .await
+    {
         Ok(c) => c,
         Err(e) => {
             tracing::debug!(kind = e.kind.as_str(), "count_tokens 拿不到号，回本地估算");
@@ -2134,6 +2583,9 @@ async fn count_on_claude(
     match channel.upstream.count_tokens(&credential, &request).await {
         Ok(n) => Json(json!({ "input_tokens": n })).into_response(),
         Err(e) => {
+            if channel.platform == crate::channel::MESH && e.message.contains("版本过低") {
+                return err_json(Dialect::AnthropicMessages, e.status, &e.message);
+            }
             if e.retry_after_explicit {
                 channel
                     .lane
@@ -2188,16 +2640,50 @@ fn count_source(body: &Value) -> String {
                                 extra_tokens.saturating_add((decoded_bytes / 750).clamp(85, 3_200));
                         }
                     }
+                } else if let Some(inline) = map
+                    .get("inlineData")
+                    .or_else(|| map.get("inline_data"))
+                    .and_then(Value::as_object)
+                {
+                    if let Some(data) = inline.get("data").and_then(Value::as_str) {
+                        let decoded_bytes = data.len() * 3 / 4;
+                        let is_pdf = inline
+                            .get("mimeType")
+                            .or_else(|| inline.get("mime_type"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|m| m.eq_ignore_ascii_case("application/pdf"));
+                        let est = if is_pdf {
+                            (decoded_bytes / 32).clamp(128, 100_000)
+                        } else {
+                            (decoded_bytes / 750).clamp(85, 3_200)
+                        };
+                        *extra_tokens = extra_tokens.saturating_add(est);
+                    }
                 }
                 for key in [
                     "text",
+                    "input_text",
                     "thinking",
                     "name",
                     "description",
                     "content",
+                    "contents",
+                    "parts",
                     "system",
+                    "instructions",
+                    "input",
+                    "output",
+                    "arguments",
+                    "systemInstruction",
+                    "system_instruction",
                     "messages",
                     "tools",
+                    "functionDeclarations",
+                    "function_declarations",
+                    "functionCall",
+                    "functionResponse",
+                    "args",
+                    "response",
                     "input_schema",
                     "parameters",
                 ] {
@@ -2218,6 +2704,14 @@ fn count_source(body: &Value) -> String {
         }
     }
     out
+}
+
+pub(crate) fn collect_models_for_caller(
+    gw: &Gateway,
+    scope: Scope,
+    principal: &AuthPrincipal,
+) -> (Vec<Value>, u64) {
+    collect_models_data(gw, scope, principal)
 }
 
 fn collect_models_data(gw: &Gateway, scope: Scope, principal: &AuthPrincipal) -> (Vec<Value>, u64) {
@@ -2399,6 +2893,291 @@ async fn model_retrieve(
         404,
         &format!("The model '{wanted}' does not exist"),
     )
+}
+
+fn gemini_catalog_entry(id: &str, display_name: &str) -> Value {
+    let resource_name = if id.starts_with("models/") {
+        id.to_string()
+    } else {
+        format!("models/{id}")
+    };
+    json!({
+        "name": resource_name,
+        "baseModelId": id,
+        "version": "001",
+        "displayName": display_name,
+        "description": format!("Nexus ({display_name})"),
+        "inputTokenLimit": 1_048_576,
+        "outputTokenLimit": 65_536,
+        "supportedGenerationMethods": [
+            "generateContent",
+            "streamGenerateContent",
+            "countTokens"
+        ],
+    })
+}
+
+/// `GET /v1beta/models`：Google Gemini 模型目录。
+async fn gemini_models(
+    State(gw): State<Shared>,
+    Extension(scope): Extension<Scope>,
+    uri: axum::http::Uri,
+    mut headers: HeaderMap,
+) -> Response {
+    inject_query_api_key(&uri, &mut headers);
+    let principal = match authenticate_principal(&gw, &headers, is_reverse_proxied(&headers)) {
+        Ok(p) => p,
+        Err(err) => return err_json(Dialect::GoogleGemini, err.status(), err.message()),
+    };
+    let (data, _) = collect_models_data(&gw, scope, &principal);
+    let models: Vec<Value> = data
+        .iter()
+        .filter_map(|item| {
+            let id = item.get("id")?.as_str()?;
+            let display = item
+                .get("display_name")
+                .and_then(Value::as_str)
+                .unwrap_or(id);
+            Some(gemini_catalog_entry(id, display))
+        })
+        .collect();
+    Json(json!({ "models": models })).into_response()
+}
+
+/// `GET /v1beta/models/{*rest}`：Google Gemini 查询单个模型详情。
+async fn gemini_model_retrieve(
+    State(gw): State<Shared>,
+    Extension(scope): Extension<Scope>,
+    axum::extract::Path(rest): axum::extract::Path<String>,
+    uri: axum::http::Uri,
+    mut headers: HeaderMap,
+) -> Response {
+    inject_query_api_key(&uri, &mut headers);
+    let principal = match authenticate_principal(&gw, &headers, is_reverse_proxied(&headers)) {
+        Ok(p) => p,
+        Err(err) => return err_json(Dialect::GoogleGemini, err.status(), err.message()),
+    };
+    let trimmed = rest.trim_start_matches('/').trim();
+    let wanted = trimmed.strip_prefix("models/").unwrap_or(trimmed).trim();
+    if wanted.is_empty() {
+        return err_json(Dialect::GoogleGemini, 404, "model not found");
+    }
+    let (data, _) = collect_models_data(&gw, scope, &principal);
+    if let Some(found) = data.iter().find(|m| {
+        m["id"]
+            .as_str()
+            .is_some_and(|id| id.eq_ignore_ascii_case(wanted))
+    }) {
+        let id = found["id"].as_str().unwrap_or(wanted);
+        let display = found
+            .get("display_name")
+            .and_then(Value::as_str)
+            .unwrap_or(id);
+        return Json(gemini_catalog_entry(id, display)).into_response();
+    }
+    if !wanted.contains('/') {
+        let target = gw.scoped_model_for(&principal, scope.0, wanted);
+        let reg = gw.registry();
+        let (ch, base_model, _) = resolve_for_capability(&reg, &target, wanted, Capability::Chat);
+        if principal
+            .sub_key()
+            .is_none_or(|sk| sk.allows_channel(ch.id))
+        {
+            let qualified = qualify(ch.id, &base_model);
+            if data.iter().any(|m| {
+                m["id"]
+                    .as_str()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&qualified))
+            }) {
+                return Json(gemini_catalog_entry(wanted, wanted)).into_response();
+            }
+        }
+    }
+    err_json(
+        Dialect::GoogleGemini,
+        404,
+        &format!("models/{wanted} is not found"),
+    )
+}
+
+/// `POST /v1beta/models/{model}:{generateContent|streamGenerateContent|countTokens}`。
+async fn gemini_model_action(
+    State(gw): State<Shared>,
+    Extension(scope): Extension<Scope>,
+    axum::extract::Path(rest): axum::extract::Path<String>,
+    uri: axum::http::Uri,
+    mut headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    inject_query_api_key(&uri, &mut headers);
+    let trimmed = rest.trim_start_matches('/').trim();
+    let Some((raw_model, action)) = trimmed.rsplit_once(':') else {
+        return err_json(
+            Dialect::GoogleGemini,
+            404,
+            &format!("无效的 Gemini 请求路径：{trimmed}"),
+        );
+    };
+    let raw_model = raw_model.trim();
+    let model_id = raw_model
+        .strip_prefix("models/")
+        .unwrap_or(raw_model)
+        .trim();
+    if model_id.is_empty() {
+        return err_json(Dialect::GoogleGemini, 400, "model name is required");
+    }
+    let action = action.trim();
+    if action == "countTokens" {
+        return gemini_count_tokens(gw, scope, headers, model_id, body).await;
+    }
+    if action != "generateContent" && action != "streamGenerateContent" {
+        return err_json(
+            Dialect::GoogleGemini,
+            404,
+            &format!("不支持的 Gemini 动作：{action}"),
+        );
+    }
+
+    let mut payload: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = format!("invalid JSON body: {e}");
+            gw.reject(scope.0, Dialect::GoogleGemini, model_id, 400, &msg);
+            return err_json(Dialect::GoogleGemini, 400, &msg);
+        }
+    };
+    // Gemini countTokens / SDK 有时将请求包在 `generateContentRequest` 下。
+    if payload.get("contents").is_none() {
+        if let Some(inner) = payload
+            .get("generateContentRequest")
+            .and_then(Value::as_object)
+            .cloned()
+        {
+            payload = Value::Object(inner);
+        }
+    }
+    let Some(obj) = payload.as_object_mut() else {
+        return err_json(Dialect::GoogleGemini, 400, "JSON body must be an object");
+    };
+    let is_stream_action = action == "streamGenerateContent";
+    let want_sse = is_stream_action && has_sse_query_param(&uri);
+    obj.insert("model".to_string(), Value::String(model_id.to_string()));
+    obj.insert("stream".to_string(), Value::Bool(want_sse));
+
+    let patched_bytes = Bytes::from(payload.to_string());
+    let res = handle(gw, scope, Dialect::GoogleGemini, headers, patched_bytes).await;
+    // 未带 `?alt=sse` 的 `:streamGenerateContent` 按 Google REST 规范返回 JSON 数组 `[response]`。
+    if is_stream_action && !want_sse && res.status() == StatusCode::OK {
+        let (parts, res_body) = res.into_parts();
+        return match axum::body::to_bytes(res_body, MAX_BODY_BYTES).await {
+            Ok(bytes) => {
+                if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                    let wrapped = if val.is_array() {
+                        val
+                    } else {
+                        Value::Array(vec![val])
+                    };
+                    let mut out = Json(wrapped).into_response();
+                    *out.headers_mut() = parts.headers;
+                    out.headers_mut().remove(axum::http::header::CONTENT_LENGTH);
+                    out
+                } else {
+                    Response::from_parts(parts, Body::from(bytes))
+                }
+            }
+            Err(_) => StatusCode::BAD_GATEWAY.into_response(),
+        };
+    }
+    res
+}
+
+async fn gemini_count_tokens(
+    gw: Shared,
+    scope: Scope,
+    headers: HeaderMap,
+    model_id: &str,
+    body: Bytes,
+) -> Response {
+    let dialect = Dialect::GoogleGemini;
+    let principal = match authenticate_principal(&gw, &headers, is_reverse_proxied(&headers)) {
+        Ok(p) => p,
+        Err(err) => return err_json(dialect, err.status(), err.message()),
+    };
+    let mut val: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return err_json(dialect, 400, &format!("invalid JSON body: {e}")),
+    };
+    if val.get("contents").is_none() {
+        if let Some(inner) = val
+            .get("generateContentRequest")
+            .and_then(Value::as_object)
+            .cloned()
+        {
+            val = Value::Object(inner);
+        }
+    }
+    let target = gw.scoped_model_for(&principal, scope.0, model_id);
+    let reg = gw.registry();
+    let (channel, base_model, _) =
+        resolve_for_capability(&reg, &target, model_id, Capability::Chat);
+    if let Some(sk) = principal.sub_key() {
+        if !sk.allows_channel(channel.id) {
+            return err_json(
+                dialect,
+                403,
+                &format!("sub-key is not allowed to access channel '{}'", channel.id),
+            );
+        }
+    }
+    if matches!(
+        channel.platform,
+        crate::channel::ANTIGRAVITY | crate::channel::CLAUDE | crate::channel::MESH
+    ) {
+        let mut patched = val.clone();
+        if let Some(obj) = patched.as_object_mut() {
+            obj.insert("model".to_string(), Value::String(base_model.clone()));
+        }
+        if let Ok(parsed) = parse_request(Dialect::GoogleGemini, &patched, None) {
+            let model_label = qualify(channel.id, &base_model);
+            if let Ok(cred) = channel.lane.acquire(&model_label).await {
+                let mut req = parsed.request;
+                req.model = base_model;
+                req.client_headers = pick_client_headers(&headers);
+                req.raw_inbound = Some(RawInbound {
+                    dialect: Dialect::GoogleGemini,
+                    body: Arc::new(patched),
+                    stream: false,
+                    headers: pick_passthrough_headers(&headers),
+                });
+                match channel.upstream.count_tokens(&cred, &req).await {
+                    Ok(n) => {
+                        return Json(json!({
+                            "totalTokens": n,
+                            "promptTokensDetails": [
+                                { "modality": "TEXT", "tokenCount": n }
+                            ]
+                        }))
+                        .into_response();
+                    }
+                    Err(e)
+                        if channel.platform == crate::channel::MESH
+                            && e.message.contains("版本过低") =>
+                    {
+                        return err_json(dialect, e.status, &e.message);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    let total = estimate_tokens(&count_source(&val));
+    Json(json!({
+        "totalTokens": total,
+        "promptTokensDetails": [
+            { "modality": "TEXT", "tokenCount": total }
+        ]
+    }))
+    .into_response()
 }
 
 /// Codex `/models` 目录里一条模型。字段按 ChatGPT.app 里那份 `ModelInfo` 的必填项给齐，
@@ -5592,5 +6371,570 @@ mod tests {
         let t_plain = estimate_tokens(&count_source(&text_only));
         let t_pdf = estimate_tokens(&count_source(&with_pdf));
         assert!(t_pdf > t_plain + 1_000, "plain={t_plain}, pdf={t_pdf}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_messages_429_passes_through_ratelimit_headers_without_leaking_others() {
+        let reset_unix = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 60)
+            .to_string();
+        // 1. 流式与非流式 429：各用独立网关实例避免 ProviderLane 冷却短路，验证透传白名单 anthropic-ratelimit-* 且不泄漏 set-cookie / x-request-id
+        for stream in [true, false] {
+            let reset_for_429 = reset_unix.clone();
+            let mock_429 = Router::new().route(
+                "/v1/messages",
+                post(move || {
+                    let reset = reset_for_429.clone();
+                    async move {
+                        let mut res = (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            [("content-type", "application/json")],
+                            r#"{"type":"error","error":{"type":"rate_limit_error","message":"Rate limit exceeded"}}"#,
+                        )
+                            .into_response();
+                        let h = res.headers_mut();
+                        h.insert("retry-after", "30".parse().unwrap());
+                        h.insert(
+                            "anthropic-ratelimit-unified-status",
+                            "rejected".parse().unwrap(),
+                        );
+                        h.insert(
+                            "anthropic-ratelimit-unified-5h-utilization",
+                            "1.0".parse().unwrap(),
+                        );
+                        h.insert("anthropic-ratelimit-unified-5h-reset", reset.parse().unwrap());
+                        h.insert("set-cookie", "session=topsecret".parse().unwrap());
+                        h.insert("x-request-id", "req_upstream_secret".parse().unwrap());
+                        res
+                    }
+                }),
+            );
+            let base_429 = anthropic_gateway(mock_429, &["local"]).await;
+            let res = http()
+                .post(format!("{base_429}/v1/messages"))
+                .json(&json!({
+                    "model": "provider/m",
+                    "stream": stream,
+                    "max_tokens": 16,
+                    "messages": [{ "role": "user", "content": "hi" }]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 429, "stream={stream}");
+            assert_eq!(
+                res.headers()
+                    .get("anthropic-ratelimit-unified-status")
+                    .and_then(|v| v.to_str().ok()),
+                Some("rejected"),
+                "stream={stream}"
+            );
+            assert_eq!(
+                res.headers()
+                    .get("anthropic-ratelimit-unified-5h-utilization")
+                    .and_then(|v| v.to_str().ok()),
+                Some("1.0"),
+                "stream={stream}"
+            );
+            assert_eq!(
+                res.headers()
+                    .get("anthropic-ratelimit-unified-5h-reset")
+                    .and_then(|v| v.to_str().ok()),
+                Some(reset_unix.as_str()),
+                "stream={stream}"
+            );
+            assert!(
+                res.headers().get("retry-after").is_some(),
+                "stream={stream}"
+            );
+            assert!(
+                res.headers().get("set-cookie").is_none(),
+                "set-cookie 绝不能泄漏给客户端 (stream={stream})"
+            );
+            assert!(
+                res.headers().get("x-request-id").is_none(),
+                "x-request-id 绝不能泄漏给客户端 (stream={stream})"
+            );
+        }
+
+        // 2. 非 429（例如 529 overloaded）：不透传 anthropic-ratelimit-*、set-cookie、x-request-id
+        for stream in [true, false] {
+            let reset_for_529 = reset_unix.clone();
+            let mock_529 = Router::new().route(
+                "/v1/messages",
+                post(move || {
+                    let reset = reset_for_529.clone();
+                    async move {
+                        let mut res = (
+                            StatusCode::from_u16(529).unwrap(),
+                            [("content-type", "application/json")],
+                            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+                        )
+                            .into_response();
+                        let h = res.headers_mut();
+                        h.insert("retry-after", "15".parse().unwrap());
+                        h.insert(
+                            "anthropic-ratelimit-unified-status",
+                            "rejected".parse().unwrap(),
+                        );
+                        h.insert(
+                            "anthropic-ratelimit-unified-5h-utilization",
+                            "0.95".parse().unwrap(),
+                        );
+                        h.insert("anthropic-ratelimit-unified-5h-reset", reset.parse().unwrap());
+                        h.insert("set-cookie", "session=topsecret".parse().unwrap());
+                        h.insert("x-request-id", "req_upstream_secret".parse().unwrap());
+                        res
+                    }
+                }),
+            );
+            let base_529 = anthropic_gateway(mock_529, &["local"]).await;
+            let res = http()
+                .post(format!("{base_529}/v1/messages"))
+                .json(&json!({
+                    "model": "provider/m",
+                    "stream": stream,
+                    "max_tokens": 16,
+                    "messages": [{ "role": "user", "content": "hi" }]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status().as_u16(), 529, "stream={stream}");
+            assert!(
+                res.headers()
+                    .get("anthropic-ratelimit-unified-status")
+                    .is_none(),
+                "非 429 不应透传 anthropic-ratelimit-* (stream={stream})"
+            );
+            assert!(
+                res.headers()
+                    .get("anthropic-ratelimit-unified-5h-utilization")
+                    .is_none(),
+                "stream={stream}"
+            );
+            assert!(
+                res.headers()
+                    .get("anthropic-ratelimit-unified-5h-reset")
+                    .is_none(),
+                "stream={stream}"
+            );
+            assert!(res.headers().get("set-cookie").is_none());
+            assert!(res.headers().get("x-request-id").is_none());
+        }
+
+        // 3. 防御深度：即使 UpstreamError 手动携带非白名单头或在非 429 状态调用 with_retry_after，也不泄漏
+        let err_with_mixed = UpstreamError::new(UpstreamKind::RateLimit, 429, "limit")
+            .with_passthrough_headers(vec![
+                (
+                    "anthropic-ratelimit-unified-status".into(),
+                    "rejected".into(),
+                ),
+                ("set-cookie".into(), "sid=secret".into()),
+                ("x-request-id".into(), "req_bad".into()),
+            ]);
+        let res_503 = with_retry_after(
+            err_json(Dialect::AnthropicMessages, 503, "busy"),
+            &err_with_mixed,
+        );
+        assert!(res_503
+            .headers()
+            .get("anthropic-ratelimit-unified-status")
+            .is_none());
+        assert!(res_503.headers().get("set-cookie").is_none());
+        assert!(res_503.headers().get("x-request-id").is_none());
+
+        let res_429 = with_retry_after(
+            err_json(Dialect::AnthropicMessages, 429, "limit"),
+            &err_with_mixed,
+        );
+        assert_eq!(
+            res_429
+                .headers()
+                .get("anthropic-ratelimit-unified-status")
+                .and_then(|v| v.to_str().ok()),
+            Some("rejected")
+        );
+        assert!(res_429.headers().get("set-cookie").is_none());
+        assert!(res_429.headers().get("x-request-id").is_none());
+    }
+
+    #[tokio::test]
+    async fn anthropic_messages_long_rate_limit_window_still_answers_a_real_429() {
+        // Claude 订阅的 5 小时窗口用满时，恢复时刻在几小时以后。这种长窗口以前会被
+        // `early_http_status` 的 120 秒规则改回 200 + 流内错误，429 与已经取到的
+        // `anthropic-ratelimit-*` 一起丢掉，客户端还是看不到恢复时刻（issue #8727 的症状）。
+        let reset_unix = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3 * 3_600)
+            .to_string();
+        let reset_for_mock = reset_unix.clone();
+        let mock = Router::new().route(
+            "/v1/messages",
+            post(move || {
+                let reset = reset_for_mock.clone();
+                async move {
+                    let mut res = (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [("content-type", "application/json")],
+                        r#"{"type":"error","error":{"type":"rate_limit_error","message":"5h window exhausted"}}"#,
+                    )
+                        .into_response();
+                    let h = res.headers_mut();
+                    h.insert("retry-after", "10800".parse().unwrap());
+                    h.insert(
+                        "anthropic-ratelimit-unified-status",
+                        "rejected".parse().unwrap(),
+                    );
+                    h.insert(
+                        "anthropic-ratelimit-unified-representative-claim",
+                        "five_hour".parse().unwrap(),
+                    );
+                    h.insert(
+                        "anthropic-ratelimit-unified-5h-utilization",
+                        "1.0".parse().unwrap(),
+                    );
+                    h.insert("anthropic-ratelimit-unified-5h-reset", reset.parse().unwrap());
+                    res
+                }
+            }),
+        );
+        let base = anthropic_gateway(mock, &["local"]).await;
+        let res = http()
+            .post(format!("{base}/v1/messages"))
+            .json(&json!({
+                "model": "provider/m",
+                "stream": true,
+                "max_tokens": 16,
+                "messages": [{ "role": "user", "content": "hi" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            429,
+            "上游亲口说了恢复时刻，就该在流开始前回 429"
+        );
+        assert_eq!(
+            res.headers()
+                .get("anthropic-ratelimit-unified-status")
+                .and_then(|v| v.to_str().ok()),
+            Some("rejected")
+        );
+        assert_eq!(
+            res.headers()
+                .get("anthropic-ratelimit-unified-5h-reset")
+                .and_then(|v| v.to_str().ok()),
+            Some(reset_unix.as_str())
+        );
+        let wait: u64 = res
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+            .expect("长窗口也得带 Retry-After");
+        assert!(
+            (10_700..=10_800).contains(&wait),
+            "Retry-After 应贴近上游的 10800 秒，实际 {wait}"
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_v1beta_endpoints_support_generate_stream_models_and_query_key() {
+        let (base, up) = spawn(
+            FakeUpstream::chat(
+                vec![Delta::Thinking("plan".into()), Delta::Text("hello!".into())],
+                Ok(completion(
+                    "hello!",
+                    vec![ToolCall {
+                        id: "call_1".into(),
+                        name: "read_file".into(),
+                        arguments: r#"{"path":"README.md"}"#.into(),
+                    }],
+                )),
+            ),
+            Some("nx-gem-secret"),
+        )
+        .await;
+
+        // 1. 不带 key -> 401 Google 错误信封
+        let unauth = http()
+            .get(format!("{base}/v1beta/models"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status().as_u16(), 401);
+        let unauth_json: Value = unauth.json().await.unwrap();
+        assert_eq!(unauth_json["error"]["code"], 401);
+
+        // 2. 用 `?key=` 查询参数拉取 `/v1beta/models`
+        let models_res: Value = http()
+            .get(format!("{base}/v1beta/models?key=nx-gem-secret"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let arr = models_res["models"].as_array().unwrap();
+        assert!(!arr.is_empty());
+        assert!(arr[0]["name"].as_str().unwrap().starts_with("models/"));
+        assert!(arr[0]["supportedGenerationMethods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m.as_str() == Some("generateContent")));
+
+        // 3. `POST /v1beta/models/gemini-2.5-pro:generateContent`（用 x-goog-api-key）
+        let gen_res = http()
+            .post(format!(
+                "{base}/v1beta/models/gemini-2.5-pro:generateContent"
+            ))
+            .header("x-goog-api-key", "nx-gem-secret")
+            .json(&json!({
+                "systemInstruction": { "parts": [{ "text": "be concise" }] },
+                "contents": [{ "role": "user", "parts": [{ "text": "read readme" }] }],
+                "tools": [{
+                    "functionDeclarations": [{
+                        "name": "read_file",
+                        "description": "read a file",
+                        "parameters": {
+                            "type": "object",
+                            "properties": { "path": { "type": "string" } }
+                        }
+                    }]
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gen_res.status().as_u16(), 200);
+        let gen_body: Value = gen_res.json().await.unwrap();
+        let parts = gen_body["candidates"][0]["content"]["parts"]
+            .as_array()
+            .unwrap();
+        assert!(parts
+            .iter()
+            .any(|p| p.get("text").and_then(Value::as_str) == Some("hello!")));
+        assert!(parts
+            .iter()
+            .any(|p| p.pointer("/functionCall/name").and_then(Value::as_str) == Some("read_file")));
+        assert_eq!(gen_body["usageMetadata"]["promptTokenCount"], 7);
+        assert_eq!(gen_body["usageMetadata"]["candidatesTokenCount"], 3);
+
+        // 4. `POST /v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&key=nx-gem-secret`
+        let sse_res = http()
+            .post(format!(
+                "{base}/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&key=nx-gem-secret"
+            ))
+            .json(&json!({
+                "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_res.status().as_u16(), 200);
+        let sse_text = sse_res.text().await.unwrap();
+        assert!(sse_text.contains("\"thought\":true"));
+        assert!(sse_text.contains("\"text\":\"hello!\""));
+
+        // 5. `:countTokens`
+        let cnt_res: Value = http()
+            .post(format!(
+                "{base}/v1beta/models/gemini-2.5-pro:countTokens?key=nx-gem-secret"
+            ))
+            .json(&json!({
+                "contents": [{ "role": "user", "parts": [{ "text": "count these tokens please" }] }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(cnt_res["totalTokens"].as_u64().unwrap() > 0);
+        assert_eq!(up.seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn ollama_api_endpoints_support_tags_show_ndjson_tools_and_origin_guard() {
+        let (base, up) = spawn(
+            FakeUpstream::chat(
+                vec![Delta::Text("pong".into())],
+                Ok(completion(
+                    "pong",
+                    vec![ToolCall {
+                        id: "call_ol".into(),
+                        name: "lookup".into(),
+                        arguments: r#"{"q":"rust"}"#.into(),
+                    }],
+                )),
+            ),
+            Some("nx-ollama-secret"),
+        )
+        .await;
+
+        // 1. 本机回环免密可访问 `/api/version`、`/api/tags`、`/api/show`
+        let ver: Value = http()
+            .get(format!("{base}/api/version"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(ver["version"].as_str().is_some());
+
+        let tags: Value = http()
+            .get(format!("{base}/api/tags"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!tags["models"].as_array().unwrap().is_empty());
+
+        let show: Value = http()
+            .post(format!("{base}/api/show"))
+            .json(&json!({ "model": "claude-sonnet-5:latest" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(show["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c.as_str() == Some("tools")));
+
+        // 2. 外部网页 Origin 未带口令时必须拦截（401），防止浏览器跨站消耗额度
+        let csrf = http()
+            .post(format!("{base}/api/chat"))
+            .header("Origin", "https://attacker.example")
+            .json(&json!({
+                "model": "claude-sonnet-5",
+                "messages": [{ "role": "user", "content": "steal quota" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(csrf.status().as_u16(), 401);
+
+        // 3. 空 messages 预热请求直接返回 done_reason="load"，不消耗上游
+        let warm: Value = http()
+            .post(format!("{base}/api/chat"))
+            .json(&json!({ "model": "claude-sonnet-5", "messages": [] }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(warm["done"], true);
+        assert_eq!(warm["done_reason"], "load");
+        assert_eq!(up.seen.lock().unwrap().len(), 0);
+
+        // 4. 流式 NDJSON 对话（默认 stream=true）+ 工具调用对象参数
+        let chat_res = http()
+            .post(format!("{base}/api/chat"))
+            .json(&json!({
+                "model": "claude-sonnet-5:latest",
+                "messages": [{ "role": "user", "content": "ping" }],
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "lookup",
+                        "parameters": { "type": "object", "properties": { "q": { "type": "string" } } }
+                    }
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chat_res.status().as_u16(), 200);
+        let ndjson = chat_res.text().await.unwrap();
+        let lines: Vec<Value> = ndjson
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect();
+        assert!(lines.len() >= 2);
+        assert_eq!(lines[0]["done"], false);
+        assert_eq!(lines[0]["message"]["content"], "pong");
+        let last = lines.last().unwrap();
+        assert_eq!(last["done"], true);
+        assert_eq!(
+            last["message"]["tool_calls"][0]["function"]["arguments"]["q"],
+            "rust"
+        );
+    }
+
+    #[tokio::test]
+    async fn bare_routes_codex_backend_routes_and_input_tokens_work_without_overlap() {
+        let (base, _up) = spawn(
+            FakeUpstream::chat(
+                vec![Delta::Text("pong".into())],
+                Ok(completion("pong", Vec::new())),
+            ),
+            None,
+        )
+        .await;
+
+        for path in [
+            "/models",
+            "/v1/models",
+            "/backend-api/codex/models",
+            "/client/codex/models",
+            "/client/codex/backend-api/codex/models",
+        ] {
+            let res = http().get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(res.status().as_u16(), 200, "GET {path} failed");
+        }
+
+        let tok_res: Value = http()
+            .post(format!("{base}/v1/responses/input_tokens"))
+            .json(&json!({
+                "model": "gpt-5.4",
+                "instructions": "be concise",
+                "input": [{ "role": "user", "content": "hello world from codex" }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tok_res["object"], "response.input_tokens");
+        assert!(tok_res["input_tokens"].as_u64().unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn session_affinity_cache_remembers_and_updates_account_per_channel() {
+        let cache = ResponseTurnCache::default();
+        assert_eq!(cache.lookup_session_account("claude", "sess-1"), None);
+        cache.bind_session_account("claude", "sess-1", "a@example.com");
+        cache.bind_session_account("chatgpt", "sess-1", "b@example.com");
+        assert_eq!(
+            cache.lookup_session_account("claude", "sess-1").as_deref(),
+            Some("a@example.com")
+        );
+        assert_eq!(
+            cache.lookup_session_account("chatgpt", "sess-1").as_deref(),
+            Some("b@example.com")
+        );
+        cache.bind_session_account("claude", "sess-1", "c@example.com");
+        assert_eq!(
+            cache.lookup_session_account("claude", "sess-1").as_deref(),
+            Some("c@example.com")
+        );
     }
 }

@@ -8,7 +8,8 @@
 //! 机器系统报 `*_linux` 是有意的：官方 CLI 在 macOS 上也报 linux，网关按这套身份
 //! 放行。改成 darwin 会拿到一份缩过的模型目录，或者直接被拒。
 
-use crate::protocol::{CLIENT_TYPE, GATEWAY_COSY_VERSION};
+use crate::model::QoderBackend;
+use crate::protocol::{gateway_cosy_version, CLIENT_TYPE};
 use aes::Aes128;
 use base64::Engine;
 use cbc::cipher::{block_padding::Pkcs7, KeyIvInit};
@@ -79,6 +80,15 @@ pub fn auth_headers(
     request_url: &str,
     ident: &CosyIdentity<'_>,
 ) -> Result<Vec<(String, String)>, String> {
+    auth_headers_for_backend(QoderBackend::Global, body, request_url, ident)
+}
+
+pub fn auth_headers_for_backend(
+    backend: QoderBackend,
+    body: &[u8],
+    request_url: &str,
+    ident: &CosyIdentity<'_>,
+) -> Result<Vec<(String, String)>, String> {
     if ident.user_id.is_empty() {
         return Err("这个 Qoder 账号没有 user id，重新导入一次 PAT。".into());
     }
@@ -91,10 +101,17 @@ pub fn auth_headers(
         timestamp: unix_secs().to_string(),
         x_request_id: uuid::Uuid::new_v4().to_string(),
     };
-    auth_headers_with(body, request_url, ident, &nonce)
+    auth_headers_with(
+        gateway_cosy_version(backend),
+        body,
+        request_url,
+        ident,
+        &nonce,
+    )
 }
 
 fn auth_headers_with(
+    cosy_version: &str,
     body: &[u8],
     request_url: &str,
     ident: &CosyIdentity<'_>,
@@ -116,7 +133,7 @@ fn auth_headers_with(
         "version": "v1",
         "requestId": nonce.request_id,
         "info": info,
-        "cosyVersion": GATEWAY_COSY_VERSION,
+        "cosyVersion": cosy_version,
         "ideVersion": "",
     });
     let payload_b64 = base64::engine::general_purpose::STANDARD
@@ -133,7 +150,7 @@ fn auth_headers_with(
         ("Cosy-Key".into(), cosy_key),
         ("Cosy-User".into(), ident.user_id.to_string()),
         ("Cosy-Date".into(), nonce.timestamp.clone()),
-        ("Cosy-Version".into(), GATEWAY_COSY_VERSION.into()),
+        ("Cosy-Version".into(), cosy_version.to_string()),
         ("Cosy-Machineid".into(), machine.to_string()),
         ("Cosy-Machinetoken".into(), machine.to_string()),
         ("Cosy-Machinetype".into(), "5".into()),

@@ -9,8 +9,21 @@ import type { ClientRoute } from "../ipc/types";
 import type { ClientId } from "../shell/nav";
 import { homePath, PLATFORM, type Platform } from "../ui/platform";
 
-export type Tool = "claude" | "codex" | "opencode" | "grok" | "pi" | "dsh" | "cline" | "sdk";
-export type Protocol = "openai" | "anthropic" | "responses";
+export type Tool =
+  | "claude"
+  | "codex"
+  | "gemini"
+  | "opencode"
+  | "zed"
+  | "qwen"
+  | "grok"
+  | "workbuddy"
+  | "kimi"
+  | "pi"
+  | "dsh"
+  | "cline"
+  | "sdk";
+export type Protocol = "openai" | "anthropic" | "responses" | "gemini" | "ollama";
 export type Lang = "curl" | "python" | "js";
 
 export interface ToolMeta {
@@ -57,6 +70,15 @@ export const TOOLS: ToolMeta[] = [
     where: "",
   },
   {
+    id: "gemini",
+    label: "Gemini CLI",
+    sub: "Gemini 协议",
+    glyph: "✦",
+    protocol: "gemini",
+    configRel: ".gemini/settings.json",
+    where: "",
+  },
+  {
     id: "opencode",
     label: "OpenCode",
     sub: "OpenAI 兼容",
@@ -66,12 +88,48 @@ export const TOOLS: ToolMeta[] = [
     where: "",
   },
   {
+    id: "zed",
+    label: "Zed",
+    sub: "Ollama 本地兼容",
+    glyph: "Z",
+    protocol: "ollama",
+    configRel: ".config/zed/settings.json",
+    where: "",
+  },
+  {
+    id: "qwen",
+    label: "Qwen Code",
+    sub: "OpenAI 兼容",
+    glyph: "Q",
+    protocol: "openai",
+    configRel: ".qwen/settings.json",
+    where: "",
+  },
+  {
     id: "grok",
     label: "Grok CLI",
     sub: "Responses 协议",
     glyph: "G",
     protocol: "responses",
     configRel: ".grok/config.toml",
+    where: "",
+  },
+  {
+    id: "workbuddy",
+    label: "WorkBuddy",
+    sub: "OpenAI 兼容",
+    glyph: "W",
+    protocol: "openai",
+    configRel: ".workbuddy/models.json",
+    where: "",
+  },
+  {
+    id: "kimi",
+    label: "Kimi CLI",
+    sub: "Anthropic 协议",
+    glyph: "K",
+    protocol: "anthropic",
+    configRel: ".kimi/config.toml",
     where: "",
   },
   {
@@ -134,6 +192,8 @@ export const PROTOCOL_INFO: Record<Protocol, { label: string; path: string; base
   openai: { label: "OpenAI Chat", path: "/v1/chat/completions", base: "v1" },
   anthropic: { label: "Anthropic", path: "/v1/messages", base: "root" },
   responses: { label: "Responses", path: "/v1/responses", base: "v1" },
+  gemini: { label: "Google Gemini", path: "/v1beta/models/*:generateContent", base: "root" },
+  ollama: { label: "Ollama", path: "/api/chat", base: "root" },
 };
 
 /** 某种协议要填的 Base URL。 */
@@ -385,6 +445,137 @@ export function dshCredentialsYaml(key: string): string {
   return ["version: 1", "refs:", `  NEXUS_API_KEY: ${yamlStr(key)}`].join("\n");
 }
 
+/** Gemini CLI 的 `~/.gemini/settings.json`。 */
+export function geminiSettingsJson(model: string): string {
+  return JSON.stringify(
+    {
+      security: { auth: { selectedType: "gemini-api-key" } },
+      model: { name: model },
+    },
+    null,
+    2,
+  );
+}
+
+/** Gemini CLI 的 `~/.gemini/.env`。 */
+export function geminiEnvText(ep: Endpoint, key: string, model: string): string {
+  return [
+    `GOOGLE_GEMINI_BASE_URL=${ep.root}`,
+    `GEMINI_API_KEY=${key}`,
+    `GEMINI_MODEL=${model}`,
+  ].join("\n");
+}
+
+/** Qwen Code 的 `~/.qwen/settings.json`。 */
+export function qwenSettingsJson(model: string): string {
+  return JSON.stringify(
+    {
+      selectedAuthType: "openai",
+      security: { auth: { selectedType: "openai" } },
+      model: { name: model },
+    },
+    null,
+    2,
+  );
+}
+
+/** Qwen Code 的 `~/.qwen/.env`。 */
+export function qwenEnvText(ep: Endpoint, key: string, model: string): string {
+  return [
+    `OPENAI_BASE_URL=${ep.v1}`,
+    `OPENAI_API_KEY=${key}`,
+    `OPENAI_MODEL=${model}`,
+  ].join("\n");
+}
+
+/** Zed 编辑器的 `~/.config/zed/settings.json`。 */
+export function zedSettingsJson(ep: Endpoint, model: string): string {
+  return JSON.stringify(
+    {
+      language_models: {
+        ollama: {
+          api_url: ep.root,
+          available_models: [
+            {
+              name: model,
+              display_name: `Nexus · ${model}`,
+              max_tokens: 200000,
+              supports_tools: true,
+              supports_images: true,
+              supports_thinking: true,
+            },
+          ],
+        },
+      },
+      agent: {
+        default_model: {
+          provider: "ollama",
+          model,
+        },
+      },
+    },
+    null,
+    2,
+  );
+}
+
+/**
+ * 腾讯 WorkBuddy / CodeBuddy 的 `~/.workbuddy/models.json` 与 `~/.codebuddy/models.json`。
+ * 只增改 `vendor: "Nexus"` 的模型，用户自己加的其他自定义模型保留不动。
+ */
+export function workbuddyModelsJson(ep: Endpoint, key: string, model: string): string {
+  const id = clientModelId(model) || "deepseek-v4-pro";
+  return (
+    JSON.stringify(
+      {
+        models: [
+          {
+            id,
+            name: `${id} (Nexus)`,
+            vendor: "Nexus",
+            apiKey: key,
+            url: `${ep.v1}/chat/completions`,
+            maxInputTokens: 200000,
+            maxOutputTokens: 32000,
+            supportsToolCall: true,
+            supportsImages: true,
+          },
+        ],
+        availableModels: [id],
+      },
+      null,
+      2,
+    ) + "\n"
+  );
+}
+
+function tomlKey(k: string): string {
+  return /^[A-Za-z0-9_-]+$/.test(k) ? k : JSON.stringify(k);
+}
+
+/**
+ * Kimi CLI（`kimi` / `kimi-cli`）的 `~/.kimi/config.toml`。
+ * 走 `type = "anthropic"`：避免终端里残留的 `KIMI_BASE_URL` / `OPENAI_BASE_URL` 覆盖网关地址。
+ */
+export function kimiToml(ep: Endpoint, key: string, model: string): string {
+  const id = clientModelId(model) || "kimi-for-coding";
+  return [
+    `default_model = ${JSON.stringify(id)}`,
+    `default_thinking = true`,
+    "",
+    `[providers.nexus]`,
+    `type = "anthropic"`,
+    `base_url = ${JSON.stringify(ep.root)}`,
+    `api_key = ${JSON.stringify(key)}`,
+    "",
+    `[models.${tomlKey(id)}]`,
+    `provider = "nexus"`,
+    `model = ${JSON.stringify(id)}`,
+    `max_context_size = 262144`,
+    `capabilities = ["thinking", "image_in"]`,
+  ].join("\n");
+}
+
 export interface Field {
   label: string;
   value: string;
@@ -461,11 +652,23 @@ function curl(p: Protocol, ep: Endpoint, key: string, model: string, platform: P
             [`Authorization: Bearer ${key}`, "Content-Type: application/json"],
             JSON.stringify({ model, input: "ping" }),
           ]
-        : [
-            `${ep.v1}/chat/completions`,
-            [`Authorization: Bearer ${key}`, "Content-Type: application/json"],
-            JSON.stringify({ model, messages: [{ role: "user", content: "ping" }] }),
-          ];
+        : p === "gemini"
+          ? [
+              `${ep.root}/v1beta/models/${model}:generateContent`,
+              [`x-goog-api-key: ${key}`, "Content-Type: application/json"],
+              JSON.stringify({ contents: [{ role: "user", parts: [{ text: "ping" }] }] }),
+            ]
+          : p === "ollama"
+            ? [
+                `${ep.root}/api/chat`,
+                ["Content-Type: application/json"],
+                JSON.stringify({ model, stream: false, messages: [{ role: "user", content: "ping" }] }),
+              ]
+            : [
+                `${ep.v1}/chat/completions`,
+                [`Authorization: Bearer ${key}`, "Content-Type: application/json"],
+                JSON.stringify({ model, messages: [{ role: "user", content: "ping" }] }),
+              ];
 
   const body = win ? `"${payload.replace(/"/g, '\\"')}"` : `'${payload}'`;
   const parts = [
@@ -496,6 +699,28 @@ function python(p: Protocol, ep: Endpoint, key: string, model: string): string {
       `client = OpenAI(base_url="${ep.v1}", api_key="${key}")`,
       `r = client.responses.create(model="${model}", input="ping")`,
       "print(r.output_text)",
+    ].join("\n");
+  }
+  if (p === "gemini") {
+    return [
+      "from google import genai",
+      "from google.genai import types",
+      "",
+      "client = genai.Client(",
+      `    api_key="${key}",`,
+      `    http_options=types.HttpOptions(base_url="${ep.root}"),`,
+      ")",
+      `r = client.models.generate_content(model="${model}", contents="ping")`,
+      "print(r.text)",
+    ].join("\n");
+  }
+  if (p === "ollama") {
+    return [
+      "from ollama import Client",
+      "",
+      `client = Client(host="${ep.root}")`,
+      `r = client.chat(model="${model}", messages=[{"role": "user", "content": "ping"}])`,
+      'print(r["message"]["content"])',
     ].join("\n");
   }
   return [
@@ -530,6 +755,24 @@ function js(p: Protocol, ep: Endpoint, key: string, model: string): string {
       `const client = new OpenAI({ baseURL: "${ep.v1}", apiKey: "${key}" });`,
       `const r = await client.responses.create({ model: "${model}", input: "ping" });`,
       "console.log(r.output_text);",
+    ].join("\n");
+  }
+  if (p === "gemini") {
+    return [
+      'import { GoogleGenAI } from "@google/genai";',
+      "",
+      `const ai = new GoogleGenAI({ apiKey: "${key}", httpOptions: { baseUrl: "${ep.root}" } });`,
+      `const r = await ai.models.generateContent({ model: "${model}", contents: "ping" });`,
+      "console.log(r.text);",
+    ].join("\n");
+  }
+  if (p === "ollama") {
+    return [
+      'import { Ollama } from "ollama";',
+      "",
+      `const ollama = new Ollama({ host: "${ep.root}" });`,
+      `const r = await ollama.chat({ model: "${model}", messages: [{ role: "user", content: "ping" }] });`,
+      "console.log(r.message.content);",
     ].join("\n");
   }
   return [

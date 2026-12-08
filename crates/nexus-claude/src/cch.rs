@@ -456,9 +456,12 @@ pub fn ensure_cch_placeholder_in_value(body: &mut Value) {
     }
 }
 
-/// 归一化 `cache_control` TTL 顺序（Anthropic 按 `tools -> system -> messages` 校验，
-/// 严禁 `1h` 出现在 `5m` 之后，见 CPA #7366）。
+const MAX_CACHE_CONTROL_BREAKPOINTS: usize = 4;
+
+/// 归一化 `cache_control` 断点数量上限（最多 4 个）与 TTL 顺序（Anthropic 按 `tools -> system -> messages` 校验，
+/// 严禁超过 4 个断点或 `1h` 出现在 `5m` 之后，见 CPA #7366）。
 pub fn normalize_cache_control_ttl_order(body: &mut Value) {
+    trim_excess_cache_breakpoints(body);
     let mut ordered_ttls: Vec<bool> = Vec::new();
     for section in ["tools", "system", "messages"] {
         if let Some(v) = body.get(section) {
@@ -473,6 +476,92 @@ pub fn normalize_cache_control_ttl_order(body: &mut Value) {
         if let Some(v) = body.get_mut(section) {
             promote_before_index(v, last_1h_idx, &mut cursor);
         }
+    }
+}
+
+/// 检测请求体内是否存在 `"ttl": "1h"` 的 `cache_control` 块。
+pub fn has_1h_cache_ttl(body: &Value) -> bool {
+    let mut ordered_ttls = Vec::new();
+    for section in ["tools", "system", "messages"] {
+        if let Some(v) = body.get(section) {
+            collect_is_1h(v, &mut ordered_ttls);
+        }
+    }
+    ordered_ttls.into_iter().any(|b| b)
+}
+
+/// 当请求内累计超过 4 个 `cache_control` 断点时，优先保留 `tools`/`system` 尾部与最新消息断点，
+/// 从最早的 `messages` 往后（仍超出则从最早断点）剥除多余 `cache_control`，避免触发 Anthropic 400。
+pub fn trim_excess_cache_breakpoints(body: &mut Value) {
+    let mut total = 0usize;
+    for section in ["tools", "system", "messages"] {
+        if let Some(v) = body.get(section) {
+            count_cache_controls(v, &mut total);
+        }
+    }
+    if total <= MAX_CACHE_CONTROL_BREAKPOINTS {
+        return;
+    }
+    let mut to_remove = total - MAX_CACHE_CONTROL_BREAKPOINTS;
+    // 先剥离历史早期 messages 里的旧断点，保留末尾最新对话轮次与 system/tools 缓存。
+    if let Some(msgs) = body.get_mut("messages") {
+        strip_first_n_cache_controls(msgs, &mut to_remove);
+    }
+    for section in ["tools", "system"] {
+        if to_remove == 0 {
+            break;
+        }
+        if let Some(v) = body.get_mut(section) {
+            strip_first_n_cache_controls(v, &mut to_remove);
+        }
+    }
+}
+
+fn count_cache_controls(v: &Value, total: &mut usize) {
+    match v {
+        Value::Object(map) => {
+            if map.get("cache_control").is_some_and(|c| !c.is_null()) {
+                *total += 1;
+            }
+            for child in map.values() {
+                count_cache_controls(child, total);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                count_cache_controls(item, total);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn strip_first_n_cache_controls(v: &mut Value, remaining: &mut usize) {
+    if *remaining == 0 {
+        return;
+    }
+    match v {
+        Value::Object(map) => {
+            if *remaining > 0 && map.get("cache_control").is_some_and(|c| !c.is_null()) {
+                map.remove("cache_control");
+                *remaining -= 1;
+            }
+            for child in map.values_mut() {
+                if *remaining == 0 {
+                    break;
+                }
+                strip_first_n_cache_controls(child, remaining);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if *remaining == 0 {
+                    break;
+                }
+                strip_first_n_cache_controls(item, remaining);
+            }
+        }
+        _ => {}
     }
 }
 

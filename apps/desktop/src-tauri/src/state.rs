@@ -7,20 +7,30 @@
 use crate::commands::sand_remote::RemoteSandHub;
 use nexus_accounts::{AccountsService, OauthSession};
 use nexus_antigravity::AntigravityService;
+use nexus_catpaw::CatpawService;
 use nexus_chatgpt::ChatGptService;
 use nexus_claude::ClaudeService;
+use nexus_copilot::CopilotService;
 use nexus_crsr::CrsrService;
 use nexus_cursor::{Cursor, CursorControl};
+use nexus_doubao::DoubaoService;
 use nexus_gateway::{GatewayService, SubscriptionServices};
 use nexus_gemini_web::GeminiWebService;
 use nexus_grok::GrokService;
 use nexus_grokbot::GrokBotService;
+use nexus_kimi_work::KimiWorkService;
 use nexus_kiro::KiroService;
+use nexus_minimax::MinimaxService;
 use nexus_playground::PlaygroundService;
 use nexus_qoder::QoderService;
+use nexus_quick::QuickService;
 use nexus_sand::SandService;
+use nexus_stepcode::StepcodeService;
 use nexus_store::{settings, Backups, Db, SecretStore, SqliteSecrets};
 use nexus_switcher::Switcher;
+use nexus_tabbit::TabbitService;
+use nexus_trae::TraeService;
+use nexus_workbuddy::WorkbuddyService;
 use nexus_zcode::ZcodeService;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -60,6 +70,16 @@ pub struct AppState {
     pub claude: Arc<ClaudeService>,
     pub antigravity: Arc<AntigravityService>,
     pub gemini_web: Arc<GeminiWebService>,
+    pub doubao: Arc<DoubaoService>,
+    pub workbuddy: Arc<WorkbuddyService>,
+    pub copilot: Arc<CopilotService>,
+    pub trae: Arc<TraeService>,
+    pub tabbit: Arc<TabbitService>,
+    pub quick: Arc<QuickService>,
+    pub kimi_work: Arc<KimiWorkService>,
+    pub minimax: Arc<MinimaxService>,
+    pub stepcode: Arc<StepcodeService>,
+    pub catpaw: Arc<CatpawService>,
     /// Nexus Mesh：去中心化订阅共享与反向住宅中继网络。
     pub mesh: Arc<nexus_mesh::MeshService>,
     /// 本地推理网关。默认关着，由用户点开；读 accounts 取号、读 cursor 拿当前登录号，
@@ -123,6 +143,16 @@ impl AppState {
         let claude = Arc::new(ClaudeService::new(db.clone(), secrets.clone()));
         let antigravity = Arc::new(AntigravityService::new(db.clone(), secrets.clone()));
         let gemini_web = Arc::new(GeminiWebService::new(db.clone(), secrets.clone()));
+        let doubao = Arc::new(DoubaoService::new(db.clone(), secrets.clone()));
+        let workbuddy = Arc::new(WorkbuddyService::new(db.clone(), secrets.clone()));
+        let copilot = Arc::new(CopilotService::new(db.clone(), secrets.clone()));
+        let trae = Arc::new(TraeService::new(db.clone(), secrets.clone()));
+        let tabbit = Arc::new(TabbitService::new(db.clone(), secrets.clone()));
+        let quick = Arc::new(QuickService::new(db.clone(), secrets.clone()));
+        let kimi_work = Arc::new(KimiWorkService::new(db.clone(), secrets.clone()));
+        let minimax = Arc::new(MinimaxService::new(db.clone(), secrets.clone()));
+        let stepcode = Arc::new(StepcodeService::new(db.clone(), secrets.clone()));
+        let catpaw = Arc::new(CatpawService::new(db.clone(), secrets.clone()));
         let mesh_cfg =
             nexus_store::settings::get_or(&db, "mesh.config", nexus_mesh::MeshConfig::default());
         let db_mesh = db.clone();
@@ -149,6 +179,16 @@ impl AppState {
                 claude: claude.clone(),
                 antigravity: antigravity.clone(),
                 gemini_web: gemini_web.clone(),
+                doubao: doubao.clone(),
+                workbuddy: workbuddy.clone(),
+                copilot: copilot.clone(),
+                trae: trae.clone(),
+                tabbit: tabbit.clone(),
+                quick: quick.clone(),
+                kimi_work: kimi_work.clone(),
+                minimax: minimax.clone(),
+                stepcode: stepcode.clone(),
+                catpaw: catpaw.clone(),
                 mesh: mesh.clone(),
             },
         ));
@@ -184,6 +224,16 @@ impl AppState {
             claude,
             antigravity,
             gemini_web,
+            doubao,
+            workbuddy,
+            copilot,
+            trae,
+            tabbit,
+            quick,
+            kimi_work,
+            minimax,
+            stepcode,
+            catpaw,
             mesh,
             gateway,
             playground: Arc::new(PlaygroundService::new(db.clone(), data_dir)),

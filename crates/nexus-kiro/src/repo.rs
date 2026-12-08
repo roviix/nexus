@@ -134,6 +134,10 @@ impl KiroAccounts {
             self.secrets
                 .set(&kiro_secret(id, KiroSecret::ClientSecret), cs)?;
         }
+        if let Some(reg) = &tokens.region {
+            self.secrets
+                .set(&kiro_secret(id, KiroSecret::Region), reg)?;
+        }
         let has_refresh = self.secrets.exists(&kiro_secret(id, KiroSecret::Refresh));
         let expires = tokens.expires_at.and_then(|t| t.format(&Rfc3339).ok());
         self.db.with(|c| {
@@ -410,6 +414,7 @@ mod tests {
             refresh_token: refresh.map(Secret::new),
             client_id: Some(Secret::new("cid")),
             client_secret: Some(Secret::new("csec")),
+            region: None,
             expires_at: Some(OffsetDateTime::from_unix_timestamp(4_000_000_000).unwrap()),
         }
     }

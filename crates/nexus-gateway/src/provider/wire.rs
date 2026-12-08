@@ -66,14 +66,18 @@ pub fn dialect_of(format: ApiFormat) -> Dialect {
         ApiFormat::Anthropic => Dialect::AnthropicMessages,
         ApiFormat::OpenaiChat => Dialect::OpenAiChat,
         ApiFormat::OpenaiResponses => Dialect::OpenAiResponses,
+        ApiFormat::Gemini => Dialect::GoogleGemini,
     }
+}
+
+fn has_passthrough_payload(body: &Value) -> bool {
+    body.get("messages").is_some() || body.get("input").is_some() || body.get("contents").is_some()
 }
 
 /// 这次会不会原样转发（给账本和界面说清楚走的是哪条路）。
 pub fn is_passthrough(target: &Target, request: &ChatRequest) -> bool {
     request.raw_inbound.as_ref().is_some_and(|raw| {
-        raw.dialect == dialect_of(target.format)
-            && (raw.body.get("messages").is_some() || raw.body.get("input").is_some())
+        raw.dialect == dialect_of(target.format) && has_passthrough_payload(&raw.body)
     })
 }
 
@@ -84,8 +88,7 @@ pub async fn execute(
 ) -> Result<Completion, UpstreamError> {
     match &request.raw_inbound {
         Some(raw)
-            if raw.dialect == dialect_of(target.format)
-                && (raw.body.get("messages").is_some() || raw.body.get("input").is_some()) =>
+            if raw.dialect == dialect_of(target.format) && has_passthrough_payload(&raw.body) =>
         {
             passthrough(target, raw, on_delta).await
         }
@@ -165,6 +168,278 @@ pub fn sanitize_anthropic_thinking_blocks(body: &mut Value) {
     }
 }
 
+fn extract_url_host(base_url: &str) -> String {
+    let trimmed = base_url.trim();
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let host_port = after_scheme.split('/').next().unwrap_or(after_scheme);
+    host_port
+        .split(':')
+        .next()
+        .unwrap_or(host_port)
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn is_official_anthropic_host(base_url: &str) -> bool {
+    let host = extract_url_host(base_url);
+    host == "api.anthropic.com" || host.ends_with(".anthropic.com") || host.ends_with(".claude.ai")
+}
+
+fn is_claude_family_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let leaf = lower.rsplit('/').next().unwrap_or(&lower);
+    leaf.starts_with("claude") || leaf.contains("claude-")
+}
+
+fn expects_claude_thinking_signature(target: &Target) -> bool {
+    target.claude_oauth.is_some()
+        || is_official_anthropic_host(&target.base_url)
+        || is_claude_family_model(&target.upstream_model)
+}
+
+/// 清洗非 Claude 国产兼容端点（DeepSeek `/anthropic`、Kimi `/coding`、MiniMax、智谱、百炼、方舟等）
+/// 的 `thinking` / `redacted_thinking` 块：
+/// - 保留无签名或非 Anthropic 签名的 `thinking` 正文，剥除空/异构 `signature`；
+/// - 剥除 Anthropic 专有的加密 `redacted_thinking`；
+/// - 当本轮启用了 `thinking` 时，为历史含 `tool_use` 但缺 `thinking` 的 `assistant` 消息补空思考块，
+///   防止 DeepSeek `/anthropic` 与 Kimi `/coding` 报 `Missing thinking block` 400。
+fn sanitize_non_claude_anthropic_thinking_blocks(body: &mut Value) {
+    let thinking_enabled = body
+        .pointer("/thinking/type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("enabled") || t.eq_ignore_ascii_case("adaptive"));
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for msg in messages {
+        if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        blocks.retain(|b| b.get("type").and_then(Value::as_str) != Some("redacted_thinking"));
+        for b in blocks.iter_mut() {
+            if b.get("type").and_then(Value::as_str) == Some("thinking") {
+                if let Some(obj) = b.as_object_mut() {
+                    let text = obj
+                        .get("thinking")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let sig = obj
+                        .get("signature")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if sig.is_empty() || !is_valid_anthropic_signature(&text, &sig) {
+                        obj.remove("signature");
+                    }
+                    if text.is_empty() {
+                        obj.insert("thinking".into(), json!(" "));
+                    }
+                }
+            }
+        }
+        let has_tool_use = blocks
+            .iter()
+            .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"));
+        let has_thinking = blocks
+            .iter()
+            .any(|b| b.get("type").and_then(Value::as_str) == Some("thinking"));
+        if thinking_enabled && has_tool_use && !has_thinking {
+            blocks.insert(0, json!({ "type": "thinking", "thinking": " " }));
+        }
+        if blocks.is_empty() {
+            blocks.push(json!({ "type": "text", "text": " " }));
+        }
+    }
+}
+
+/// 统一规整 Anthropic 格式请求体：按目标端点清洗思考签名、去空文本块、处理强制工具调用与首条角色约束。
+fn normalize_anthropic_request_body(body: &mut Value, target: &Target) {
+    let forces_tool = body
+        .pointer("/tool_choice/type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t == "any" || t == "tool");
+    let thinking_on_initial = body
+        .pointer("/thinking/type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("enabled") || t.eq_ignore_ascii_case("adaptive"));
+    if forces_tool && thinking_on_initial {
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("thinking");
+        }
+    }
+    if expects_claude_thinking_signature(target) {
+        sanitize_anthropic_thinking_blocks(body);
+        nexus_claude::cch::normalize_cache_control_ttl_order(body);
+    } else {
+        sanitize_non_claude_anthropic_thinking_blocks(body);
+    }
+    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        for msg in messages.iter_mut() {
+            if let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) {
+                if blocks.len() > 1 {
+                    blocks.retain(|b| {
+                        !(b.get("type").and_then(Value::as_str) == Some("text")
+                            && b.get("text")
+                                .and_then(Value::as_str)
+                                .is_some_and(str::is_empty))
+                    });
+                }
+                if blocks.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": " " }));
+                }
+            }
+        }
+        if messages
+            .first()
+            .and_then(|m| m.get("role"))
+            .and_then(Value::as_str)
+            == Some("assistant")
+        {
+            messages.insert(0, json!({ "role": "user", "content": "Continue." }));
+        }
+    }
+    let thinking_on = body
+        .pointer("/thinking/type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("enabled") || t.eq_ignore_ascii_case("adaptive"));
+    normalize_kimi_sampling(body, &target.upstream_model, thinking_on);
+}
+
+/// 判断目标地址是否是 OpenAI 官方 `api.openai.com`。
+///
+/// 非官方主机（腾讯 CodeBuddy / WorkBuddy、DeepSeek、智谱、月之暗面、阿里云百炼及各类中转）
+/// 普遍把 `role: "developer"` 拒成 400（如 CodeBuddy 11128），并在多轮推理工具调用时要求历史
+/// `assistant` 消息显式带 `reasoning_content`。
+fn is_official_openai_host(base_url: &str) -> bool {
+    let host = extract_url_host(base_url);
+    host == "api.openai.com" || host.ends_with(".openai.com")
+}
+
+/// 将非 OpenAI 官方主机不支持的 `role: "developer"` 原位改写为 `"system"`，保持消息顺序与工具组不变。
+pub fn adapt_openai_developer_roles(body: &mut Value) {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for msg in messages {
+        if msg.get("role").and_then(Value::as_str) == Some("developer") {
+            msg["role"] = json!("system");
+        }
+    }
+}
+
+fn is_kimi_locked_sampling_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let leaf = lower.rsplit('/').next().unwrap_or(&lower);
+    leaf.starts_with("kimi-k2.5")
+        || leaf.starts_with("kimi-k2.6")
+        || leaf.starts_with("kimi-k2.7")
+        || leaf.starts_with("kimi-k3")
+        || leaf == "kimi-for-coding"
+        || leaf == "k3"
+        || leaf.starts_with("k3-")
+        || leaf.starts_with("k3.")
+        || leaf.starts_with("k3d")
+        || leaf.starts_with("k2d")
+}
+
+/// Kimi K2.5 / K3 / Coding 系列模型锁定采样参数（思考态仅允许 temperature=1.0、非思考态 0.6，top_p=0.95），
+/// 客户端发 temperature=0 等常见值会直接触发上游 400；剔除不兼容值交由服务端按模式默认生效。
+pub fn normalize_kimi_sampling(body: &mut Value, model: &str, thinking_active: bool) {
+    if !is_kimi_locked_sampling_model(model) {
+        return;
+    }
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    let expected_temp = if thinking_active { 1.0 } else { 0.6 };
+    if obj
+        .get("temperature")
+        .and_then(Value::as_f64)
+        .is_some_and(|t| (t - expected_temp).abs() > 1e-4)
+    {
+        obj.remove("temperature");
+    }
+    if obj
+        .get("top_p")
+        .and_then(Value::as_f64)
+        .is_some_and(|p| (p - 0.95).abs() > 1e-4)
+    {
+        obj.remove("top_p");
+    }
+}
+
+fn is_strict_reasoning_content_model(model: &str, body: &Value) -> bool {
+    let thinking_disabled = body
+        .pointer("/thinking/type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("disabled"))
+        || body
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .is_some_and(|e| e.eq_ignore_ascii_case("none") || e.eq_ignore_ascii_case("disabled"));
+    if thinking_disabled {
+        return false;
+    }
+    let lower = model.trim().to_ascii_lowercase();
+    let leaf = lower.rsplit('/').next().unwrap_or(&lower);
+    leaf.starts_with("deepseek-reasoner")
+        || leaf.starts_with("deepseek-r1")
+        || leaf.starts_with("deepseek-v4")
+        || leaf.starts_with("kimi-k2")
+        || leaf.starts_with("kimi-k3")
+        || leaf == "kimi-for-coding"
+        || leaf == "k3"
+        || leaf.starts_with("k3-")
+        || leaf.starts_with("k3.")
+        || leaf.starts_with("k3d")
+        || leaf.starts_with("k2d")
+        || leaf.starts_with("glm-5")
+        || leaf.starts_with("glm-4.7")
+        || leaf.starts_with("qwq")
+        || leaf.starts_with("step-3")
+}
+
+/// DeepSeek Reasoner / DeepSeek V4 / Kimi 思考模型在多轮工具调用时，要求历史 `assistant` 消息
+/// 必须带 `reasoning_content` 字段（即便客户端未回传旧思考文本也要补空串 `""`），否则上游直接 400。
+pub fn ensure_openai_assistant_reasoning_content(body: &mut Value, model: &str) {
+    let strict_model = is_strict_reasoning_content_model(model, body);
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let any_has_reasoning = messages.iter().any(|m| {
+        m.get("reasoning_content").is_some()
+            || m.get("reasoning")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+    });
+    if !strict_model && !any_has_reasoning {
+        return;
+    }
+    for msg in messages {
+        if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(obj) = msg.as_object_mut() else {
+            continue;
+        };
+        if !obj.contains_key("reasoning_content") {
+            let fallback = obj
+                .get("reasoning")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            obj.insert("reasoning_content".into(), Value::String(fallback));
+        }
+    }
+}
+
 async fn passthrough(
     target: &Target,
     raw: &RawInbound,
@@ -173,18 +448,49 @@ async fn passthrough(
     let started = Instant::now();
     let mut body = (*raw.body).clone();
     if let Some(obj) = body.as_object_mut() {
-        obj.insert("model".into(), json!(target.upstream_model));
-        // 流式的 Chat 默认不报用量；补上这一项账本才有数。客户端自己写了就尊重它。
-        if raw.dialect == Dialect::OpenAiChat && raw.stream && !obj.contains_key("stream_options") {
-            obj.insert("stream_options".into(), json!({ "include_usage": true }));
+        if obj
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        {
+            obj.remove("tools");
+            obj.remove("tool_choice");
+        }
+        if target.format == ApiFormat::Gemini {
+            // Gemini 模型与流开关写在 URL 上，顶层留着 `model` / `stream` 会被官方接口判为未知字段 400。
+            obj.remove("model");
+            obj.remove("stream");
+        } else {
+            obj.insert("model".into(), json!(target.upstream_model));
+            // 流式的 Chat 默认不报用量；补上这一项账本才有数。客户端自己写了就尊重它。
+            if raw.dialect == Dialect::OpenAiChat
+                && raw.stream
+                && !obj.contains_key("stream_options")
+            {
+                obj.insert("stream_options".into(), json!({ "include_usage": true }));
+            }
         }
     }
+    if target.format == ApiFormat::OpenaiChat && !is_official_openai_host(&target.base_url) {
+        adapt_openai_developer_roles(&mut body);
+        ensure_openai_assistant_reasoning_content(&mut body, &target.upstream_model);
+        let thinking_disabled = body
+            .pointer("/thinking/type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case("disabled"))
+            || body.get("enable_thinking") == Some(&Value::Bool(false));
+        normalize_kimi_sampling(&mut body, &target.upstream_model, !thinking_disabled);
+    }
     if target.format == ApiFormat::Anthropic {
-        sanitize_anthropic_thinking_blocks(&mut body);
+        normalize_anthropic_request_body(&mut body, target);
     }
     let tuned = apply_claude_oauth(&mut body, target);
     let tools = tuned.tools;
-    let url = key_providers::endpoint(&target.base_url, target.format, Endpoint::Chat);
+    let url = if target.format == ApiFormat::Gemini {
+        key_providers::gemini_model_endpoint(&target.base_url, &target.upstream_model, raw.stream)
+    } else {
+        key_providers::endpoint(&target.base_url, target.format, Endpoint::Chat)
+    };
     let resp = send(target, &url, &body, &raw.headers, &tuned.extra_headers).await?;
     let mut acc = Acc::new(started);
     let mut noop = |_d: Delta| {};
@@ -320,13 +626,37 @@ async fn translate(
     request: &ChatRequest,
     on_delta: &mut (dyn FnMut(Delta) + Send),
 ) -> Result<Completion, UpstreamError> {
+    translate_with_body_hook(target, request, |_| {}, on_delta).await
+}
+
+pub async fn translate_with_body_hook(
+    target: &Target,
+    request: &ChatRequest,
+    body_hook: impl FnOnce(&mut Value),
+    on_delta: &mut (dyn FnMut(Delta) + Send),
+) -> Result<Completion, UpstreamError> {
     let started = Instant::now();
-    let url = key_providers::endpoint(&target.base_url, target.format, Endpoint::Chat);
-    let mut body = encode(target, request);
+    let url = if target.format == ApiFormat::Gemini {
+        key_providers::gemini_model_endpoint(&target.base_url, &target.upstream_model, true)
+    } else {
+        key_providers::endpoint(&target.base_url, target.format, Endpoint::Chat)
+    };
+    let resolved_media;
+    let effective_request = if target.format == ApiFormat::Gemini && request.has_remote_media() {
+        resolved_media = request.resolve_remote_media().await;
+        &resolved_media
+    } else {
+        request
+    };
+    let mut body = encode(target, effective_request);
+    body_hook(&mut body);
     let tuned = apply_claude_oauth(&mut body, target);
     let tools = tuned.tools;
     let resp = send(target, &url, &body, &[], &tuned.extra_headers).await?;
     let mut acc = Acc::new(started);
+    if !request.tools.is_empty() && !matches!(request.tool_choice, ToolChoice::None) {
+        acc.dsml_filter = Some(crate::dsml::DsmlStreamFilter::new(request.tools.clone()));
+    }
     if target.format == ApiFormat::Anthropic
         && request
             .raw_inbound
@@ -382,6 +712,7 @@ async fn translate(
         events += 1;
         apply_piece(target.format, "", &v, &mut acc, on_delta);
     }
+    acc.flush_dsml(on_delta);
     // 一个事件都没认出来（空正文、半截网页、乱码）：不是应答，别当成一段空回答收下。
     if events == 0 {
         return Err(not_a_reply(target, &head));
@@ -514,7 +845,7 @@ fn prepare_count(target: &Target, request: &ChatRequest) -> CountPrep {
             obj.insert("model".into(), json!(target.upstream_model));
         }
         if target.format == ApiFormat::Anthropic {
-            sanitize_anthropic_thinking_blocks(&mut body);
+            normalize_anthropic_request_body(&mut body, target);
         }
         body
     } else {
@@ -657,6 +988,29 @@ async fn send(
     {
         headers.push(("anthropic-version".into(), "2023-06-01".into()));
     }
+    if target.format == ApiFormat::Anthropic && nexus_claude::cch::has_1h_cache_ttl(body) {
+        const EXT_CACHE_BETA: &str = "extended-cache-ttl-2025-04-11";
+        let already = headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("anthropic-beta")
+                && v.split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case(EXT_CACHE_BETA))
+        });
+        if !already {
+            if let Some((_, val)) = headers
+                .iter_mut()
+                .find(|(k, _)| k.eq_ignore_ascii_case("anthropic-beta"))
+            {
+                if val.trim().is_empty() {
+                    *val = EXT_CACHE_BETA.to_string();
+                } else {
+                    val.push(',');
+                    val.push_str(EXT_CACHE_BETA);
+                }
+            } else {
+                headers.push(("anthropic-beta".into(), EXT_CACHE_BETA.into()));
+            }
+        }
+    }
     // 打到 Anthropic 自己才换 Node/OpenSSL 握手。中转域名留在共享客户端上。
     if transport::is_anthropic_api(&target.base_url) {
         if !headers
@@ -705,7 +1059,10 @@ async fn send_claude(
         (ApiFormat::Anthropic, AuthField::ApiKey) => {
             headers.push(("x-api-key".into(), target.api_key.clone()));
         }
-        (ApiFormat::Anthropic, AuthField::AuthToken)
+        (ApiFormat::Gemini, AuthField::ApiKey) => {
+            headers.push(("x-goog-api-key".into(), target.api_key.clone()));
+        }
+        (ApiFormat::Anthropic | ApiFormat::Gemini, AuthField::AuthToken)
         | (ApiFormat::OpenaiChat | ApiFormat::OpenaiResponses, _) => {
             headers.push(("authorization".into(), format!("Bearer {}", target.api_key)));
         }
@@ -724,10 +1081,15 @@ async fn send_claude(
             bytes = signed;
         }
     }
+    let wire_url = if target.claude_oauth.is_some() && !url.contains('?') {
+        format!("{url}?beta=true")
+    } else {
+        url.to_string()
+    };
     let resp = transport::request(
         transport::Profile::Inference,
         "POST",
-        url,
+        &wire_url,
         &headers,
         Some(&bytes),
     )
@@ -739,9 +1101,45 @@ async fn send_claude(
 fn apply_auth_reqwest(req: reqwest::RequestBuilder, target: &Target) -> reqwest::RequestBuilder {
     match (target.format, target.auth) {
         (ApiFormat::Anthropic, AuthField::ApiKey) => req.header("x-api-key", &target.api_key),
-        (ApiFormat::Anthropic, AuthField::AuthToken) => req.bearer_auth(&target.api_key),
+        (ApiFormat::Gemini, AuthField::ApiKey) => req.header("x-goog-api-key", &target.api_key),
+        (ApiFormat::Anthropic | ApiFormat::Gemini, AuthField::AuthToken) => {
+            req.bearer_auth(&target.api_key)
+        }
         (ApiFormat::OpenaiChat | ApiFormat::OpenaiResponses, _) => req.bearer_auth(&target.api_key),
     }
+}
+
+const ANTHROPIC_RATELIMIT_PREFIX: &str = "anthropic-ratelimit-";
+
+/// 按白名单提取 Anthropic 429 限流元数据响应头（ASCII 大小写不敏感匹配 `anthropic-ratelimit-*`），
+/// 剔除空值及 `set-cookie`、`x-request-id`、`retry-after` 等无关/敏感头。
+fn extract_anthropic_ratelimit_headers<I, K, V>(headers: I) -> Vec<(String, String)>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
+    headers
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let name = name.as_ref().trim();
+            if name.len() <= ANTHROPIC_RATELIMIT_PREFIX.len()
+                || !name
+                    .as_bytes()
+                    .get(..ANTHROPIC_RATELIMIT_PREFIX.len())
+                    .is_some_and(|prefix| {
+                        prefix.eq_ignore_ascii_case(ANTHROPIC_RATELIMIT_PREFIX.as_bytes())
+                    })
+            {
+                return None;
+            }
+            let value = value.as_ref().trim();
+            if value.is_empty() {
+                return None;
+            }
+            Some((name.to_ascii_lowercase(), value.to_string()))
+        })
+        .collect()
 }
 
 async fn finish_send(target: &Target, resp: UpResp) -> Result<UpResp, UpstreamError> {
@@ -749,10 +1147,22 @@ async fn finish_send(target: &Target, resp: UpResp) -> Result<UpResp, UpstreamEr
     if !(200..300).contains(&status) {
         // 头得在读正文之前取：读正文会把响应吃掉。
         let reset = reset_at_ms(|name| resp.header(name));
+        let passthrough_headers = if status == 429 && target.format == ApiFormat::Anthropic {
+            extract_anthropic_ratelimit_headers(resp.headers())
+        } else {
+            Vec::new()
+        };
         let text = resp.error_text().await;
         let mut err = http_err(&target.name, status, &text);
         if let Some(at) = reset {
-            err = err.with_reset_at_ms(at);
+            // 恢复时刻是上游在响应头里亲口给的（`retry-after(-ms)` 或 `anthropic-ratelimit-*-reset`），
+            // 不是这边的经验冷却：按显式 Retry-After 记，`early_http_status` 才会在流开始前回真
+            // 429。否则几小时后的窗口恢复会被 120 秒规则改回 200 + 流内错误，已经取到的
+            // `anthropic-ratelimit-*` 也一起丢掉，客户端仍然看不到恢复时刻（issue #8727）。
+            err = err.with_retry_after_at_ms(Some(at));
+        }
+        if !passthrough_headers.is_empty() {
+            err = err.with_passthrough_headers(passthrough_headers);
         }
         return Err(err);
     }
@@ -860,6 +1270,21 @@ impl UpResp {
         }
     }
 
+    fn headers(&self) -> Vec<(String, String)> {
+        match self {
+            Self::Shared(resp) => resp
+                .headers()
+                .iter()
+                .filter_map(|(k, v)| {
+                    v.to_str()
+                        .ok()
+                        .map(|val| (k.as_str().to_string(), val.to_string()))
+                })
+                .collect(),
+            Self::Claude(resp) => resp.headers().to_vec(),
+        }
+    }
+
     async fn chunk(&mut self, target: &Target) -> Result<Option<Vec<u8>>, UpstreamError> {
         let read = async {
             match self {
@@ -951,7 +1376,275 @@ fn encode(target: &Target, request: &ChatRequest) -> Value {
         ApiFormat::OpenaiChat => encode_chat(target, request),
         ApiFormat::Anthropic => encode_anthropic(target, request),
         ApiFormat::OpenaiResponses => encode_responses(target, request),
+        ApiFormat::Gemini => encode_gemini(request),
     }
+}
+
+fn clean_gemini_schema(schema: &Value) -> Value {
+    let defs = schema.as_object().and_then(|m| {
+        m.get("$defs")
+            .or_else(|| m.get("definitions"))
+            .and_then(Value::as_object)
+    });
+    clean_gemini_schema_inner(schema, defs, 0)
+}
+
+fn clean_gemini_schema_inner(
+    schema: &Value,
+    defs: Option<&serde_json::Map<String, Value>>,
+    depth: usize,
+) -> Value {
+    if depth > 8 {
+        return json!({ "type": "object", "properties": {} });
+    }
+    match schema {
+        Value::Object(map) => {
+            if let Some(ref_str) = map.get("$ref").and_then(Value::as_str) {
+                let def_name = ref_str
+                    .strip_prefix("#/$defs/")
+                    .or_else(|| ref_str.strip_prefix("#/definitions/"));
+                if let (Some(name), Some(defs_map)) = (def_name, defs) {
+                    if let Some(target_schema) = defs_map.get(name) {
+                        return clean_gemini_schema_inner(target_schema, defs, depth + 1);
+                    }
+                }
+            }
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                // Gemini functionDeclarations.parameters 不认 `$schema` / `additionalProperties` / `$defs` / `$ref`。
+                if matches!(
+                    k.as_str(),
+                    "$schema"
+                        | "additionalProperties"
+                        | "strict"
+                        | "$defs"
+                        | "definitions"
+                        | "$ref"
+                ) {
+                    continue;
+                }
+                out.insert(k.clone(), clean_gemini_schema_inner(v, defs, depth + 1));
+            }
+            if out.is_empty() {
+                json!({ "type": "object", "properties": {} })
+            } else {
+                Value::Object(out)
+            }
+        }
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|item| clean_gemini_schema_inner(item, defs, depth + 1))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn push_gemini_content(contents: &mut Vec<Value>, role: &str, parts: Vec<Value>) {
+    if parts.is_empty() {
+        return;
+    }
+    if let Some(last) = contents.last_mut() {
+        if last.get("role").and_then(Value::as_str) == Some(role) {
+            if let Some(arr) = last.get_mut("parts").and_then(Value::as_array_mut) {
+                arr.extend(parts);
+                return;
+            }
+        }
+    }
+    contents.push(json!({ "role": role, "parts": parts }));
+}
+
+fn encode_gemini(request: &ChatRequest) -> Value {
+    let mut sys_parts = Vec::new();
+    let mut contents = Vec::new();
+    let mut id_to_name: HashMap<String, String> = HashMap::new();
+
+    for m in &request.messages {
+        match m.role {
+            Role::System => {
+                if !m.text.trim().is_empty() {
+                    sys_parts.push(json!({ "text": m.text }));
+                }
+            }
+            Role::User => {
+                let mut parts = Vec::new();
+                if !m.text.is_empty() {
+                    parts.push(json!({ "text": m.text }));
+                }
+                for img in &m.images {
+                    let mime = if img.is_pdf() {
+                        "application/pdf"
+                    } else {
+                        img.effective_image_mime()
+                    };
+                    if let Some(url) = img.as_remote_url() {
+                        parts.push(json!({
+                            "fileData": {
+                                "mimeType": mime,
+                                "fileUri": url,
+                            }
+                        }));
+                    } else {
+                        parts.push(json!({
+                            "inlineData": {
+                                "mimeType": mime,
+                                "data": img.data,
+                            }
+                        }));
+                    }
+                }
+                push_gemini_content(&mut contents, "user", parts);
+            }
+            Role::Assistant => {
+                let mut parts = Vec::new();
+                for r in &m.reasoning {
+                    if !r.text.is_empty() {
+                        let mut p = serde_json::Map::new();
+                        p.insert("text".into(), json!(r.text));
+                        p.insert("thought".into(), json!(true));
+                        if let Some(sig) = r.signature.as_deref().filter(|s| !s.is_empty()) {
+                            p.insert("thoughtSignature".into(), json!(sig));
+                        }
+                        parts.push(Value::Object(p));
+                    }
+                }
+                if !m.text.is_empty() {
+                    parts.push(json!({ "text": m.text }));
+                }
+                for c in &m.tool_calls {
+                    if !c.id.is_empty() {
+                        id_to_name.insert(c.id.clone(), c.name.clone());
+                    }
+                    let args = serde_json::from_str::<Value>(&c.arguments)
+                        .ok()
+                        .filter(Value::is_object)
+                        .unwrap_or_else(|| json!({}));
+                    let mut fc = serde_json::Map::new();
+                    if !c.id.is_empty() {
+                        fc.insert("id".into(), json!(c.id));
+                    }
+                    fc.insert("name".into(), json!(c.name));
+                    fc.insert("args".into(), args);
+                    parts.push(json!({ "functionCall": Value::Object(fc) }));
+                }
+                push_gemini_content(&mut contents, "model", parts);
+            }
+            Role::Tool => {
+                let mut parts = Vec::new();
+                for r in &m.tool_results {
+                    let fn_name = if !r.tool_name.is_empty() {
+                        r.tool_name.clone()
+                    } else {
+                        id_to_name
+                            .get(&r.tool_call_id)
+                            .cloned()
+                            .unwrap_or_else(|| "tool".to_string())
+                    };
+                    let mut fr = serde_json::Map::new();
+                    if !r.tool_call_id.is_empty() {
+                        fr.insert("id".into(), json!(r.tool_call_id));
+                    }
+                    fr.insert("name".into(), json!(fn_name));
+                    fr.insert("response".into(), json!({ "output": r.text }));
+                    parts.push(json!({ "functionResponse": Value::Object(fr) }));
+                    for img in &r.images {
+                        if img.as_remote_url().is_none() {
+                            parts.push(json!({
+                                "inlineData": {
+                                    "mimeType": if img.is_pdf() { "application/pdf" } else { img.effective_image_mime() },
+                                    "data": img.data,
+                                }
+                            }));
+                        }
+                    }
+                }
+                push_gemini_content(&mut contents, "user", parts);
+            }
+        }
+    }
+    if contents
+        .first()
+        .and_then(|c| c.get("role"))
+        .and_then(Value::as_str)
+        == Some("model")
+    {
+        contents.insert(
+            0,
+            json!({ "role": "user", "parts": [{ "text": "Continue." }] }),
+        );
+    }
+
+    let mut body = json!({ "contents": contents });
+    if !sys_parts.is_empty() {
+        body["systemInstruction"] = json!({ "parts": sys_parts });
+    }
+    if !request.tools.is_empty() {
+        let decls: Vec<Value> = request
+            .tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": clean_gemini_schema(&tool_schema(t)),
+                })
+            })
+            .collect();
+        body["tools"] = json!([{ "functionDeclarations": decls }]);
+        let cfg = match &request.tool_choice {
+            ToolChoice::Auto => json!({ "mode": "AUTO" }),
+            ToolChoice::None => json!({ "mode": "NONE" }),
+            ToolChoice::Required => json!({ "mode": "ANY" }),
+            ToolChoice::Tool(name) => {
+                json!({ "mode": "ANY", "allowedFunctionNames": [name] })
+            }
+        };
+        body["toolConfig"] = json!({ "functionCallingConfig": cfg });
+    }
+
+    let mut gen_cfg = serde_json::Map::new();
+    if let Some(max) = request.sampling.max_output_tokens {
+        gen_cfg.insert("maxOutputTokens".into(), json!(max));
+    }
+    if let Some(t) = request.sampling.temperature {
+        gen_cfg.insert("temperature".into(), json!(t));
+    }
+    if let Some(p) = request.sampling.top_p {
+        gen_cfg.insert("topP".into(), json!(p));
+    }
+    if !request.sampling.stop_sequences.is_empty() {
+        gen_cfg.insert(
+            "stopSequences".into(),
+            json!(request.sampling.stop_sequences),
+        );
+    }
+    if request.is_thinking_disabled() {
+        gen_cfg.insert("thinkingConfig".into(), json!({ "thinkingBudget": 0 }));
+    } else if let Some(budget) = request.requested_thinking_budget() {
+        gen_cfg.insert(
+            "thinkingConfig".into(),
+            json!({ "includeThoughts": true, "thinkingBudget": budget }),
+        );
+    }
+    if let Some(rf) = request.requested_response_format() {
+        match rf.get("type").and_then(Value::as_str) {
+            Some("json_object") => {
+                gen_cfg.insert("responseMimeType".into(), json!("application/json"));
+            }
+            Some("json_schema") => {
+                gen_cfg.insert("responseMimeType".into(), json!("application/json"));
+                if let Some(schema) = rf.pointer("/json_schema/schema") {
+                    gen_cfg.insert("responseJsonSchema".into(), schema.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    if !gen_cfg.is_empty() {
+        body["generationConfig"] = Value::Object(gen_cfg);
+    }
+    body
 }
 
 fn encode_chat(target: &Target, request: &ChatRequest) -> Value {
@@ -971,6 +1664,16 @@ fn encode_chat(target: &Target, request: &ChatRequest) -> Value {
     }
     if let Some(eff) = request.requested_reasoning_effort() {
         body["reasoning_effort"] = json!(eff);
+    }
+    if !is_official_openai_host(&target.base_url) && !request.is_thinking_disabled() {
+        ensure_openai_assistant_reasoning_content(&mut body, &target.upstream_model);
+    }
+    if !is_official_openai_host(&target.base_url) {
+        normalize_kimi_sampling(
+            &mut body,
+            &target.upstream_model,
+            !request.is_thinking_disabled(),
+        );
     }
     body
 }
@@ -996,34 +1699,50 @@ fn encode_anthropic(target: &Target, request: &ChatRequest) -> Value {
     if !request.sampling.stop_sequences.is_empty() {
         body["stop_sequences"] = json!(request.sampling.stop_sequences);
     }
+    let forces_tool = !request.tools.is_empty()
+        && matches!(
+            request.tool_choice,
+            ToolChoice::Required | ToolChoice::Tool(_)
+        );
     if !request.tools.is_empty() {
         body["tools"] = json!(request.tools.iter().map(anthropic_tool).collect::<Vec<_>>());
         body["tool_choice"] = anthropic_tool_choice(&request.tool_choice);
     }
     if request.is_thinking_disabled() {
-        body["thinking"] = json!({ "type": "disabled" });
-    } else if let Some(budget) = request.requested_thinking_budget() {
-        let budget = budget.max(1024);
-        if max <= budget {
-            max = budget.saturating_add(4096);
-            body["max_tokens"] = json!(max);
+        if !forces_tool {
+            body["thinking"] = json!({ "type": "disabled" });
         }
-        if let Some(obj) = body.as_object_mut() {
-            obj.remove("top_p");
-            if obj
-                .get("temperature")
-                .and_then(Value::as_f64)
-                .is_some_and(|t| (t - 1.0).abs() > f64::EPSILON)
-            {
-                obj.remove("temperature");
+    } else if !forces_tool {
+        if let Some(budget) = request.requested_thinking_budget() {
+            let budget = budget.max(1024);
+            if max <= budget {
+                max = budget.saturating_add(4096);
+                body["max_tokens"] = json!(max);
             }
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("top_p");
+                if obj
+                    .get("temperature")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|t| (t - 1.0).abs() > f64::EPSILON)
+                {
+                    obj.remove("temperature");
+                }
+            }
+            body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
         }
-        body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
     }
     if let Some(fmt) = request.requested_anthropic_output_format() {
-        body["output_config"] = json!({ "format": fmt });
+        match body.get_mut("output_config").and_then(Value::as_object_mut) {
+            Some(cfg) => {
+                cfg.insert("format".into(), fmt);
+            }
+            None => {
+                body["output_config"] = json!({ "format": fmt });
+            }
+        }
     }
-    sanitize_anthropic_thinking_blocks(&mut body);
+    normalize_anthropic_request_body(&mut body, target);
     body
 }
 
@@ -1167,9 +1886,27 @@ fn responses_media_part(img: &ImageInput) -> Value {
     }
 }
 
+fn flush_pending_openai_tool_images(out: &mut Vec<Value>, pending: &mut Vec<ImageInput>) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut parts = vec![json!({
+        "type": "text",
+        "text": "Images returned by the tool calls above:",
+    })];
+    for img in pending.drain(..) {
+        parts.push(openai_media_part(&img));
+    }
+    out.push(json!({ "role": "user", "content": parts }));
+}
+
 fn openai_messages(request: &ChatRequest) -> Vec<Value> {
     let mut out = Vec::new();
+    let mut pending_tool_images: Vec<ImageInput> = Vec::new();
     for m in &request.messages {
+        if m.role != Role::Tool {
+            flush_pending_openai_tool_images(&mut out, &mut pending_tool_images);
+        }
         match m.role {
             Role::System => out.push(json!({ "role": "system", "content": m.text })),
             Role::User => out.push(openai_user(m)),
@@ -1181,27 +1918,14 @@ fn openai_messages(request: &ChatRequest) -> Vec<Value> {
                         "tool_call_id": r.tool_call_id,
                         "content": r.text,
                     }));
-                }
-                // OpenAI Chat 的 tool 消息只收文本。截图、读图这类工具的图/PDF 跟在后面一条 user 消息里，
-                // 不然模型根本看不到它刚截的图。
-                let images: Vec<&ImageInput> = m
-                    .tool_results
-                    .iter()
-                    .flat_map(|r| r.images.iter())
-                    .collect();
-                if !images.is_empty() {
-                    let mut parts = vec![json!({
-                        "type": "text",
-                        "text": "Images returned by the tool calls above:",
-                    })];
-                    for img in images {
-                        parts.push(openai_media_part(img));
-                    }
-                    out.push(json!({ "role": "user", "content": parts }));
+                    pending_tool_images.extend(r.images.iter().cloned());
                 }
             }
         }
     }
+    // OpenAI Chat 的 tool 消息必须全部紧挨在发起 tool_calls 的 assistant 消息之后；
+    // 并行工具结果附带的图/PDF 统一收在连续 tool 消息组结束后的 user 消息里，避免隔断后续 tool 消息导致 400。
+    flush_pending_openai_tool_images(&mut out, &mut pending_tool_images);
     out
 }
 
@@ -1288,6 +2012,8 @@ fn openai_tool(tool: &ToolDef) -> Value {
 
 /// Codex 的语法工具（`exec` / `apply_patch`）没有 JSON 参数。发给只懂 function 的上游时
 /// 给一个 `{ input: string }` 的壳，回程再由序列化层拆回 custom_tool_call。
+/// 同时把缺顶层 `type: "object"` 或带顶层 `anyOf`/`oneOf`/`allOf` 的 MCP / Pydantic 工具参数收敛成标准对象结构，
+/// 避免 Anthropic / OpenAI / Gemini 因顶层联合类型直接回 400。
 fn tool_schema(tool: &ToolDef) -> Value {
     if tool.grammar || tool.parameters.is_null() {
         return json!({
@@ -1296,7 +2022,91 @@ fn tool_schema(tool: &ToolDef) -> Value {
             "required": ["input"],
         });
     }
-    tool.parameters.clone()
+    normalize_object_schema(&tool.parameters)
+}
+
+fn normalize_object_schema(raw: &Value) -> Value {
+    let Some(orig) = raw.as_object() else {
+        return json!({ "type": "object", "properties": {} });
+    };
+    let mut map = orig.clone();
+    for combinator in ["anyOf", "oneOf", "allOf"] {
+        let Some(variants) = map.remove(combinator).and_then(|v| match v {
+            Value::Array(a) => Some(a),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let mut merged_props = map
+            .remove("properties")
+            .and_then(|v| match v {
+                Value::Object(m) => Some(m),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let mut common_req: Option<Vec<String>> = None;
+        for var in &variants {
+            let Some(vo) = var.as_object() else { continue };
+            if let Some(vp) = vo.get("properties").and_then(Value::as_object) {
+                for (k, v) in vp {
+                    merged_props.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+            let vreq: Vec<String> = vo
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if combinator == "allOf" {
+                let acc = common_req.get_or_insert_with(Vec::new);
+                for r in vreq {
+                    if !acc.contains(&r) {
+                        acc.push(r);
+                    }
+                }
+            } else {
+                match &mut common_req {
+                    None => common_req = Some(vreq),
+                    Some(acc) => acc.retain(|k| vreq.contains(k)),
+                }
+            }
+        }
+        map.insert("properties".into(), Value::Object(merged_props));
+        if let Some(reqs) = common_req.filter(|r| !r.is_empty()) {
+            let mut existing: Vec<String> = map
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for r in reqs {
+                if !existing.contains(&r) {
+                    existing.push(r);
+                }
+            }
+            map.insert(
+                "required".into(),
+                Value::Array(existing.into_iter().map(Value::String).collect()),
+            );
+        }
+    }
+    if !map.contains_key("type") {
+        map.insert("type".into(), json!("object"));
+    }
+    if map.get("type").and_then(Value::as_str) == Some("object") && !map.contains_key("properties")
+    {
+        map.insert("properties".into(), json!({}));
+    }
+    Value::Object(map)
 }
 
 fn openai_tool_choice(choice: &ToolChoice) -> Value {
@@ -1323,13 +2133,13 @@ fn content_to_blocks(content: Value) -> Vec<Value> {
 }
 
 fn push_anthropic_message(messages: &mut Vec<Value>, msg: Value) {
-    let is_user = msg.get("role").and_then(Value::as_str) == Some("user");
-    let prev_is_user = messages
+    let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+    let prev_role = messages
         .last()
         .and_then(|p| p.get("role"))
         .and_then(Value::as_str)
-        == Some("user");
-    if is_user && prev_is_user {
+        .unwrap_or("");
+    if role == "user" && prev_role == "user" {
         let prev = messages.pop().expect("prev user");
         let mut combined = content_to_blocks(prev.get("content").cloned().unwrap_or(Value::Null));
         combined.extend(content_to_blocks(
@@ -1349,6 +2159,28 @@ fn push_anthropic_message(messages: &mut Vec<Value>, msg: Value) {
             tool_results.push(json!({ "type": "text", "text": " " }));
         }
         messages.push(json!({ "role": "user", "content": tool_results }));
+    } else if role == "assistant" && prev_role == "assistant" {
+        let prev = messages.pop().expect("prev assistant");
+        let mut combined = content_to_blocks(prev.get("content").cloned().unwrap_or(Value::Null));
+        combined.extend(content_to_blocks(
+            msg.get("content").cloned().unwrap_or(Value::Null),
+        ));
+        let mut thoughts = Vec::new();
+        let mut texts = Vec::new();
+        let mut tools = Vec::new();
+        for b in combined {
+            match b.get("type").and_then(Value::as_str) {
+                Some("thinking" | "redacted_thinking") => thoughts.push(b),
+                Some("tool_use") => tools.push(b),
+                _ => texts.push(b),
+            }
+        }
+        thoughts.extend(texts);
+        thoughts.extend(tools);
+        if thoughts.is_empty() {
+            thoughts.push(json!({ "type": "text", "text": " " }));
+        }
+        messages.push(json!({ "role": "assistant", "content": thoughts }));
     } else {
         messages.push(msg);
     }
@@ -1554,6 +2386,8 @@ struct Acc {
     /// Responses 并行工具调用：按 `output_index` 与 `item_id` 精确对位，防止参数串台。
     resp_tool_by_output_index: HashMap<u64, usize>,
     resp_tool_by_item_id: HashMap<String, usize>,
+    /// 行内 DSML / XML 工具调用流式过滤器（开启了工具声明时启用）。
+    dsml_filter: Option<crate::dsml::DsmlStreamFilter>,
     /// 流里报的错（HTTP 200 之后才出的那种）。
     error: Option<(UpstreamKind, u16, String)>,
 }
@@ -1575,6 +2409,7 @@ impl Acc {
             tool_index: None,
             resp_tool_by_output_index: HashMap::new(),
             resp_tool_by_item_id: HashMap::new(),
+            dsml_filter: None,
             error: None,
         }
     }
@@ -1596,9 +2431,56 @@ impl Acc {
         if s.is_empty() {
             return;
         }
+        if let Some(ref mut filter) = self.dsml_filter {
+            let (visible, calls) = filter.push(s);
+            if !visible.is_empty() {
+                self.mark();
+                self.text.push_str(&visible);
+                on_delta(Delta::Text(visible));
+            }
+            self.emit_dsml_calls(calls, on_delta);
+            return;
+        }
         self.mark();
         self.text.push_str(s);
         on_delta(Delta::Text(s.to_string()));
+    }
+
+    fn flush_dsml(&mut self, on_delta: &mut dyn FnMut(Delta)) {
+        let Some(mut filter) = self.dsml_filter.take() else {
+            return;
+        };
+        let (tail_text, calls) = filter.finish();
+        if !tail_text.is_empty() {
+            self.mark();
+            self.text.push_str(&tail_text);
+            on_delta(Delta::Text(tail_text));
+        }
+        self.emit_dsml_calls(calls, on_delta);
+    }
+
+    fn emit_dsml_calls(&mut self, calls: Vec<ToolCall>, on_delta: &mut dyn FnMut(Delta)) {
+        if calls.is_empty() {
+            return;
+        }
+        for call in calls {
+            self.mark();
+            let block_index = self.tools.len();
+            self.tools.push(ToolAcc {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+            });
+            on_delta(Delta::ToolStart {
+                block_index,
+                id: call.id,
+                name: call.name,
+            });
+            on_delta(Delta::ToolArguments {
+                block_index,
+                fragment: call.arguments,
+            });
+        }
     }
 
     fn push_thinking(&mut self, s: &str, on_delta: &mut dyn FnMut(Delta)) {
@@ -1635,7 +2517,16 @@ impl Acc {
             Some("api_error") => Some((UpstreamKind::Upstream, 500)),
             _ => None,
         };
+        let coded = extract_error_code(v).and_then(|code| match code {
+            1000..=1005 | 401 => Some((UpstreamKind::Auth, 401)),
+            1113 | 402 => Some((UpstreamKind::Quota, 402)),
+            1302..=1310 | 429 => Some((UpstreamKind::RateLimit, 429)),
+            403 => Some((classify(403, &message), 403)),
+            404 => Some((UpstreamKind::ModelUnsupported, 404)),
+            _ => None,
+        });
         let (kind, status) = typed
+            .or(coded)
             .or_else(|| {
                 message
                     .to_lowercase()
@@ -1687,6 +2578,34 @@ impl Acc {
     }
 }
 
+fn extract_error_code(v: &Value) -> Option<i64> {
+    v.get("code")
+        .or_else(|| v.pointer("/error/code"))
+        .and_then(|c| {
+            c.as_i64()
+                .or_else(|| c.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        })
+}
+
+/// 识别智谱或中转站在 HTTP 200 里包回来的错误 JSON（如 `{"success":false,"code":1302,"msg":"..."}`）。
+fn is_wrapped_error_json(v: &Value) -> bool {
+    if v.get("success") == Some(&Value::Bool(false)) {
+        return true;
+    }
+    let has_normal_payload = v.get("choices").is_some()
+        || v.get("candidates").is_some()
+        || v.get("content").is_some()
+        || v.get("output").is_some()
+        || v.get("delta").is_some()
+        || v.get("type").is_some()
+        || v.get("id").is_some()
+        || v.get("usage").is_some()
+        || v.get("usageMetadata").is_some();
+    !has_normal_payload
+        && extract_error_code(v).is_some_and(|code| code != 0 && code != 200)
+        && (v.get("msg").is_some() || v.get("message").is_some())
+}
+
 fn apply_piece(
     format: ApiFormat,
     event: &str,
@@ -1694,10 +2613,121 @@ fn apply_piece(
     acc: &mut Acc,
     on_delta: &mut dyn FnMut(Delta),
 ) {
+    if is_wrapped_error_json(v) {
+        acc.fail(v);
+        return;
+    }
     match format {
         ApiFormat::OpenaiChat => apply_chat(v, acc, on_delta),
         ApiFormat::Anthropic => apply_anthropic(event, v, acc, on_delta),
         ApiFormat::OpenaiResponses => apply_responses(event, v, acc, on_delta),
+        ApiFormat::Gemini => apply_gemini(v, acc, on_delta),
+    }
+}
+
+fn apply_gemini(v: &Value, acc: &mut Acc, on_delta: &mut dyn FnMut(Delta)) {
+    if v.get("error").is_some_and(|e| !e.is_null()) {
+        acc.fail(v);
+        return;
+    }
+    if let Some(u) = v
+        .get("usageMetadata")
+        .or_else(|| v.get("usage_metadata"))
+        .and_then(Value::as_object)
+    {
+        let u32_of = |a: &str, b: &str| {
+            u.get(a)
+                .or_else(|| u.get(b))
+                .and_then(Value::as_u64)
+                .map(|n| n.min(u32::MAX as u64) as u32)
+        };
+        if let Some(inp) = u32_of("promptTokenCount", "prompt_token_count") {
+            acc.usage.input_tokens = inp;
+            acc.usage.input_basis = InputBasis::IncludesCache;
+            acc.usage_measured = true;
+        }
+        if let Some(out) = u32_of("candidatesTokenCount", "candidates_token_count") {
+            acc.usage.output_tokens = out;
+            acc.usage_measured = true;
+        }
+        if let Some(cached) = u32_of("cachedContentTokenCount", "cached_content_token_count") {
+            acc.usage.cache_read_tokens = cached;
+        }
+        if let Some(thoughts) = u32_of("thoughtsTokenCount", "thoughts_token_count") {
+            acc.usage.reasoning_tokens = thoughts;
+        }
+    }
+
+    let Some(cand) = v.pointer("/candidates/0") else {
+        return;
+    };
+    if let Some(reason) = cand
+        .get("finishReason")
+        .or_else(|| cand.get("finish_reason"))
+        .and_then(Value::as_str)
+    {
+        acc.finish = match reason {
+            "MAX_TOKENS" => FinishReason::Length,
+            "SAFETY" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "RECITATION" => {
+                FinishReason::ContentFilter
+            }
+            _ => FinishReason::Stop,
+        };
+    }
+    let Some(parts) = cand.pointer("/content/parts").and_then(Value::as_array) else {
+        return;
+    };
+    for part in parts {
+        let Some(po) = part.as_object() else { continue };
+        if po.get("thought").and_then(Value::as_bool) == Some(true) {
+            if let Some(t) = po.get("text").and_then(Value::as_str) {
+                acc.push_thinking(t, on_delta);
+            }
+            if let Some(sig) = po
+                .get("thoughtSignature")
+                .or_else(|| po.get("thought_signature"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                acc.thinking_signature = Some(sig.to_string());
+                on_delta(Delta::ThinkingSignature(sig.to_string()));
+            }
+            continue;
+        }
+        if let Some(fc) = po
+            .get("functionCall")
+            .or_else(|| po.get("function_call"))
+            .and_then(Value::as_object)
+        {
+            let name = fc
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !name.is_empty() {
+                let idx = acc.tools.len();
+                let id = fc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| crate::inbound::random_id("call"));
+                let args = fc
+                    .get("args")
+                    .map(Value::to_string)
+                    .unwrap_or_else(|| "{}".to_string());
+                let slot = acc.tool_slot(idx);
+                slot.id = id;
+                slot.name = name;
+                slot.arguments = args;
+            }
+            continue;
+        }
+        if let Some(t) = po.get("text").and_then(Value::as_str) {
+            acc.push_text(t, on_delta);
+        }
     }
 }
 
@@ -1712,13 +2742,18 @@ fn apply_chat(v: &Value, acc: &mut Acc, on_delta: &mut dyn FnMut(Delta)) {
     let Some(choice) = v.pointer("/choices/0") else {
         return;
     };
-    if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+    if let Some(reason) = choice
+        .get("finish_reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
         acc.finish = map_finish(reason);
     }
     let delta = choice.get("delta").or_else(|| choice.get("message"));
     let Some(delta) = delta else { return };
-    // DeepSeek 叫 reasoning_content，OpenRouter 叫 reasoning。
-    for key in ["reasoning_content", "reasoning"] {
+    // DeepSeek 叫 reasoning_content，OpenRouter 叫 reasoning，GitHub Copilot Claude 叫 reasoning_text。
+    for key in ["reasoning_content", "reasoning", "reasoning_text"] {
         if let Some(s) = delta.get(key).and_then(Value::as_str) {
             acc.push_thinking(s, on_delta);
         }
@@ -2258,7 +3293,34 @@ fn classify(status: u16, message: &str) -> UpstreamKind {
         // 流里报的错没有状态码：按文字认。
         0 if quota => UpstreamKind::Quota,
         // 过载不在这里：它是上游整体的状态，不怪号（见 `Acc::fail`）。
-        0 if lower.contains("rate") => UpstreamKind::RateLimit,
+        0 if [
+            "rate",
+            "too many requests",
+            "限流",
+            "频率",
+            "速率",
+            "并发",
+            "访问过快",
+        ]
+        .iter()
+        .any(|w| lower.contains(w)) =>
+        {
+            UpstreamKind::RateLimit
+        }
+        0 if [
+            "unauthorized",
+            "invalid api key",
+            "invalid token",
+            "token expired",
+            "token非法",
+            "密钥无效",
+            "鉴权失败",
+        ]
+        .iter()
+        .any(|w| lower.contains(w)) =>
+        {
+            UpstreamKind::Auth
+        }
         0 if model => UpstreamKind::ModelUnsupported,
         _ => UpstreamKind::Upstream,
     }
@@ -2305,6 +3367,258 @@ fn http_err(name: &str, status: u16, body: &str) -> UpstreamError {
         format!("供应商「{name}」回了 {status}：{detail}")
     };
     UpstreamError::new(kind, status, message)
+}
+
+fn measure_b64_image(b64: &str) -> Option<(u32, u32)> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .ok()
+        .and_then(|b| crate::images::measure(&b))
+}
+
+fn split_data_url(raw: &str) -> (String, String) {
+    let s = raw.trim();
+    if let Some((head, b64)) = s.split_once(";base64,") {
+        let mime = head.strip_prefix("data:").unwrap_or("image/png").trim();
+        return (
+            if mime.is_empty() {
+                "image/png".into()
+            } else {
+                mime.into()
+            },
+            b64.trim().into(),
+        );
+    }
+    ("image/png".into(), s.into())
+}
+
+/// 通过 API Key 供应商生成图片（支持 OpenAI `/images/generations` 与 Google Gemini `:generateContent`）。
+pub async fn generate_image(
+    target: &Target,
+    request: &crate::images::ImageRequest,
+) -> Result<crate::images::GeneratedImage, UpstreamError> {
+    match target.format {
+        ApiFormat::Anthropic => Err(UpstreamError::new(
+            UpstreamKind::ModelUnsupported,
+            400,
+            format!(
+                "供应商「{}」是 Anthropic 格式，不支持直接出图；请改用 OpenAI 或 Gemini 格式的供应商",
+                target.name
+            ),
+        )),
+        ApiFormat::Gemini => {
+            let url = key_providers::gemini_model_endpoint(
+                &target.base_url,
+                &target.upstream_model,
+                false,
+            );
+            let mut parts = Vec::new();
+            if !request.prompt.trim().is_empty() {
+                parts.push(json!({ "text": request.prompt }));
+            }
+            for r in &request.references {
+                let (mime, data) = split_data_url(r);
+                if !data.is_empty() {
+                    parts.push(json!({
+                        "inlineData": { "mimeType": mime, "data": data }
+                    }));
+                }
+            }
+            let body = json!({
+                "contents": [{ "role": "user", "parts": parts }],
+                "generationConfig": {
+                    "responseModalities": ["TEXT", "IMAGE"]
+                }
+            });
+            let resp = send(target, &url, &body, &[], &target.extra_headers).await?;
+            let text = read_body(target, resp).await?;
+            let v: Value = serde_json::from_str(&text).map_err(|_| {
+                UpstreamError::new(
+                    UpstreamKind::Upstream,
+                    502,
+                    format!("供应商「{}」出图回的不是 JSON：{}", target.name, snippet(&text)),
+                )
+            })?;
+            if v.get("error").is_some_and(|e| !e.is_null()) || is_wrapped_error_json(&v) {
+                let mut acc = Acc::new(Instant::now());
+                acc.fail(&v);
+                if let Some((kind, status, msg)) = acc.error {
+                    return Err(UpstreamError::new(kind, status, msg));
+                }
+            }
+            let cand_parts = v
+                .pointer("/candidates/0/content/parts")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    UpstreamError::new(
+                        UpstreamKind::Upstream,
+                        502,
+                        format!("供应商「{}」没有返回图片数据：{}", target.name, snippet(&text)),
+                    )
+                })?;
+            let mut b64 = String::new();
+            let mut mime = String::from("image/png");
+            let mut revised = String::new();
+            for p in cand_parts {
+                if let Some(inline) = p
+                    .get("inlineData")
+                    .or_else(|| p.get("inline_data"))
+                    .and_then(Value::as_object)
+                {
+                    if let Some(d) = inline.get("data").and_then(Value::as_str) {
+                        if !d.trim().is_empty() {
+                            b64 = d.trim().to_string();
+                            if let Some(m) = inline
+                                .get("mimeType")
+                                .or_else(|| inline.get("mime_type"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                mime = m.trim().to_string();
+                            }
+                        }
+                    }
+                } else if let Some(t) = p.get("text").and_then(Value::as_str) {
+                    if !t.trim().is_empty() {
+                        if !revised.is_empty() {
+                            revised.push('\n');
+                        }
+                        revised.push_str(t.trim());
+                    }
+                }
+            }
+            if b64.is_empty() {
+                return Err(UpstreamError::new(
+                    UpstreamKind::Upstream,
+                    502,
+                    format!("供应商「{}」未在响应中附带图片：{}", target.name, snippet(&text)),
+                ));
+            }
+            let size = measure_b64_image(&b64);
+            Ok(crate::images::GeneratedImage {
+                b64,
+                mime,
+                size,
+                revised_prompt: (!revised.is_empty()).then_some(revised),
+            })
+        }
+        ApiFormat::OpenaiChat | ApiFormat::OpenaiResponses => {
+            let models_ep = key_providers::endpoint(&target.base_url, target.format, Endpoint::Models);
+            let base = models_ep.strip_suffix("/models").unwrap_or(&models_ep);
+            let url = format!("{base}/images/generations");
+            let lower_model = target.upstream_model.to_ascii_lowercase();
+            let mut body = serde_json::Map::new();
+            body.insert("model".into(), json!(target.upstream_model));
+            body.insert("prompt".into(), json!(request.prompt));
+            body.insert("n".into(), json!(1));
+            if lower_model.starts_with("dall-e") {
+                body.insert("response_format".into(), json!("b64_json"));
+            }
+            if let Some(sz) = &request.size {
+                body.insert("size".into(), json!(sz));
+            }
+            if let Some(q) = &request.quality {
+                body.insert("quality".into(), json!(q));
+            }
+            if let Some(bg) = &request.background {
+                body.insert("background".into(), json!(bg));
+            }
+            if let Some(fmt) = &request.output_format {
+                body.insert("output_format".into(), json!(fmt));
+            }
+            let body_val = Value::Object(body);
+            let resp = send(target, &url, &body_val, &[], &target.extra_headers).await?;
+            let text = read_body(target, resp).await?;
+            let v: Value = serde_json::from_str(&text).map_err(|_| {
+                UpstreamError::new(
+                    UpstreamKind::Upstream,
+                    502,
+                    format!("供应商「{}」出图回的不是 JSON：{}", target.name, snippet(&text)),
+                )
+            })?;
+            if v.get("error").is_some_and(|e| !e.is_null()) || is_wrapped_error_json(&v) {
+                let mut acc = Acc::new(Instant::now());
+                acc.fail(&v);
+                if let Some((kind, status, msg)) = acc.error {
+                    return Err(UpstreamError::new(kind, status, msg));
+                }
+            }
+            let item = v
+                .pointer("/data/0")
+                .or_else(|| v.pointer("/images/0"))
+                .ok_or_else(|| {
+                    UpstreamError::new(
+                        UpstreamKind::Upstream,
+                        502,
+                        format!("供应商「{}」出图响应里没有 data[0]：{}", target.name, snippet(&text)),
+                    )
+                })?;
+            let revised_prompt = item
+                .get("revised_prompt")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let fmt_mime = match request.output_format.as_deref() {
+                Some("jpeg" | "jpg") => "image/jpeg",
+                Some("webp") => "image/webp",
+                _ => "image/png",
+            };
+            if let Some(b64_raw) = item
+                .get("b64_json")
+                .or_else(|| item.get("base64"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                let (detected_mime, b64) = if b64_raw.starts_with("data:") {
+                    split_data_url(b64_raw)
+                } else {
+                    (fmt_mime.to_string(), b64_raw.trim().to_string())
+                };
+                let size = measure_b64_image(&b64);
+                return Ok(crate::images::GeneratedImage {
+                    b64,
+                    mime: detected_mime,
+                    size,
+                    revised_prompt,
+                });
+            }
+            if let Some(remote_url) = item
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let fetched = ImageInput {
+                    data: remote_url.to_string(),
+                    mime_type: fmt_mime.to_string(),
+                }
+                .fetch_remote_as_base64()
+                .await
+                .ok_or_else(|| {
+                    UpstreamError::new(
+                        UpstreamKind::Upstream,
+                        502,
+                        format!("供应商「{}」返回的图片链接无法拉取", target.name),
+                    )
+                })?;
+                let size = measure_b64_image(&fetched.data);
+                let fetched_mime = fetched.effective_image_mime().to_string();
+                return Ok(crate::images::GeneratedImage {
+                    b64: fetched.data,
+                    mime: fetched_mime,
+                    size,
+                    revised_prompt,
+                });
+            }
+            Err(UpstreamError::new(
+                UpstreamKind::Upstream,
+                502,
+                format!("供应商「{}」未返回 b64_json 或 url：{}", target.name, snippet(&text)),
+            ))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2941,5 +4255,480 @@ mod tests {
         assert_eq!(done.tool_calls[0].arguments, "{\"p\":\"a\"}");
         assert_eq!(done.tool_calls[1].id, "call_b");
         assert_eq!(done.tool_calls[1].arguments, "{\"p\":\"b\"}");
+    }
+
+    #[test]
+    fn extract_anthropic_ratelimit_headers_whitelists_non_empty_ratelimit_headers() {
+        let extracted = extract_anthropic_ratelimit_headers([
+            ("Anthropic-Ratelimit-Unified-Status", "rejected"),
+            ("anthropic-ratelimit-unified-5h-utilization", " 1.0 "),
+            ("ANTHROPIC-RATELIMIT-UNIFIED-5H-RESET", "1893456000"),
+            ("anthropic-ratelimit-empty", "   "),
+            ("anthropic-ratelimit-", "bogus"),
+            ("retry-after", "45"),
+            ("set-cookie", "session=secret"),
+            ("x-request-id", "req_secret"),
+            ("content-type", "application/json"),
+        ]);
+        assert_eq!(
+            extracted,
+            vec![
+                (
+                    "anthropic-ratelimit-unified-status".to_string(),
+                    "rejected".to_string()
+                ),
+                (
+                    "anthropic-ratelimit-unified-5h-utilization".to_string(),
+                    "1.0".to_string()
+                ),
+                (
+                    "anthropic-ratelimit-unified-5h-reset".to_string(),
+                    "1893456000".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_send_only_attaches_anthropic_ratelimit_headers_on_anthropic_429() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use axum::Router;
+
+        let app = Router::new()
+            .route(
+                "/v1/messages",
+                post(|| async {
+                    let mut res = (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [("content-type", "application/json")],
+                        r#"{"type":"error","error":{"type":"rate_limit_error","message":"limit"}}"#,
+                    )
+                        .into_response();
+                    let h = res.headers_mut();
+                    h.insert("retry-after", "30".parse().unwrap());
+                    h.insert(
+                        "anthropic-ratelimit-unified-status",
+                        "rejected".parse().unwrap(),
+                    );
+                    h.insert(
+                        "anthropic-ratelimit-unified-5h-utilization",
+                        "1.0".parse().unwrap(),
+                    );
+                    h.insert(
+                        "anthropic-ratelimit-unified-5h-reset",
+                        "1893456000".parse().unwrap(),
+                    );
+                    h.insert("set-cookie", "sid=secret".parse().unwrap());
+                    h.insert("x-request-id", "req_123".parse().unwrap());
+                    res
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|| async {
+                    let mut res = (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [("content-type", "application/json")],
+                        r#"{"error":{"message":"limit"}}"#,
+                    )
+                        .into_response();
+                    res.headers_mut().insert(
+                        "anthropic-ratelimit-unified-status",
+                        "rejected".parse().unwrap(),
+                    );
+                    res
+                }),
+            )
+            .route(
+                "/non429/v1/messages",
+                post(|| async {
+                    let mut res = (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [("content-type", "application/json")],
+                        r#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#,
+                    )
+                        .into_response();
+                    res.headers_mut().insert(
+                        "anthropic-ratelimit-unified-status",
+                        "rejected".parse().unwrap(),
+                    );
+                    res
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = format!("http://{addr}");
+
+        // 1. Anthropic 429：仅提取 anthropic-ratelimit-*
+        let anth_target = target(ApiFormat::Anthropic, &base);
+        let err = send(
+            &anth_target,
+            &format!("{base}/v1/messages"),
+            &json!({"model":"m","messages":[]}),
+            &[],
+            &[],
+        )
+        .await
+        .err()
+        .expect("429 应返回错误");
+        assert_eq!(err.status, 429);
+        assert!(
+            err.retry_after_explicit,
+            "上游亲口给的 retry-after 得按显式记，否则长窗口会被 `early_http_status` 吞进流里"
+        );
+        assert_eq!(
+            err.passthrough_headers,
+            vec![
+                (
+                    "anthropic-ratelimit-unified-status".to_string(),
+                    "rejected".to_string()
+                ),
+                (
+                    "anthropic-ratelimit-unified-5h-utilization".to_string(),
+                    "1.0".to_string()
+                ),
+                (
+                    "anthropic-ratelimit-unified-5h-reset".to_string(),
+                    "1893456000".to_string()
+                ),
+            ]
+        );
+
+        // 2. OpenAI Chat 429：非 Anthropic 格式不提取
+        let oai_target = target(ApiFormat::OpenaiChat, &base);
+        let err_oai = send(
+            &oai_target,
+            &format!("{base}/v1/chat/completions"),
+            &json!({"model":"m","messages":[]}),
+            &[],
+            &[],
+        )
+        .await
+        .err()
+        .expect("429 应返回错误");
+        assert!(err_oai.passthrough_headers.is_empty());
+
+        // 3. Anthropic 503：非 429 不提取
+        let err_503 = send(
+            &anth_target,
+            &format!("{base}/non429/v1/messages"),
+            &json!({"model":"m","messages":[]}),
+            &[],
+            &[],
+        )
+        .await
+        .err()
+        .expect("503 应返回错误");
+        assert_eq!(err_503.status, 503);
+        assert!(err_503.passthrough_headers.is_empty());
+    }
+
+    #[test]
+    fn tool_schema_normalizes_union_combinators_and_gemini_defs_refs() {
+        let union_tool = ToolDef {
+            name: "search".into(),
+            description: "search docs".into(),
+            parameters: json!({
+                "anyOf": [
+                    {
+                        "type": "object",
+                        "properties": { "query": { "type": "string" }, "limit": { "type": "integer" } },
+                        "required": ["query", "limit"]
+                    },
+                    {
+                        "type": "object",
+                        "properties": { "query": { "type": "string" }, "tag": { "type": "string" } },
+                        "required": ["query"]
+                    }
+                ]
+            }),
+            grammar: false,
+            namespace: None,
+        };
+        let norm = tool_schema(&union_tool);
+        assert_eq!(norm["type"], "object");
+        assert!(norm.get("anyOf").is_none());
+        assert!(norm["properties"]["query"].is_object());
+        assert!(norm["properties"]["limit"].is_object());
+        assert!(norm["properties"]["tag"].is_object());
+        assert_eq!(norm["required"], json!(["query"]));
+
+        let pydantic_schema = json!({
+            "$defs": {
+                "Filter": {
+                    "type": "object",
+                    "properties": { "lang": { "type": "string" } },
+                    "additionalProperties": false
+                }
+            },
+            "type": "object",
+            "properties": {
+                "filter": { "$ref": "#/$defs/Filter" }
+            },
+            "additionalProperties": false
+        });
+        let gem = clean_gemini_schema(&pydantic_schema);
+        assert!(gem.get("$defs").is_none());
+        assert!(gem.get("additionalProperties").is_none());
+        assert_eq!(gem["properties"]["filter"]["type"], "object");
+        assert_eq!(
+            gem["properties"]["filter"]["properties"]["lang"]["type"],
+            "string"
+        );
+    }
+
+    #[test]
+    fn zhipu_http_200_wrapped_error_triggers_rate_limit_and_auth_failover() {
+        let mut acc = Acc::new(Instant::now());
+        apply_piece(
+            ApiFormat::OpenaiChat,
+            "",
+            &json!({
+                "success": false,
+                "code": 1302,
+                "msg": "您的账户已达到速率限制，请您控制请求频率"
+            }),
+            &mut acc,
+            &mut |_| {},
+        );
+        let (kind, status, msg) = acc.error.expect("应识别为错误");
+        assert_eq!(kind, UpstreamKind::RateLimit);
+        assert_eq!(status, 429);
+        assert!(msg.contains("速率限制"));
+
+        let mut acc_auth = Acc::new(Instant::now());
+        apply_piece(
+            ApiFormat::Anthropic,
+            "",
+            &json!({
+                "success": false,
+                "code": 1002,
+                "msg": "Authorization Token非法"
+            }),
+            &mut acc_auth,
+            &mut |_| {},
+        );
+        let (kind2, status2, _) = acc_auth.error.expect("应识别为鉴权错误");
+        assert_eq!(kind2, UpstreamKind::Auth);
+        assert_eq!(status2, 401);
+    }
+
+    #[test]
+    fn domestic_openai_compat_adapts_developer_role_and_backfills_reasoning_content() {
+        let mut body = json!({
+            "model": "deepseek-v4-pro",
+            "messages": [
+                { "role": "developer", "content": "Follow repo rules." },
+                { "role": "user", "content": "check Cargo.toml" },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": { "name": "Read", "arguments": "{\"path\":\"Cargo.toml\"}" }
+                    }]
+                },
+                { "role": "tool", "tool_call_id": "call_1", "content": "[workspace]" }
+            ]
+        });
+        assert!(!is_official_openai_host("https://copilot.tencent.com/v2"));
+        assert!(is_official_openai_host("https://api.openai.com/v1"));
+        adapt_openai_developer_roles(&mut body);
+        ensure_openai_assistant_reasoning_content(&mut body, "deepseek-v4-pro");
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(
+            body["messages"][2]["reasoning_content"], "",
+            "DeepSeek V4 多轮工具调用历史 assistant 缺省必须补空串 reasoning_content"
+        );
+    }
+
+    #[test]
+    fn acc_extracts_dsml_tool_calls_from_streaming_content_when_tools_present() {
+        let mut acc = Acc::new(Instant::now());
+        acc.dsml_filter = Some(crate::dsml::DsmlStreamFilter::new(vec![ToolDef {
+            name: "Bash".into(),
+            description: "run cmd".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "command": { "type": "string" } }
+            }),
+            grammar: false,
+            namespace: None,
+        }]));
+        let mut deltas = Vec::new();
+        apply_piece(
+            ApiFormat::OpenaiChat,
+            "",
+            &json!({ "choices": [{ "delta": { "content": "正在检查：\n<｜DSML｜" } }] }),
+            &mut acc,
+            &mut |d| deltas.push(d),
+        );
+        apply_piece(
+            ApiFormat::OpenaiChat,
+            "",
+            &json!({
+                "choices": [{
+                    "delta": {
+                        "content": "function_calls><｜DSML｜invoke name=\"Bash\"><｜DSML｜parameter name=\"command\">ls</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>"
+                    }
+                }]
+            }),
+            &mut acc,
+            &mut |d| deltas.push(d),
+        );
+        acc.flush_dsml(&mut |d| deltas.push(d));
+        let done = acc.finish(&target(
+            ApiFormat::OpenaiChat,
+            "https://copilot.tencent.com",
+        ));
+        assert_eq!(done.text.trim(), "正在检查：");
+        assert_eq!(done.finish_reason, FinishReason::ToolCalls);
+        assert_eq!(done.tool_calls.len(), 1);
+        assert_eq!(done.tool_calls[0].name, "Bash");
+        assert_eq!(done.tool_calls[0].arguments, "{\"command\":\"ls\"}");
+        assert!(deltas
+            .iter()
+            .any(|d| matches!(d, Delta::ToolStart { name, .. } if name == "Bash")));
+    }
+
+    #[test]
+    fn parallel_tool_images_in_openai_chat_stay_after_all_tool_messages() {
+        let img = ImageInput {
+            data: "AAAA".into(),
+            mime_type: "image/png".into(),
+        };
+        let r = ChatRequest {
+            model: "gpt-4o".into(),
+            messages: vec![
+                Message::text(Role::User, "check"),
+                Message {
+                    tool_calls: vec![
+                        ToolCall {
+                            id: "c1".into(),
+                            name: "shot".into(),
+                            arguments: "{}".into(),
+                        },
+                        ToolCall {
+                            id: "c2".into(),
+                            name: "ls".into(),
+                            arguments: "{}".into(),
+                        },
+                    ],
+                    ..Message::text(Role::Assistant, "")
+                },
+                Message {
+                    tool_results: vec![ToolResult {
+                        tool_call_id: "c1".into(),
+                        tool_name: "shot".into(),
+                        text: "img1".into(),
+                        is_error: false,
+                        images: vec![img],
+                    }],
+                    ..Message::text(Role::Tool, "")
+                },
+                Message {
+                    tool_results: vec![ToolResult {
+                        tool_call_id: "c2".into(),
+                        tool_name: "ls".into(),
+                        text: "file.txt".into(),
+                        is_error: false,
+                        images: Vec::new(),
+                    }],
+                    ..Message::text(Role::Tool, "")
+                },
+            ],
+            ..ChatRequest::default()
+        };
+        let chat = encode(
+            &target(ApiFormat::OpenaiChat, "https://api.openai.com/v1"),
+            &r,
+        );
+        let roles: Vec<&str> = chat["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, vec!["user", "assistant", "tool", "tool", "user"]);
+
+        let gem = encode(
+            &target(
+                ApiFormat::Gemini,
+                "https://generativelanguage.googleapis.com",
+            ),
+            &r,
+        );
+        let gem_roles: Vec<&str> = gem["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            gem_roles,
+            vec!["user", "model", "user"],
+            "Gemini 并行 functionResponse 必须合并在同一轮 user contents 里"
+        );
+        assert_eq!(gem["contents"][2]["parts"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn domestic_anthropic_preserves_unsigned_thinking_and_forced_tool_choice_disables_thinking() {
+        let mut r = req();
+        r.tool_choice = ToolChoice::Required;
+        r.raw_inbound = Some(RawInbound {
+            dialect: Dialect::AnthropicMessages,
+            body: std::sync::Arc::new(json!({
+                "thinking": { "type": "enabled", "budget_tokens": 4096 }
+            })),
+            stream: true,
+            headers: Vec::new(),
+        });
+        let forced = encode(
+            &target(ApiFormat::Anthropic, "https://api.deepseek.com/anthropic"),
+            &r,
+        );
+        assert!(
+            forced.get("thinking").is_none(),
+            "tool_choice=any/tool 时禁止同时开启 thinking"
+        );
+
+        let mut body = json!({
+            "model": "kimi-for-coding",
+            "temperature": 0.2,
+            "top_p": 0.8,
+            "thinking": { "type": "enabled", "budget_tokens": 4096 },
+            "messages": [
+                { "role": "user", "content": "hi" },
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "tool_use", "id": "t1", "name": "read", "input": {} }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "tool_result", "tool_use_id": "t1", "content": "ok" }
+                    ]
+                }
+            ]
+        });
+        let mut kimi = target(ApiFormat::Anthropic, "https://api.kimi.com/coding");
+        kimi.upstream_model = "kimi-for-coding".into();
+        normalize_anthropic_request_body(&mut body, &kimi);
+        assert!(
+            body.get("temperature").is_none() && body.get("top_p").is_none(),
+            "Kimi 锁定采样模型应剔除不兼容的 temperature / top_p"
+        );
+        assert_eq!(
+            body["messages"][1]["content"][0]["type"], "thinking",
+            "国产 Anthropic 兼容端点思考态下历史 tool_use 必须补齐 thinking 块"
+        );
     }
 }

@@ -13,10 +13,15 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
-const TOOLS: [Tool; 6] = [
+const TOOLS: [Tool; 11] = [
     Tool::ClaudeCode,
     Tool::Codex,
+    Tool::GeminiCli,
     Tool::OpenCode,
+    Tool::Zed,
+    Tool::WorkBuddy,
+    Tool::Kimi,
+    Tool::QwenCode,
     Tool::Grok,
     Tool::Pi,
     Tool::Dsh,
@@ -29,7 +34,7 @@ fn layout(state: &ServerState) -> Layout {
 pub fn tool_of(id: &str) -> Result<Tool> {
     Tool::parse(id).ok_or_else(|| {
         AppError::invalid(format!("「{id}」没有可以直接写的配置文件。")).with_hint(
-            "只有 Claude Code、Codex、OpenCode、Grok CLI、Pi、DeepSeek Harness 有配置文件；其余工具照配置抄进设置面板即可。",
+            "支持一键改配置的工具有 Claude Code、Codex、Gemini CLI、OpenCode、Zed、WorkBuddy、Kimi CLI、Qwen Code、Grok CLI、Pi、DeepSeek Harness；其余工具照配置抄进设置面板即可。",
         )
     })
 }
@@ -46,6 +51,7 @@ pub enum PointsTo {
 #[serde(rename_all = "camelCase")]
 pub struct ClientState {
     pub tool: &'static str,
+    pub installed: bool,
     #[serde(flatten)]
     pub inspection: Inspection,
     pub points_to: PointsTo,
@@ -163,7 +169,9 @@ fn inspect_one(
     key: Option<&str>,
     port: u16,
 ) -> Result<ClientState> {
-    let inspection = nexus_connect::inspect(&layout(state), tool)?;
+    let lay = layout(state);
+    let installed = nexus_connect::is_installed(&lay, tool);
+    let inspection = nexus_connect::inspect(&lay, tool)?;
     let settings = state.gateway.settings();
     let points_to = classify_for_gateway(
         inspection.base_url.as_deref(),
@@ -187,9 +195,16 @@ fn inspect_one(
         .is_some_and(|pub_port| url_port == Some(pub_port));
     Ok(ClientState {
         tool: tool.id(),
+        installed,
         points_to,
         scoped: local && is_scoped(&url, tool),
-        key_ok: local.then(|| key.is_some() && inspection.api_key.as_deref() == key),
+        key_ok: local.then(|| {
+            if tool == Tool::Zed {
+                true
+            } else {
+                key.is_some() && inspection.api_key.as_deref() == key
+            }
+        }),
         port_ok: local.then(|| url_port == Some(port) || matches_public_port),
         env: nexus_connect::env_conflicts(tool, &state.home_dir),
         inspection,
@@ -340,11 +355,12 @@ pub async fn test(state: &ServerState, tool: &str, prompt: Option<String>) -> Re
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty())
         .unwrap_or_else(|| "用一句话介绍你自己，并说出你是哪个模型。".into());
-    let root = format!(
-        "{}/client/{}/v1",
+    let client_base = format!(
+        "{}/client/{}",
         running.base_url.trim_end_matches('/'),
         tool.id()
     );
+    let root = format!("{client_base}/v1");
     let requested = match tool {
         Tool::ClaudeCode => sonnet_alias(route.as_ref()),
         _ => route
@@ -353,17 +369,32 @@ pub async fn test(state: &ServerState, tool: &str, prompt: Option<String>) -> Re
             .unwrap_or_default(),
     };
     let (url, body) = match tool {
-        Tool::ClaudeCode => (
+        Tool::ClaudeCode | Tool::Kimi => (
             format!("{root}/messages"),
             json!({ "model": requested, "max_tokens": 256, "messages": [{ "role": "user", "content": prompt }] }),
         ),
-        Tool::OpenCode | Tool::Pi | Tool::Dsh => (
+        Tool::OpenCode | Tool::Pi | Tool::Dsh | Tool::QwenCode | Tool::WorkBuddy => (
             format!("{root}/chat/completions"),
             json!({ "model": requested, "max_tokens": 256, "messages": [{ "role": "user", "content": prompt }] }),
         ),
         Tool::Codex | Tool::Grok => (
             format!("{root}/responses"),
             json!({ "model": requested, "max_output_tokens": 256, "input": prompt, "stream": false }),
+        ),
+        Tool::GeminiCli => (
+            format!("{client_base}/v1beta/models/{requested}:generateContent"),
+            json!({
+                "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
+                "generationConfig": { "maxOutputTokens": 256 }
+            }),
+        ),
+        Tool::Zed => (
+            format!("{client_base}/api/chat"),
+            json!({
+                "model": requested,
+                "stream": false,
+                "messages": [{ "role": "user", "content": prompt }]
+            }),
         ),
     };
     let started = Instant::now();
@@ -376,6 +407,7 @@ pub async fn test(state: &ServerState, tool: &str, prompt: Option<String>) -> Re
         .post(&url)
         .bearer_auth(&key)
         .header("x-api-key", &key)
+        .header("x-goog-api-key", &key)
         .header("anthropic-version", "2023-06-01")
         .json(&body)
         .send()
@@ -431,6 +463,20 @@ fn reply_text(v: &Value) -> String {
             .filter_map(|p| p.get("text").and_then(Value::as_str))
             .collect::<Vec<_>>()
             .join("");
+    }
+    if let Some(parts) = v
+        .pointer("/candidates/0/content/parts")
+        .and_then(Value::as_array)
+    {
+        return parts
+            .iter()
+            .filter(|p| p.get("thought").and_then(Value::as_bool) != Some(true))
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("");
+    }
+    if let Some(s) = v.pointer("/message/content").and_then(Value::as_str) {
+        return s.to_string();
     }
     if let Some(s) = v
         .pointer("/choices/0/message/content")

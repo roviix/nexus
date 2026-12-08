@@ -57,10 +57,10 @@ export function QoderDrawer(base: DeviceDrawerBase) {
       plan={plan}
       planClass={planClass(plan, Boolean(usage))}
       tag={<span className="pill pill-quiet">{region}</span>}
-      health={deviceHealth(a, pct, "需要更新 PAT")}
+      health={deviceHealth(a, pct, "需要重新登录")}
       checked={usageStamp(usage?.checkedAt)}
-      problem={a.status === "active" && !a.hasToken ? "本机的 PAT 不在了" : undefined}
-      reauth={{ label: "更新 PAT", icon: "key" }}
+      problem={a.status === "active" && !a.hasToken ? "本机的登录凭证不在了" : undefined}
+      reauth={{ label: "重新登录", icon: "external" }}
       overview={(ctx) => <UsageSections usage={usage} ctx={ctx} />}
       config={(ctx) => (
         <>
@@ -76,27 +76,25 @@ export function QoderDrawer(base: DeviceDrawerBase) {
           </DrawerSection>
           <DrawerSection title="凭证" aside={stampText(a.lastCheckedAt, "检查过") ?? undefined}>
             <div className="kv">
-              <DrawerRow label="登录方式" value="Personal Access Token" />
-              <DrawerRow label="地区" value={region} />
+              <DrawerRow label="站点" value={region} />
               {a.hasToken ? (
                 <DrawerRow
-                  label="PAT"
+                  label="登录凭证"
                   value={a.keyHint || "在本机"}
                   mono={Boolean(a.keyHint)}
-                  hint="只留了首尾几位，给人认是哪一把"
+                  hint="只留首尾几位用于区分不同账号"
                 />
               ) : (
-                <DrawerRow label="PAT" value="不在了，更新 PAT 才能用" tone="bad" />
+                <DrawerRow label="登录凭证" value="不在了，重新登录才能用" tone="bad" />
               )}
-              <DrawerRow label="access token" value={accessText(a)} faint={!a.accessExpiresAt} />
+              <DrawerRow label="会话状态" value={accessText(a)} faint={!a.accessExpiresAt} />
               {ctx.usable && a.lastError ? <DrawerRow label="上次出错" value={a.lastError} tone="bad" /> : null}
             </div>
           </DrawerSection>
         </>
       )}
-      source="Personal Access Token"
-      // 删的只是 Nexus 里这一份：Qoder 那边的 PAT 不会被吊销，免得以为删了就安全了。
-      deleteWarning="会把这把 Personal Access Token 从 Nexus 删除，不可恢复；它在 Qoder 那边仍然有效，要作废去 Qoder 的集成页。"
+      source="浏览器登录 / 个人令牌"
+      deleteWarning="会把这份登录凭证从 Nexus 删除，不可恢复；若使用的是个人令牌，要彻底作废请前往 Qoder 网页集成页。"
     />
   );
 }

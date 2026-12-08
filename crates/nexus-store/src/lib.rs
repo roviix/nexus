@@ -22,8 +22,11 @@ pub mod settings;
 pub use backup::{BackupFile, Backups, RestoreOutcome};
 pub use db::{sql_error, Db, SqlExt};
 pub use keys::{
-    antigravity_secret, gemini_web_secret, sub_key_secret, AccountSecret, AntigravitySecret,
-    ChatGptSecret, ClaudeSecret, GeminiWebSecret, GrokSecret, KiroSecret, QoderSecret, SecretRef,
-    ZcodeSecret,
+    antigravity_secret, catpaw_secret, copilot_secret, doubao_secret, gemini_web_secret,
+    kimi_work_secret, minimax_secret, quick_secret, stepcode_secret, sub_key_secret, tabbit_secret,
+    trae_secret, workbuddy_secret, AccountSecret, AntigravitySecret, CatpawSecret, ChatGptSecret,
+    ClaudeSecret, CopilotSecret, DoubaoSecret, GeminiWebSecret, GrokSecret, KimiWorkSecret,
+    KiroSecret, MinimaxSecret, QoderSecret, QuickSecret, SecretRef, StepcodeSecret, TabbitSecret,
+    TraeSecret, WorkbuddySecret, ZcodeSecret,
 };
 pub use secrets::{MemorySecrets, SecretStore, SqliteSecrets};

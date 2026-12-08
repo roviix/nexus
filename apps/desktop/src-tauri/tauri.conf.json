@@ -50,9 +50,10 @@
     "copyright": "© 2026 Roviix",
     "category": "DeveloperTool",
     "shortDescription": "本地 AI 网关与多平台账号池",
-    "longDescription": "把 Cursor / ChatGPT / Grok / Kiro 订阅号接成一个本机的 OpenAI / Anthropic 兼容网关，并管理、切换这些账号。",
+    "longDescription": "把 18 个国内外 AI 订阅平台与自定义 API Key 统一为本地标准 OpenAI / Anthropic / Gemini 网关，支持 12 款编程工具（含 Windows WSL）一键接入与去中心化加密共享。",
     "macOS": {
-      "minimumSystemVersion": "10.15"
+      "minimumSystemVersion": "10.15",
+      "hardenedRuntime": true
     },
     "windows": {
       "webviewInstallMode": {

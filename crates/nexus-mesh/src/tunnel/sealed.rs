@@ -220,6 +220,8 @@ pub(crate) async fn serve(
                 let catalog_json = serde_json::json!({
                     "channels": channels,
                     "models": models,
+                    "mesh_protocol": crate::types::CURRENT_MESH_PROTOCOL,
+                    "client_version": env!("CARGO_PKG_VERSION"),
                 })
                 .to_string();
                 let delta = TunnelFrame::Delta {

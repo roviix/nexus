@@ -48,6 +48,7 @@ const FORMAT_NAME: Record<ApiFormat, string> = {
   anthropic: "Anthropic Messages",
   openai_chat: "OpenAI Chat",
   openai_responses: "OpenAI Responses",
+  gemini: "Google Gemini",
 };
 
 const FORMAT_OPTIONS = FORMAT_ORDER.map((f) => ({
@@ -56,10 +57,18 @@ const FORMAT_OPTIONS = FORMAT_ORDER.map((f) => ({
   meta: <span className="cgp-opt-meta">{formatPath(f)}</span>,
 }));
 
-const AUTH_OPTIONS: Array<{ value: AuthField; label: string; meta: ReactNode }> = [
-  { value: "auth_token", label: "Authorization: Bearer", meta: "中转常用" },
-  { value: "api_key", label: "x-api-key", meta: "Anthropic 官方" },
-];
+function authOptionsFor(format: ApiFormat): Array<{ value: AuthField; label: string; meta: ReactNode }> {
+  if (format === "gemini") {
+    return [
+      { value: "api_key", label: "x-goog-api-key", meta: "Google 官方" },
+      { value: "auth_token", label: "Authorization: Bearer", meta: "中转常用" },
+    ];
+  }
+  return [
+    { value: "auth_token", label: "Authorization: Bearer", meta: "中转常用" },
+    { value: "api_key", label: "x-api-key", meta: "Anthropic 官方" },
+  ];
+}
 
 export function KeyProviderModal({
   initial,
@@ -95,6 +104,7 @@ export function KeyProviderModal({
     if (p.id === "custom") return;
     setDraft((d) => {
       const namedByPreset = PRESETS.some((x) => x.id !== "custom" && x.label === d.name.trim());
+      const modelsFromPreset = PRESETS.some((x) => x.models && x.models.join("\n") === d.models.join("\n"));
       return {
         ...d,
         name: !d.name.trim() || namedByPreset ? p.label : d.name,
@@ -102,6 +112,7 @@ export function KeyProviderModal({
         baseUrl: p.baseUrl,
         format: p.format,
         auth: p.auth,
+        models: p.models && (d.models.length === 0 || modelsFromPreset) ? [...p.models] : modelsFromPreset ? [] : d.models,
       };
     });
   }
@@ -209,13 +220,31 @@ export function KeyProviderModal({
               <Select<ApiFormat>
                 value={draft.format}
                 options={FORMAT_OPTIONS}
-                onChange={(format) => patch({ format })}
+                onChange={(format) =>
+                  patch({
+                    format,
+                    auth: format === "gemini" && draft.format !== "gemini" ? "api_key" : draft.auth,
+                  })
+                }
                 label="接口格式"
               />
             </Field>
           </div>
           <Field label="请求地址" id="prov-url">
-            <input id="prov-url" className="input mono" value={draft.baseUrl} onChange={(e) => patch({ baseUrl: e.target.value })} placeholder={draft.format === "anthropic" ? "https://api.example.com/anthropic" : "https://api.example.com/v1"} spellCheck={false} />
+            <input
+              id="prov-url"
+              className="input mono"
+              value={draft.baseUrl}
+              onChange={(e) => patch({ baseUrl: e.target.value })}
+              placeholder={
+                draft.format === "anthropic"
+                  ? "https://api.example.com/anthropic"
+                  : draft.format === "gemini"
+                    ? "https://generativelanguage.googleapis.com"
+                    : "https://api.example.com/v1"
+              }
+              spellCheck={false}
+            />
             <p className="subtitle" style={{ margin: 0, maxWidth: "none" }}>
               {baseUrlHint(draft.format)}
             </p>
@@ -231,16 +260,16 @@ export function KeyProviderModal({
                   autoComplete="off"
                   spellCheck={false}
                   onChange={(e) => patch({ apiKey: e.target.value })}
-                  placeholder={editing ? (initial.keyTail ? `留空不换，现在是 ••••${initial.keyTail}` : "留空不换") : "sk-…"}
+                  placeholder={editing ? (initial.keyTail ? `留空不换，现在是 ••••${initial.keyTail}` : "留空不换") : draft.format === "gemini" ? "AIza…" : "sk-…"}
                 />
                 <button type="button" className="input-eye" onClick={() => setShowKey((v) => !v)} aria-label={showKey ? "隐藏 Key" : "显示 Key"} tabIndex={-1}>
                   <Icon name={showKey ? "eyeOff" : "eye"} size={14} />
                 </button>
               </div>
             </Field>
-            {draft.format === "anthropic" ? (
+            {draft.format === "anthropic" || draft.format === "gemini" ? (
               <Field label="Key 放在">
-                <Select<AuthField> value={draft.auth} options={AUTH_OPTIONS} onChange={(auth) => patch({ auth })} label="Key 放在哪个请求头" />
+                <Select<AuthField> value={draft.auth} options={authOptionsFor(draft.format)} onChange={(auth) => patch({ auth })} label="Key 放在哪个请求头" />
               </Field>
             ) : (
               <Field label="网站" id="prov-site">

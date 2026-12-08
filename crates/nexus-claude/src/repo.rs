@@ -124,10 +124,16 @@ impl ClaudeAccounts {
                 ],
             )
         })?;
-        self.secrets.set(
-            &claude_secret(&id, ClaudeSecret::Access),
-            &Secret::new(saved.access_token),
-        )?;
+        if saved.access_token.trim().is_empty() {
+            let _ = self
+                .secrets
+                .delete(&claude_secret(&id, ClaudeSecret::Access));
+        } else {
+            self.secrets.set(
+                &claude_secret(&id, ClaudeSecret::Access),
+                &Secret::new(saved.access_token),
+            )?;
+        }
         if let Some(refresh) = saved.refresh_token {
             self.secrets.set(
                 &claude_secret(&id, ClaudeSecret::Refresh),

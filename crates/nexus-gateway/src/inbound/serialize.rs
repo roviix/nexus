@@ -71,6 +71,48 @@ fn anthropic_stop_reason(reason: FinishReason, tool_calls: &[ToolCall]) -> &'sta
     }
 }
 
+fn gemini_usage(u: &Usage) -> Value {
+    let prompt = u.total_input();
+    let candidates = u.output_tokens;
+    let thoughts = u.reasoning_tokens;
+    let mut obj = serde_json::Map::new();
+    obj.insert("promptTokenCount".into(), json!(prompt));
+    obj.insert("candidatesTokenCount".into(), json!(candidates));
+    obj.insert(
+        "totalTokenCount".into(),
+        json!(prompt.saturating_add(candidates).saturating_add(thoughts)),
+    );
+    if u.cache_read_tokens > 0 {
+        obj.insert("cachedContentTokenCount".into(), json!(u.cache_read_tokens));
+    }
+    if thoughts > 0 {
+        obj.insert("thoughtsTokenCount".into(), json!(thoughts));
+    }
+    Value::Object(obj)
+}
+
+fn gemini_finish_reason(reason: FinishReason) -> &'static str {
+    match reason {
+        FinishReason::Length => "MAX_TOKENS",
+        FinishReason::ContentFilter => "SAFETY",
+        _ => "STOP",
+    }
+}
+
+fn gemini_status_str(status: u16) -> &'static str {
+    match status {
+        400 => "INVALID_ARGUMENT",
+        401 => "UNAUTHENTICATED",
+        402 | 403 => "PERMISSION_DENIED",
+        404 => "NOT_FOUND",
+        429 => "RESOURCE_EXHAUSTED",
+        503 | 529 => "UNAVAILABLE",
+        504 => "DEADLINE_EXCEEDED",
+        s if s >= 500 => "INTERNAL",
+        _ => "INVALID_ARGUMENT",
+    }
+}
+
 /// Anthropic 的错误类型。客户端按它决定退避（`overloaded_error` / `rate_limit_error`）还是直接报错。
 fn anthropic_error_type(status: u16) -> &'static str {
     match status {
@@ -451,6 +493,7 @@ impl Serializer {
                     ),
                 ]
             }
+            Dialect::GoogleGemini => Vec::new(),
         }
     }
 
@@ -780,6 +823,18 @@ impl Serializer {
                              "content_index": 0, "delta": delta }),
                 ));
             }
+            Dialect::GoogleGemini => {
+                out.push(SseFrame::json(
+                    None,
+                    &json!({
+                        "candidates": [{
+                            "index": 0,
+                            "content": { "role": "model", "parts": [{ "text": delta }] },
+                        }],
+                        "modelVersion": self.model,
+                    }),
+                ));
+            }
         }
         out
     }
@@ -855,11 +910,26 @@ impl Serializer {
                              "summary_index": 0, "delta": delta }),
                 ));
             }
+            Dialect::GoogleGemini => {
+                out.push(SseFrame::json(
+                    None,
+                    &json!({
+                        "candidates": [{
+                            "index": 0,
+                            "content": { "role": "model", "parts": [{ "text": delta, "thought": true }] },
+                        }],
+                        "modelVersion": self.model,
+                    }),
+                ));
+            }
         }
         out
     }
 
     pub fn chat_tool_start(&mut self, block_index: usize, id: String, name: &str) -> Vec<SseFrame> {
+        if self.dialect != Dialect::OpenAiChat {
+            return Vec::new();
+        }
         let Some(name) = self.resolve_tool_name(name) else {
             return Vec::new();
         };
@@ -886,6 +956,9 @@ impl Serializer {
     }
 
     pub fn chat_tool_arguments(&mut self, block_index: usize, fragment: &str) -> Vec<SseFrame> {
+        if self.dialect != Dialect::OpenAiChat {
+            return Vec::new();
+        }
         let Some(tool) = self.chat_tools.get_mut(&block_index) else {
             return Vec::new();
         };
@@ -1011,6 +1084,31 @@ impl Serializer {
                              "response": response }),
                 ));
             }
+            Dialect::GoogleGemini => {
+                let mut parts = Vec::new();
+                for call in &visible_owned {
+                    let mut fc = serde_json::Map::new();
+                    if !call.id.is_empty() {
+                        fc.insert("id".into(), json!(call.id));
+                    }
+                    fc.insert("name".into(), json!(call.name));
+                    fc.insert("args".into(), tool_input_value(&call.arguments));
+                    parts.push(json!({ "functionCall": Value::Object(fc) }));
+                }
+                let model_ver = c.routed_model.as_deref().unwrap_or(&self.model);
+                out.push(SseFrame::json(
+                    None,
+                    &json!({
+                        "candidates": [{
+                            "index": 0,
+                            "content": { "role": "model", "parts": parts },
+                            "finishReason": gemini_finish_reason(c.finish_reason),
+                        }],
+                        "usageMetadata": gemini_usage(&c.usage),
+                        "modelVersion": model_ver,
+                    }),
+                ));
+            }
         }
         out
     }
@@ -1066,6 +1164,12 @@ impl Serializer {
                              "response": { "id": self.response_id, "object": "response",
                                            "status": "failed",
                                            "error": openai_error_body(status, message) } }),
+                ));
+            }
+            Dialect::GoogleGemini => {
+                out.push(SseFrame::json(
+                    None,
+                    &protocol_error(Dialect::GoogleGemini, status, message),
                 ));
             }
         }
@@ -1143,6 +1247,39 @@ impl Serializer {
                 })
             }
             Dialect::OpenAiResponses => self.terminal_response(c).1,
+            Dialect::GoogleGemini => {
+                let mut parts = Vec::new();
+                if !c.thinking.is_empty() {
+                    let mut p = serde_json::Map::new();
+                    p.insert("text".into(), json!(c.thinking));
+                    p.insert("thought".into(), json!(true));
+                    if let Some(sig) = c.thinking_signature.as_deref().filter(|s| !s.is_empty()) {
+                        p.insert("thoughtSignature".into(), json!(sig));
+                    }
+                    parts.push(Value::Object(p));
+                }
+                if !c.text.is_empty() {
+                    parts.push(json!({ "text": c.text }));
+                }
+                for call in &visible_owned {
+                    let mut fc = serde_json::Map::new();
+                    if !call.id.is_empty() {
+                        fc.insert("id".into(), json!(call.id));
+                    }
+                    fc.insert("name".into(), json!(call.name));
+                    fc.insert("args".into(), tool_input_value(&call.arguments));
+                    parts.push(json!({ "functionCall": Value::Object(fc) }));
+                }
+                json!({
+                    "candidates": [{
+                        "index": 0,
+                        "content": { "role": "model", "parts": parts },
+                        "finishReason": gemini_finish_reason(c.finish_reason),
+                    }],
+                    "usageMetadata": gemini_usage(&c.usage),
+                    "modelVersion": c.routed_model.as_deref().unwrap_or(&self.model),
+                })
+            }
         }
     }
 }
@@ -1154,6 +1291,13 @@ pub fn protocol_error(dialect: Dialect, status: u16, message: &str) -> Value {
             "type": anthropic_error_type(status),
             "message": anthropic_message(status, message),
         } }),
+        Dialect::GoogleGemini => json!({
+            "error": {
+                "code": status,
+                "message": message,
+                "status": gemini_status_str(status),
+            }
+        }),
         // Responses 用的也是 OpenAI 那套错误分类——Codex 走的是官方 SDK，认的是这一形状。
         Dialect::OpenAiChat | Dialect::OpenAiResponses => {
             json!({ "error": openai_error_body(status, message) })
@@ -2123,5 +2267,35 @@ mod tests {
             .find(|v| v["delta"]["type"] == "signature_delta")
             .unwrap();
         assert_eq!(sig["delta"]["signature"], "EqQBCkYIBxgCKkDreal");
+    }
+
+    #[test]
+    fn chat_tool_deltas_do_not_leak_raw_openai_chunks_into_non_chat_dialects() {
+        let tools = tools(&["Read"]);
+        for dialect in [
+            Dialect::AnthropicMessages,
+            Dialect::OpenAiResponses,
+            Dialect::GoogleGemini,
+        ] {
+            let mut s = Serializer::new(dialect, "m", &tools);
+            assert!(s.chat_tool_start(0, "call_1".into(), "Read").is_empty());
+            assert!(s.chat_tool_arguments(0, r#"{"path":"a"}"#).is_empty());
+            let done = s.finish(&completion(
+                "",
+                vec![ToolCall {
+                    id: "call_1".into(),
+                    name: "Read".into(),
+                    arguments: r#"{"path":"a"}"#.into(),
+                }],
+                FinishReason::ToolCalls,
+            ));
+            for f in &done {
+                let wire = f.to_wire();
+                assert!(
+                    !wire.contains("chat.completion.chunk"),
+                    "{dialect:?} stream leaked chat.completion.chunk: {wire}"
+                );
+            }
+        }
     }
 }

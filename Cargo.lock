@@ -3084,6 +3084,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-catpaw"
+version = "0.10.2"
+dependencies = [
+ "nexus-core",
+ "nexus-store",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "nexus-chatgpt"
 version = "0.10.2"
 dependencies = [
@@ -3143,6 +3161,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-copilot"
+version = "0.10.2"
+dependencies = [
+ "axum",
+ "nexus-core",
+ "nexus-store",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "nexus-core"
 version = "0.10.2"
 dependencies = [
@@ -3179,10 +3215,15 @@ dependencies = [
 name = "nexus-cursor"
 version = "0.10.2"
 dependencies = [
+ "aes",
+ "base64 0.23.1",
+ "cbc",
  "nexus-core",
+ "pbkdf2",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha1",
  "tempfile",
  "tracing",
 ]
@@ -3195,23 +3236,33 @@ dependencies = [
  "log",
  "nexus-accounts",
  "nexus-antigravity",
+ "nexus-catpaw",
  "nexus-chatgpt",
  "nexus-claude",
  "nexus-connect",
+ "nexus-copilot",
  "nexus-core",
  "nexus-crsr",
  "nexus-cursor",
+ "nexus-doubao",
  "nexus-gateway",
  "nexus-gemini-web",
  "nexus-grok",
  "nexus-grokbot",
+ "nexus-kimi-work",
  "nexus-kiro",
  "nexus-mesh",
+ "nexus-minimax",
  "nexus-playground",
  "nexus-qoder",
+ "nexus-quick",
  "nexus-sand",
+ "nexus-stepcode",
  "nexus-store",
  "nexus-switcher",
+ "nexus-tabbit",
+ "nexus-trae",
+ "nexus-workbuddy",
  "nexus-zcode",
  "reqwest 0.12.28",
  "rfd",
@@ -3230,6 +3281,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-doubao"
+version = "0.10.2"
+dependencies = [
+ "aes",
+ "cbc",
+ "nexus-core",
+ "nexus-store",
+ "pbkdf2",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "nexus-gateway"
 version = "0.10.2"
 dependencies = [
@@ -3243,16 +3316,26 @@ dependencies = [
  "image",
  "nexus-accounts",
  "nexus-antigravity",
+ "nexus-catpaw",
  "nexus-chatgpt",
  "nexus-claude",
+ "nexus-copilot",
  "nexus-core",
  "nexus-cursor",
+ "nexus-doubao",
  "nexus-gemini-web",
  "nexus-grok",
+ "nexus-kimi-work",
  "nexus-kiro",
  "nexus-mesh",
+ "nexus-minimax",
  "nexus-qoder",
+ "nexus-quick",
+ "nexus-stepcode",
  "nexus-store",
+ "nexus-tabbit",
+ "nexus-trae",
+ "nexus-workbuddy",
  "nexus-zcode",
  "prost",
  "prost-types",
@@ -3337,6 +3420,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-kimi-work"
+version = "0.10.2"
+dependencies = [
+ "base64 0.23.1",
+ "nexus-core",
+ "nexus-store",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "nexus-kiro"
 version = "0.10.2"
 dependencies = [
@@ -3388,6 +3490,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-minimax"
+version = "0.10.2"
+dependencies = [
+ "base64 0.23.1",
+ "md-5",
+ "nexus-core",
+ "nexus-store",
+ "rand 0.10.2",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "nexus-playground"
 version = "0.10.2"
 dependencies = [
@@ -3429,6 +3551,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-quick"
+version = "0.10.2"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "nexus-core",
+ "nexus-store",
+ "rand 0.10.2",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "nexus-sand"
 version = "0.10.2"
 dependencies = [
@@ -3455,19 +3598,29 @@ dependencies = [
  "futures-util",
  "nexus-accounts",
  "nexus-antigravity",
+ "nexus-catpaw",
  "nexus-chatgpt",
  "nexus-claude",
  "nexus-connect",
+ "nexus-copilot",
  "nexus-core",
  "nexus-cursor",
+ "nexus-doubao",
  "nexus-gateway",
  "nexus-gemini-web",
  "nexus-grok",
+ "nexus-kimi-work",
  "nexus-kiro",
  "nexus-mesh",
+ "nexus-minimax",
  "nexus-playground",
  "nexus-qoder",
+ "nexus-quick",
+ "nexus-stepcode",
  "nexus-store",
+ "nexus-tabbit",
+ "nexus-trae",
+ "nexus-workbuddy",
  "nexus-zcode",
  "rand 0.10.2",
  "reqwest 0.12.28",
@@ -3478,6 +3631,25 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "nexus-stepcode"
+version = "0.10.2"
+dependencies = [
+ "nexus-core",
+ "nexus-store",
+ "rand 0.10.2",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -3511,9 +3683,75 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-tabbit"
+version = "0.10.2"
+dependencies = [
+ "aes",
+ "axum",
+ "base64 0.23.1",
+ "cbc",
+ "nexus-core",
+ "nexus-store",
+ "pbkdf2",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "nexus-trae"
+version = "0.10.2"
+dependencies = [
+ "aes",
+ "axum",
+ "base64 0.23.1",
+ "cbc",
+ "nexus-core",
+ "nexus-store",
+ "rand 0.10.2",
+ "reqwest 0.12.28",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "nexus-workbuddy"
+version = "0.10.2"
+dependencies = [
+ "nexus-core",
+ "nexus-store",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "nexus-zcode"
 version = "0.10.2"
 dependencies = [
+ "axum",
  "base64 0.23.1",
  "iana-time-zone",
  "libc",

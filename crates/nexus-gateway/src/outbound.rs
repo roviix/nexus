@@ -220,10 +220,28 @@ fn get_or_build(
     built
 }
 
+fn same_host_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.stop();
+        }
+        let Some(first) = attempt.previous().first() else {
+            return attempt.follow();
+        };
+        if attempt.url().host_str() == first.host_str() {
+            attempt.follow()
+        } else {
+            // 阻断跨域名 301/302/307 重定向（如区域端点误跳），严禁把 x-api-key / Cookie 等自定义鉴权头带到异域。
+            attempt.stop()
+        }
+    })
+}
+
 /// 网关主出站客户端（无账号态的供应商或公共探测使用）。
 pub fn http_client() -> reqwest::Client {
     get_or_build(&MAIN_SLOT, |proxy| {
         let b = reqwest::Client::builder()
+            .redirect(same_host_redirect_policy())
             .connect_timeout(Duration::from_secs(15))
             .http2_keep_alive_interval(Duration::from_secs(10))
             .http2_keep_alive_timeout(Duration::from_secs(10))
@@ -247,6 +265,7 @@ pub fn http_client_for_account(scope_key: &str) -> reqwest::Client {
         .expect("scoped h2 pool")
         .get_or_insert(wanted, key, |proxy| {
             let b = reqwest::Client::builder()
+                .redirect(same_host_redirect_policy())
                 .connect_timeout(Duration::from_secs(15))
                 .http2_keep_alive_interval(Duration::from_secs(10))
                 .http2_keep_alive_timeout(Duration::from_secs(10))

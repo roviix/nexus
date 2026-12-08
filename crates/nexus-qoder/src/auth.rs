@@ -5,7 +5,11 @@
 
 use crate::model::QoderBackend;
 use crate::protocol::{self, CLIENT_TYPE, OPENAPI_COSY_VERSION};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use serde::Deserialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
@@ -30,19 +34,332 @@ struct ExchangeBody {
     #[serde(default)]
     expires_at: Option<String>,
     #[serde(default)]
+    expire_time: Option<Value>,
+    #[serde(default)]
     expires_in: Option<i64>,
+    #[serde(default)]
+    user_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct UserInfoBody {
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    email: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    username: Option<String>,
+#[derive(Debug, Clone)]
+pub struct DeviceToken {
+    pub token: String,
+    pub refresh_token: String,
+    pub user_id: String,
+    pub expires_at: String,
+}
+
+pub fn pkce_pair() -> (String, String) {
+    let raw = format!(
+        "{}{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let verifier = URL_SAFE_NO_PAD.encode(&raw.as_bytes()[..64]);
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    (verifier, challenge)
+}
+
+pub async fn poll_device_token(
+    http: &reqwest::Client,
+    backend: QoderBackend,
+    nonce: &str,
+    verifier: &str,
+) -> Result<Option<DeviceToken>, String> {
+    let mut url = reqwest::Url::parse(&protocol::device_token_poll_url(backend))
+        .map_err(|e| format!("轮询地址无效：{e}"))?;
+    url.query_pairs_mut()
+        .append_pair("nonce", nonce)
+        .append_pair("verifier", verifier)
+        .append_pair("challenge_method", "S256");
+
+    let res = http
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .header(reqwest::header::USER_AGENT, UA)
+        .header("Cosy-Version", OPENAPI_COSY_VERSION)
+        .header("Cosy-ClientType", CLIENT_TYPE)
+        .send()
+        .await
+        .map_err(|e| format!("连不上 Qoder：{e}"))?;
+    if !res.status().is_success() {
+        return Ok(None);
+    }
+    let text = res.text().await.unwrap_or_default();
+    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let data = v.get("data").filter(|d| d.is_object()).unwrap_or(&v);
+    let Ok(body) = serde_json::from_value::<ExchangeBody>(data.clone()) else {
+        return Ok(None);
+    };
+    let Some(token) = body.token.filter(|t| !t.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let exp_str = body.expires_at.or_else(|| {
+        body.expire_time.as_ref().and_then(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        })
+    });
+    Ok(Some(DeviceToken {
+        token,
+        refresh_token: body.refresh_token.unwrap_or_default(),
+        user_id: body.user_id.unwrap_or_default(),
+        expires_at: format_expiry(exp_str.as_deref(), body.expires_in),
+    }))
+}
+
+/// 将浏览器授权拿到的 `DeviceToken` 换成聊天用的 `Exchanged` 凭证与持久化续期标识。
+pub async fn finalize_device_token(
+    http: &reqwest::Client,
+    backend: QoderBackend,
+    dt: DeviceToken,
+) -> Result<(Exchanged, String), String> {
+    let (mut exchanged, pat_marker) = if backend == QoderBackend::Qwenwork {
+        let marker = format!("devref:{}", dt.refresh_token);
+        (
+            Exchanged {
+                job_token: dt.token.clone(),
+                job_refresh: dt.refresh_token,
+                expires_at: dt.expires_at,
+                user_id: dt.user_id,
+                email: String::new(),
+                name: String::new(),
+            },
+            marker,
+        )
+    } else {
+        let res = http
+            .post(protocol::me_job_token_url(backend))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {}", dt.token),
+            )
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(reqwest::header::USER_AGENT, UA)
+            .header("Cosy-Version", OPENAPI_COSY_VERSION)
+            .header("Cosy-ClientType", CLIENT_TYPE)
+            .json(&serde_json::json!({ "clientId": protocol::client_id(backend) }))
+            .send()
+            .await
+            .map_err(|e| format!("换取 Qoder 会话令牌失败：{e}"))?;
+        let status = res.status().as_u16();
+        let raw = res.text().await.unwrap_or_default();
+        if (200..300).contains(&status) {
+            let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            let data = v.get("data").filter(|d| d.is_object()).unwrap_or(&v);
+            let body: ExchangeBody = serde_json::from_value(data.clone())
+                .map_err(|e| format!("解析 Qoder 会话令牌失败：{e}"))?;
+            if let Some(jt) = body.token.filter(|s| !s.trim().is_empty()) {
+                let exp_str = body.expires_at.or_else(|| {
+                    body.expire_time.as_ref().and_then(|v| {
+                        v.as_str()
+                            .map(str::to_string)
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    })
+                });
+                (
+                    Exchanged {
+                        job_token: jt,
+                        job_refresh: body.refresh_token.unwrap_or_default(),
+                        expires_at: format_expiry(exp_str.as_deref(), body.expires_in),
+                        user_id: dt.user_id,
+                        email: String::new(),
+                        name: String::new(),
+                    },
+                    format!("jobref:{}", dt.token),
+                )
+            } else if matches!(backend, QoderBackend::Cn | QoderBackend::Team) {
+                let marker = format!("devref:{}", dt.refresh_token);
+                (
+                    Exchanged {
+                        job_token: dt.token.clone(),
+                        job_refresh: dt.refresh_token,
+                        expires_at: dt.expires_at,
+                        user_id: dt.user_id,
+                        email: String::new(),
+                        name: String::new(),
+                    },
+                    marker,
+                )
+            } else {
+                return Err("Qoder 未返回可用的会话令牌。".into());
+            }
+        } else if (400..500).contains(&status)
+            && matches!(backend, QoderBackend::Cn | QoderBackend::Team)
+        {
+            // 国内版 / 团队版回退直接使用 deviceToken 对话
+            let marker = format!("devref:{}", dt.refresh_token);
+            (
+                Exchanged {
+                    job_token: dt.token.clone(),
+                    job_refresh: dt.refresh_token,
+                    expires_at: dt.expires_at,
+                    user_id: dt.user_id,
+                    email: String::new(),
+                    name: String::new(),
+                },
+                marker,
+            )
+        } else {
+            return Err(format!(
+                "换取 Qoder 会话令牌失败（{status}）：{}",
+                clip(&raw)
+            ));
+        }
+    };
+
+    if let Ok((uid, email, name)) = user_info(http, backend, &dt.token).await {
+        if !uid.is_empty() {
+            exchanged.user_id = uid;
+        }
+        exchanged.email = email;
+        exchanged.name = name;
+    } else if let Ok((uid, email, name)) = user_info(http, backend, &exchanged.job_token).await {
+        if !uid.is_empty() {
+            exchanged.user_id = uid;
+        }
+        exchanged.email = email;
+        exchanged.name = name;
+    }
+    Ok((exchanged, pat_marker))
+}
+
+/// 续期浏览器授权产生的 `jobref:` / `devref:` 会话。
+pub async fn refresh_browser_session(
+    http: &reqwest::Client,
+    backend: QoderBackend,
+    pat_marker: &str,
+    job_refresh: Option<&str>,
+) -> Result<(Exchanged, String), String> {
+    if let Some(dt_tok) = pat_marker.strip_prefix("jobref:") {
+        if let Some(jr) = job_refresh.filter(|s| !s.trim().is_empty()) {
+            let res = http
+                .post(protocol::job_token_refresh_url(backend))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header(reqwest::header::ACCEPT, "application/json")
+                .header(reqwest::header::USER_AGENT, UA)
+                .header("Cosy-Version", OPENAPI_COSY_VERSION)
+                .header("Cosy-ClientType", CLIENT_TYPE)
+                .json(&serde_json::json!({ "refresh_token": jr }))
+                .send()
+                .await
+                .map_err(|e| format!("续期 Qoder 令牌失败：{e}"))?;
+            if res.status().is_success() {
+                let raw = res.text().await.unwrap_or_default();
+                let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                let data = v.get("data").filter(|d| d.is_object()).unwrap_or(&v);
+                if let Ok(body) = serde_json::from_value::<ExchangeBody>(data.clone()) {
+                    if let Some(tok) = body.token.filter(|s| !s.trim().is_empty()) {
+                        let exp_str = body.expires_at.or_else(|| {
+                            body.expire_time.as_ref().and_then(|v| {
+                                v.as_str()
+                                    .map(str::to_string)
+                                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+                            })
+                        });
+                        return Ok((
+                            Exchanged {
+                                job_token: tok,
+                                job_refresh: body
+                                    .refresh_token
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| jr.to_string()),
+                                expires_at: format_expiry(exp_str.as_deref(), body.expires_in),
+                                user_id: String::new(),
+                                email: String::new(),
+                                name: String::new(),
+                            },
+                            pat_marker.to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        if !dt_tok.trim().is_empty() {
+            return finalize_device_token(
+                http,
+                backend,
+                DeviceToken {
+                    token: dt_tok.to_string(),
+                    refresh_token: String::new(),
+                    user_id: String::new(),
+                    expires_at: String::new(),
+                },
+            )
+            .await;
+        }
+        return Err("Qoder 浏览器登录已过期，请重新打开浏览器登录。".into());
+    }
+
+    if let Some(dev_ref) = pat_marker.strip_prefix("devref:") {
+        let rt = job_refresh
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(dev_ref);
+        if rt.trim().is_empty() {
+            return Err("Qoder 登录已过期，请重新登录。".into());
+        }
+        let body_json = if backend == QoderBackend::Qwenwork {
+            serde_json::json!({
+                "refresh_token": rt,
+                "target": "c",
+                "client_id": protocol::client_id(backend),
+                "redirect_uri": protocol::redirect_uri(backend).unwrap_or(""),
+            })
+        } else {
+            serde_json::json!({ "refresh_token": rt })
+        };
+        let res = http
+            .post(protocol::device_token_refresh_url(backend))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(reqwest::header::USER_AGENT, UA)
+            .header("Cosy-Version", OPENAPI_COSY_VERSION)
+            .header("Cosy-ClientType", CLIENT_TYPE)
+            .json(&body_json)
+            .send()
+            .await
+            .map_err(|e| format!("续期 Qoder 设备令牌失败：{e}"))?;
+        let status = res.status().as_u16();
+        let raw = res.text().await.unwrap_or_default();
+        if !(200..300).contains(&status) {
+            return Err(format!("Qoder 登录已过期（{status}），请重新登录。"));
+        }
+        let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        let data = v.get("data").filter(|d| d.is_object()).unwrap_or(&v);
+        let body: ExchangeBody = serde_json::from_value(data.clone())
+            .map_err(|e| format!("解析 Qoder 续期响应失败：{e}"))?;
+        let tok = body
+            .token
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "Qoder 续期响应缺少令牌。".to_string())?;
+        let new_rt = body
+            .refresh_token
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| rt.to_string());
+        let exp_str = body.expires_at.or_else(|| {
+            body.expire_time.as_ref().and_then(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            })
+        });
+        return Ok((
+            Exchanged {
+                job_token: tok,
+                job_refresh: new_rt.clone(),
+                expires_at: format_expiry(exp_str.as_deref(), body.expires_in),
+                user_id: String::new(),
+                email: String::new(),
+                name: String::new(),
+            },
+            format!("devref:{new_rt}"),
+        ));
+    }
+
+    Err("不支持的 Qoder 凭证类型".into())
 }
 
 pub async fn exchange_pat(
@@ -109,12 +426,34 @@ async fn user_info(
     if !res.status().is_success() {
         return Err(format!("userinfo {}", res.status()));
     }
-    let body: UserInfoBody = res.json().await.map_err(|e| e.to_string())?;
-    Ok((
-        body.id.unwrap_or_default(),
-        body.email.unwrap_or_default(),
-        body.name.or(body.username).unwrap_or_default(),
-    ))
+    let raw = res.text().await.unwrap_or_default();
+    let v: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let data = v.get("data").filter(|d| d.is_object()).unwrap_or(&v);
+    let user_obj = data.get("user").filter(|u| u.is_object()).unwrap_or(data);
+    let str_of = |obj: &Value, keys: &[&str]| -> String {
+        for k in keys {
+            if let Some(s) = obj
+                .get(*k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return s.to_string();
+            }
+        }
+        String::new()
+    };
+    let uid = {
+        let u = str_of(user_obj, &["id", "uid", "userId", "user_id"]);
+        if u.is_empty() {
+            str_of(data, &["id", "uid", "userId", "user_id"])
+        } else {
+            u
+        }
+    };
+    let email = str_of(user_obj, &["email"]);
+    let name = str_of(user_obj, &["name", "username", "nickname", "nickName"]);
+    Ok((uid, email, name))
 }
 
 fn format_expiry(expires_at: Option<&str>, expires_in: Option<i64>) -> String {

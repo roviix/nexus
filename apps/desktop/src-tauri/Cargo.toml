@@ -29,6 +29,16 @@ nexus-qoder.workspace = true
 nexus-claude.workspace = true
 nexus-antigravity.workspace = true
 nexus-gemini-web.workspace = true
+nexus-doubao.workspace = true
+nexus-workbuddy.workspace = true
+nexus-copilot.workspace = true
+nexus-trae.workspace = true
+nexus-tabbit.workspace = true
+nexus-quick.workspace = true
+nexus-kimi-work.workspace = true
+nexus-minimax.workspace = true
+nexus-stepcode.workspace = true
+nexus-catpaw.workspace = true
 nexus-sand.workspace = true
 nexus-crsr.workspace = true
 nexus-grokbot.workspace = true
@@ -37,7 +47,7 @@ nexus-playground.workspace = true
 nexus-connect.workspace = true
 nexus-mesh.workspace = true
 
-tauri = { version = "2", features = ["devtools"] }
+tauri = { version = "2", features = ["devtools", "tray-icon"] }
 tauri-plugin-opener = "2"
 tauri-plugin-deep-link = "2"
 tauri-plugin-log = "2"

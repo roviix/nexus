@@ -71,6 +71,10 @@ impl BackupReason {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// 切号页顶部那一栏：现在登着谁、机器码是谁的。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -85,6 +89,9 @@ pub struct Overview {
     pub has_original_machine: bool,
     /// Cursor 此刻在不在跑。热切需要它在跑；界面据此决定确认文案。
     pub cursor_running: bool,
+    /// 本机客户端版本是否允许深链无重启热切（Grok Build 3.33+ 为 false，直接走重启切号）。
+    #[serde(default = "default_true")]
+    pub hot_switch_supported: bool,
     /// 自检结果：不通过时切号降级为只读。
     pub check: nexus_cursor::SchemaCheck,
 }

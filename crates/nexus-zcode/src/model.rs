@@ -90,6 +90,38 @@ impl ZcodeStatus {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZcodeUsageWindow {
+    pub id: String,
+    pub label: String,
+    pub used_percent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZcodeGiftBalance {
+    pub name: String,
+    pub remaining: f64,
+    pub total: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZcodeUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    #[serde(default)]
+    pub windows: Vec<ZcodeUsageWindow>,
+    #[serde(default)]
+    pub gifts: Vec<ZcodeGiftBalance>,
+    pub checked_at: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ZcodeAccount {
@@ -114,6 +146,8 @@ pub struct ZcodeAccount {
     pub key_hint: Option<String>,
     pub has_api_key: bool,
     pub has_jwt: bool,
+    #[serde(rename = "zcodeUsage")]
+    pub usage: Option<ZcodeUsage>,
     pub last_checked_at: Option<String>,
     pub last_error: Option<String>,
     pub created_at: String,
@@ -257,6 +291,7 @@ mod tests {
             key_hint: None,
             has_api_key: true,
             has_jwt: false,
+            usage: None,
             last_checked_at: None,
             last_error: None,
             created_at: String::new(),

@@ -2,21 +2,27 @@
  * Gemini 网页通道。Cookie 登录 gemini.google.com，和反重力的 OAuth 分开。
  */
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { geminiWeb } from "../../ipc/api";
-import type { DeviceAccount } from "../../ipc/types";
+import { gateway, geminiWeb } from "../../ipc/api";
+import type { DeviceAccount, GatewayStatus } from "../../ipc/types";
+import { gatewayChanged, onGatewayChanged } from "../../relay/gatewayBus";
 import type { Route } from "../../shell/nav";
 import { Empty, ErrorNote, Icon } from "../../ui/primitives";
+import { toast } from "../../ui/toast";
+import { ChannelChips, ChannelPickRow, initialChannelPick, type ChannelPick } from "./ChannelChips";
+import { loadAutoPlace, placeAndToast, saveAutoPlace } from "./channelPlacement";
 import { GatewayCard } from "./GatewayCard";
 import { VendorLogo } from "../../relay/VendorLogo";
 
 export function GeminiWebAccounts({ tabs }: { tabs: ReactNode; onGo: (r: Route) => void }) {
   const [list, setList] = useState<DeviceAccount[]>([]);
+  const [status, setStatus] = useState<GatewayStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
   const [cookie, setCookie] = useState("");
   const [email, setEmail] = useState("");
   const [busy, setBusy] = useState(false);
   const [filter, setFilter] = useState<"all" | "active" | "disabled">("all");
+  const [pick, setPick] = useState<ChannelPick>(() => initialChannelPick(null, "gemini-web", loadAutoPlace()));
   const activeCount = list.filter((a) => a.enabled && a.status === "active").length;
   const disabledCount = list.length - activeCount;
 
@@ -26,29 +32,55 @@ export function GeminiWebAccounts({ tabs }: { tabs: ReactNode; onGo: (r: Route) 
     return list;
   }, [list, filter]);
 
+  const reloadStatus = useCallback(async () => {
+    try {
+      const next = await gateway.status();
+      setStatus(next);
+    } catch {
+      setStatus(null);
+    }
+  }, []);
+
   const reload = useCallback(async () => {
     setError(null);
     try {
-      setList(await geminiWeb.list());
+      const [accounts] = await Promise.all([geminiWeb.list(), reloadStatus()]);
+      setList(accounts);
     } catch (err) {
       setError(err);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [reloadStatus]);
 
   useEffect(() => {
     void reload();
   }, [reload]);
+
+  useEffect(() => onGatewayChanged(() => void reloadStatus()), [reloadStatus]);
 
   const add = async () => {
     if (!cookie.trim() || busy) return;
     setBusy(true);
     setError(null);
     try {
-      await geminiWeb.importCookie(cookie, email.trim() || undefined);
+      saveAutoPlace(pick.on);
+      const added = await geminiWeb.importCookie(cookie, email.trim() || undefined, undefined, false);
       setCookie("");
       setEmail("");
+      if (pick.on) {
+        const fresh = await gateway.status().catch(() => status);
+        await placeAndToast({
+          status: fresh,
+          platform: "gemini-web",
+          accountIds: [added.id],
+          target: pick.target,
+          onChanged: reloadStatus,
+        });
+      } else {
+        toast.ok("已添加 Gemini 网页账号");
+      }
+      gatewayChanged();
       await reload();
     } catch (err) {
       setError(err);
@@ -80,6 +112,14 @@ export function GeminiWebAccounts({ tabs }: { tabs: ReactNode; onGo: (r: Route) 
           value={cookie}
           onChange={(e) => setCookie(e.target.value)}
         />
+        <ChannelPickRow
+          status={status}
+          platform="gemini-web"
+          platformLabel="Gemini Web"
+          value={pick}
+          onChange={setPick}
+          disabled={busy}
+        />
         <button type="button" className="btn btn-sm btn-primary" disabled={busy || !cookie.trim()} onClick={() => void add()}>
           {busy ? "正在添加" : "添加网页账号"}
         </button>
@@ -88,7 +128,7 @@ export function GeminiWebAccounts({ tabs }: { tabs: ReactNode; onGo: (r: Route) 
       {loading ? (
         <p className="faint tiny">正在读取账号</p>
       ) : list.length === 0 ? (
-        <Empty title="还没有 Gemini 网页账号">粘贴 Cookie 之后，客户端用 gemini-web/ 前缀走这条通道。</Empty>
+        <Empty title="还没有 Gemini 网页账号">粘贴 Cookie 后会自动放入默认通道，客户端可直接选用 Gemini Web 模型。</Empty>
       ) : (
         <>
           <div className="status-pills" role="tablist" aria-label="账号状态视图" style={{ marginBottom: 12 }}>
@@ -134,20 +174,43 @@ export function GeminiWebAccounts({ tabs }: { tabs: ReactNode; onGo: (r: Route) 
                 blank={account.status === "active" ? "Cookie 已保存，请求时向网页换令牌" : "需要重新粘贴 Cookie"}
                 problem={account.lastError}
                 onOpen={() => undefined}
+                chips={
+                  <ChannelChips
+                    status={status}
+                    platform="gemini-web"
+                    platformLabel="Gemini Web"
+                    accountId={account.id}
+                    addable={account.enabled && account.status === "active"}
+                    onChanged={async () => {
+                      await reloadStatus();
+                      gatewayChanged();
+                    }}
+                  />
+                }
                 spend={
                   <span className="qf-meta">
                     <button
                       type="button"
                       className="btn btn-sm btn-soft"
-                      onClick={() => void geminiWeb.setEnabled(account.id, !account.enabled).then(reload)}
+                      onClick={() =>
+                        void geminiWeb.setEnabled(account.id, !account.enabled).then(async () => {
+                          gatewayChanged();
+                          await reload();
+                        })
+                      }
                     >
-                      <Icon name="gateway" size={12} />
-                      {account.enabled ? "移出通道" : "加入通道"}
+                      <Icon name="power" size={12} />
+                      {account.enabled ? "停用" : "启用"}
                     </button>
                     <button
                       type="button"
                       className="btn btn-sm btn-soft"
-                      onClick={() => void geminiWeb.remove(account.id).then(reload)}
+                      onClick={() =>
+                        void geminiWeb.remove(account.id).then(async () => {
+                          gatewayChanged();
+                          await reload();
+                        })
+                      }
                     >
                       删除
                     </button>

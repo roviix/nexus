@@ -6,14 +6,11 @@
  *
  * 标题区把这个号的「身份」摆齐：邮箱（跟全局打码走）、档位、健康度、用量几时更新、备注（可就地改）。
  * 动作也在标题区 —— 刷新 / 授权 / 切号 是来这一页最常按的三个键，不该藏在页脚；切号是这一屏唯一的墨色主键。
- * 「切号」就地做（`SwitchKey`）：热切按两下，重置机器码或 Cursor 没在跑时先问一句 —— 只问一次。
- * 切号会把号带进切号池（切号器只认「档」），所以号还不在池里时按钮写「加入切号池并切号」——
- * 一键做完，但不藏着；进了池随时可在下面「所在池」那一行移出。
+ * 「切号」就地做（`SwitchKey`）：按当前桌面端的切法一键切过去，需要重启或重置机器码时先问一句。
  * 仅会话（token 导入、没有 refresh）的号切不了，凭证页给它「铸一把 crsr_ Key」当出路。
  *
- * 标题区下面先答「它在哪儿被用着」：切号池里有没有、网关号池里有没有，各一行，能就地加入 /
- * 移出。账号总库是一份、两个使用池是子集（ARCHITECTURE §5.2），以前要走到那两页才知道一个号进了
- * 没进，现在在这个号自己的抽屉里就说清。
+ * 标题区下面先答「它在哪儿被用着」：主要看是否已加入网关号池，能就地加入 / 移出；
+ * 从桌面切号页打开时，也会顺带展示那一页的切号状态与清理快照操作。
  *
  * 然后分四页：概览与用量 / 账单 / 凭证与配置 / Grok Bot。来意不同，一次只有一种。
  * 账单页拆成两块：上面是 Stripe 订阅实付（标价 / 券 / 发票），下面是用量花费。
@@ -31,14 +28,14 @@ import { confirmSwitch, readSwitchPlan, switchAccountIntoCursor, type SwitchPlan
 import { bareAccessJwt, flycursorHint } from "../../accounts/tokenPaste";
 import { GATEWAY_MEMBERSHIP_LABEL, inGatewayRoster, usePools, type GatewayMembership, type Pools } from "../../accounts/pools";
 import type { Account, AccountUsage, CrsrStatus, KickOutcome, MintedApiKey, SecretKind } from "../../ipc/types";
-import { accounts, crsr, errorText, gateway as gatewayApi, switcher as switcherApi } from "../../ipc/api";
+import { accounts, crsr, errorText, gateway as gatewayApi, grokbot } from "../../ipc/api";
 import { gatewayChanged } from "../../relay/gatewayBus";
 import { confirm } from "../../ui/confirm";
 import { Banner, CopyButton, Drawer, Health, Icon, Spinner, Switch } from "../../ui/primitives";
 import { shownEmail, useEmailMask } from "../../ui/privacy";
 import { Tabs } from "../../ui/Segmented";
 import { toast } from "../../ui/toast";
-import { accountSourceLabel, timeAgo, timeUntil } from "../../ui/format";
+import { accountSourceLabel, timeUntil } from "../../ui/format";
 import { canQueryUsage, canUseDashboard, hasLiveAccess, sessionOnly } from "../../ui/accounts";
 import {
   canAddToSwitchPool,
@@ -74,13 +71,10 @@ import {
 
 type Tab = "usage" | "bill" | "creds" | "grokbot";
 
-/** 「概览与用量」「凭证与配置」和别的平台同名（规范 §8.3）；Cursor 多「账单」和「Grok Bot」两页。 */
-const TABS: Array<{ value: Tab; label: string }> = [
+const BASE_TABS: Array<{ value: Tab; label: string }> = [
   { value: "usage", label: "概览与用量" },
   { value: "bill", label: "账单" },
   { value: "creds", label: "凭证与配置" },
-  // Bot 通道用这个号的 Grok 额度，顺带可把 Cursor 切到它。
-  { value: "grokbot", label: "Grok Bot" },
 ];
 
 export function AccountDrawer({
@@ -103,7 +97,7 @@ export function AccountDrawer({
   inCursor: boolean;
   /** 从哪个页面打开，以及这个场景怎样使用它。 */
   placement?: AccountPlacement;
-  /** 那一页自己的场景动作（切号页「移除切号快照」、网关页「移出 / 用这个」）：摆进「所在池」对应的那一行。 */
+  /** 那一页自己的场景动作（切号页「移除切号快照」、网关页「移出 / 用这个」）：摆进「网关号池」或对应行。 */
   placementActions?: ReactNode;
   onClose: () => void;
   /** 刷新用量。忙态和结果的那句 toast 都在外层（`AccountInspector`）。 */
@@ -119,6 +113,7 @@ export function AccountDrawer({
   onRemove: () => Promise<void>;
 }) {
   const [tab, setTab] = useState<Tab>("usage");
+  const [showGrokBotTab, setShowGrokBotTab] = useState(false);
   const [archiving, setArchiving] = useState(false);
   /** 删除亮出后果时，那句话要整行宽：脚注和归档键先收起来。 */
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -127,11 +122,24 @@ export function AccountDrawer({
   const u = account.usage;
   const problem = accountProblem(account, u);
   const archived = Boolean(account.archivedAt);
-  // 两个池的名单在抽屉这一层拉一次：标题区的主键要按「在不在切号池」换文案，
-  // 下面「所在池」那一段也用同一份，切完号刷一次两边一起变。
   const pools = usePools();
-  const inSwitchPool = pools.loading ? null : pools.membership(account.email).switcher != null;
   const checked = account.lastCheckedAt ? agoText(account.lastCheckedAt) : null;
+
+  // 仅在本机装了独立 Grok Bot 客户端或仍有旧版 Sand 直连凭证时显示「Grok Bot」分页。
+  useEffect(() => {
+    let alive = true;
+    grokbot
+      .status()
+      .then((s) => {
+        if (alive) setShowGrokBotTab(Boolean(s?.app?.installed || s?.direct));
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const tabs = showGrokBotTab ? [...BASE_TABS, { value: "grokbot" as const, label: "Grok Bot" }] : BASE_TABS;
 
   async function toggleArchived() {
     setArchiving(true);
@@ -197,9 +205,7 @@ export function AccountDrawer({
           account={account}
           shown={shown}
           inCursor={inCursor}
-          inSwitchPool={inSwitchPool}
           onSwitched={async () => {
-            // 切号会顺带入池；不刷的话「所在池」那一行还写着「未加入」，主键也还写着「加入切号池并切号」。
             await Promise.all([pools.reload(), onReload()]);
           }}
         />
@@ -255,14 +261,14 @@ export function AccountDrawer({
           onChanged={onReload}
         />
 
-        <Tabs<Tab> size="sm" value={tab} items={TABS} onChange={setTab} label="账号详情分页" className="cdr-tabs" />
+        <Tabs<Tab> size="sm" value={tab} items={tabs} onChange={setTab} label="账号详情分页" className="cdr-tabs" />
 
         {tab === "usage" ? (
           <UsageTab account={account} refreshing={refreshing} onRefresh={onRefresh} onReload={onReload} />
         ) : null}
         {tab === "bill" ? <BillTab account={account} onReload={onReload} /> : null}
         {tab === "creds" ? <CredsTab account={account} onChanged={onReload} /> : null}
-        {tab === "grokbot" ? <GrokBotTab account={account} /> : null}
+        {tab === "grokbot" && showGrokBotTab ? <GrokBotTab account={account} /> : null}
       </div>
     </Drawer>
   );
@@ -282,16 +288,13 @@ function SwitchKey({
   account,
   shown,
   inCursor,
-  inSwitchPool,
   onSwitched,
 }: {
   account: Account;
   /** 给人看的名字（打码开着时是打过码的邮箱）：确认框和 toast 里用它。 */
   shown: string;
   inCursor: boolean;
-  /** 在不在切号池；名单还没回来时是 null —— 先写「切号」，不闪一下「加入切号池并切号」。 */
-  inSwitchPool: boolean | null;
-  /** 切完（成败都算）让抽屉和页面重读：失败也可能已经入了池。 */
+  /** 切完（成败都算）让抽屉和页面重读。 */
   onSwitched: () => Promise<void>;
 }) {
   const [plan, setPlan] = useState<SwitchPlan | null>(null);
@@ -328,7 +331,7 @@ function SwitchKey({
         p = await readSwitchPlan();
         setPlan(p);
       } catch (err) {
-        toast.error("读不到 Cursor 的状态，没法切号", { detail: err });
+        toast.error("读不到桌面端的状态，没法切号", { detail: err });
         return;
       }
     }
@@ -354,16 +357,16 @@ function SwitchKey({
     } finally {
       setBusy(false);
     }
-    // 切完 Cursor 就在跑了，下一次的切法可能不一样了。
+    // 切完桌面端就在跑了，下一次的切法可能不一样了。
     void readSwitchPlan().then(setPlan, () => undefined);
     await onSwitched();
   }
 
   if (inCursor) {
     return (
-      <button type="button" className="btn btn-sm dr-cta" disabled title="Cursor 现在登着的就是它">
+      <button type="button" className="btn btn-sm dr-cta" disabled title="桌面端现在登着的就是它">
         <Icon name="switcher" size={13} />
-        Cursor 正在用
+        桌面端正在用
       </button>
     );
   }
@@ -374,33 +377,32 @@ function SwitchKey({
       className={`btn btn-sm btn-primary dr-cta cdr-cta${armed ? " is-armed" : ""}`}
       disabled={!switchable || busy || blocked != null}
       onClick={() => void click()}
-      title={switchTitle(account, plan, inSwitchPool, armed)}
+      title={switchTitle(account, plan, armed)}
       aria-live="polite"
     >
       {busy ? <Spinner /> : <Icon name="switcher" size={13} />}
-      {busy ? "切换中" : armed ? "确认热切？" : inSwitchPool === false ? "加入切号池并切号" : "切号"}
+      {busy ? "切换中" : armed ? "确认热切？" : "切号"}
     </button>
   );
 }
 
-/** 主键上的说明：为什么按不动，或者按下去会对 Cursor 做什么。 */
-function switchTitle(account: Account, plan: SwitchPlan | null, inSwitchPool: boolean | null, armed: boolean): string {
+/** 主键上的说明：为什么按不动，或者按下去会对桌面端做什么。 */
+function switchTitle(account: Account, plan: SwitchPlan | null, armed: boolean): string {
   if (!canAddToSwitchPool(account)) {
     if (account.status === "dead") return "这个号已失效";
     return sessionOnly(account)
-      ? "这个号的 session token 已过期，写进 Cursor 只会显示掉登录。到「凭证与配置」粘一份新的，或授权一次拿到 refresh_token。"
+      ? "这个号的 session token 已过期，写进桌面端只会显示掉登录。到「凭证与配置」粘一份新的，或授权一次拿到 refresh_token。"
       : "切号要一把活着的会话：粘一份 session token，或授权一次拿到 refresh_token。";
   }
   if (plan?.blockedReason) return plan.blockedReason;
   if (armed) return `${HOT_SWITCH_ARM_MS / 1000} 秒内再点一下执行`;
   return [
-    inSwitchPool === false ? "先把它加进切号池，之后随时可在「所在池」移出。" : "",
     plan ? switchConsequence(plan.kind, plan.cursorRunning) : "",
     plan?.kind === "hot" ? "点两下执行。" : "",
     switchNeedsWebConversion(account)
       ? "这个号是网站 web token：首次切号会先自动换成桌面登录，几秒就好，不用密码或验证码；之后就是长期号。"
       : sessionOnly(account)
-        ? "这个号只有 session token：Cursor 会拿它自己续期，到期前都能用。"
+        ? "这个号只有 session token：桌面端会拿它自己续期，到期前都能用。"
         : "",
   ].join("");
 }
@@ -417,11 +419,8 @@ const GATEWAY_ROW_STATE: Record<GatewayMembership, RowState> = {
 };
 
 /**
- * 这个号在哪儿被用着：切号池一行、网关号池一行。
- *
- * 每行右边一个键：没进就「加入」，进了就「移出」。移出切号池会删掉登录态快照、移出正在接力的号
- * 会让网关换号，这两种先问一句。从切号页 / 网关页打开时，那一页自己的场景动作（「移除切号快照」
- * 「用这个」）就摆在对应那一行里、替掉这里的键 —— 同一件事两个入口会让人以为是两件事。
+ * 这个号在哪儿被用着：默认展示网关号池状态（可就地加入 / 移出）；
+ * 从桌面切号页打开且存在切号快照时，顺带把那一页的状态和场景动作摆出来。
  */
 function UsedIn({
   account,
@@ -434,45 +433,33 @@ function UsedIn({
   account: Account;
   /** 给人看的名字（跟全局打码走）：确认框里用它。 */
   shown: string;
-  /** 抽屉那一层拉好的名单：标题区主键和这里共用一份，谁改了另一边立刻跟上。 */
+  /** 抽屉那一层拉好的名单：和页面共用一份，改完立刻跟上。 */
   pools: Pools;
   placement?: AccountPlacement;
   placementActions?: ReactNode;
   onChanged: () => Promise<void>;
 }) {
-  const [busy, setBusy] = useState<"switcher" | "gateway" | null>(null);
+  const [busy, setBusy] = useState(false);
   const m = pools.membership(account.email);
-  const profile = m.switcher;
   const gwIn = inGatewayRoster(m.gateway);
   const scene = placement && placement.kind !== "library" ? placement : null;
-  // 场景动作替掉哪一行的键。没给场景动作（比如切号页里一个还没进池的号）就还用这里自己的。
-  const sceneAt = placementActions && (scene?.kind === "switcher" || scene?.kind === "gateway") ? scene.kind : null;
+  const sceneAtGateway = placementActions && scene?.kind === "gateway";
 
-  async function act(which: "switcher" | "gateway", work: () => Promise<unknown>, msg: { ok: string; error: string }) {
-    setBusy(which);
+  async function actGateway(work: () => Promise<unknown>, msg: { ok: string; error: string }) {
+    setBusy(true);
     try {
       await work();
       // 网关名单变了：侧栏底座、概览这些看着网关的地方也立刻重读，不等下一轮轮询。
-      if (which === "gateway") gatewayChanged();
+      gatewayChanged();
       toast.ok(msg.ok);
     } catch (err) {
       toast.error(msg.error, { detail: err });
     } finally {
       // 名单重读完再放开键：不然键先恢复成「加入」，过一拍才变成「移出」。失败了也重读，可能做了一半。
       await pools.reload();
-      setBusy(null);
+      setBusy(false);
     }
     await onChanged();
-  }
-
-  async function leaveSwitcher(id: string) {
-    const ok = await confirm(`会删掉为 ${shown} 保存的登录态快照；账号本身不受影响，随时能再加。`, {
-      title: "移出切号池？",
-      okLabel: "移出",
-      danger: true,
-    });
-    if (!ok) return;
-    await act("switcher", () => switcherApi.remove(id), { ok: "已移出切号池", error: "没能移出切号池" });
   }
 
   async function leaveGateway() {
@@ -485,43 +472,19 @@ function UsedIn({
       });
       if (!ok) return;
     }
-    await act("gateway", () => gatewayApi.unenroll(account.email), { ok: "已移出网关号池", error: "没能移出网关号池" });
+    await actGateway(() => gatewayApi.unenroll(account.email), { ok: "已移出网关号池", error: "没能移出网关号池" });
   }
 
   // 名单没回来之前不给键：先按「加入」、过一拍它变成「移出」，比没有键更糟。
-  const switcherKey = pools.loading ? null : profile ? (
-    <button type="button" className="btn btn-sm btn-quiet cdr-leave" disabled={busy != null} onClick={() => void leaveSwitcher(profile.id)}>
-      {busy === "switcher" ? <Spinner /> : "移出"}
-    </button>
-  ) : (
-    <button
-      type="button"
-      className="btn btn-sm"
-      disabled={busy != null || !canAddToSwitchPool(account)}
-      title={
-        canAddToSwitchPool(account)
-          ? "把它的登录态拷进切号池，之后可以一键切进 Cursor"
-          : account.status === "dead"
-            ? "这个号已失效"
-            : sessionOnly(account)
-              ? "这个号的 session token 已过期；粘一份新的，或授权一次拿到 refresh_token"
-              : "切号要一把活着的会话：粘一份 session token，或授权一次拿到 refresh_token"
-      }
-      onClick={() => void act("switcher", () => accounts.addToSwitchBook(account.id), { ok: "已加入切号池", error: "没能加入切号池" })}
-    >
-      {busy === "switcher" ? <Spinner /> : "加入"}
-    </button>
-  );
-
   const gatewayKey = pools.loading ? null : gwIn ? (
-    <button type="button" className="btn btn-sm btn-quiet cdr-leave" disabled={busy != null} onClick={() => void leaveGateway()}>
-      {busy === "gateway" ? <Spinner /> : "移出"}
+    <button type="button" className="btn btn-sm btn-quiet cdr-leave" disabled={busy} onClick={() => void leaveGateway()}>
+      {busy ? <Spinner /> : "移出"}
     </button>
   ) : (
     <button
       type="button"
       className="btn btn-sm"
-      disabled={busy != null || m.gateway !== "available"}
+      disabled={busy || m.gateway !== "available"}
       title={
         m.gateway === "available"
           ? "交给网关，额度到线时接力用它"
@@ -531,41 +494,24 @@ function UsedIn({
               ? "这个号已失效"
               : "网关用不了它：需要先授权拿到 refresh_token"
       }
-      onClick={() => void act("gateway", () => gatewayApi.enroll([account.email]), { ok: "已加入网关号池", error: "没能加入网关号池" })}
+      onClick={() => void actGateway(() => gatewayApi.enroll([account.email]), { ok: "已加入网关号池", error: "没能加入网关号池" })}
     >
-      {busy === "gateway" ? <Spinner /> : "加入"}
+      {busy ? <Spinner /> : "加入"}
     </button>
   );
 
   return (
-    <DrawerSection title="所在池">
+    <DrawerSection title="使用位置">
       <div className="cdr-rows">
-        {/* 不是从两个池的页面打开的（目前没有这种入口）：那一页的身份和动作单独一行，别丢掉。 */}
-        {scene && scene.kind !== "switcher" && scene.kind !== "gateway" ? (
+        {scene && scene.kind !== "gateway" && (scene.detail || placementActions) ? (
           <StatusRow label={scene.label} value={scene.detail ?? "—"} action={placementActions} />
         ) : null}
-        <StatusRow
-          label="切号池"
-          value={
-            pools.loading
-              ? "…"
-              : !profile
-                ? "未加入"
-                : profile.isCurrent
-                  ? "已加入 · Cursor 当前登录"
-                  : profile.lastSwitchedAt
-                    ? `已加入 · ${timeAgo(profile.lastSwitchedAt)}切过`
-                    : "已加入"
-          }
-          state={pools.loading || !profile ? "none" : profile.isCurrent ? "live" : "in"}
-          action={sceneAt === "switcher" ? placementActions : switcherKey}
-        />
         <StatusRow
           label="网关号池"
           value={pools.loading ? "…" : GATEWAY_MEMBERSHIP_LABEL[m.gateway]}
           state={pools.loading ? "none" : GATEWAY_ROW_STATE[m.gateway]}
           title={m.gateway === "skipped" ? "名单里有它，但此刻拿不到凭证，接力时跳过" : undefined}
-          action={sceneAt === "gateway" ? placementActions : gatewayKey}
+          action={sceneAtGateway ? placementActions : gatewayKey}
         />
       </div>
     </DrawerSection>
@@ -702,7 +648,7 @@ function KickSessions({ accountId, onDone }: { accountId: string; onDone: () => 
  */
 export function DeleteAccount({
   onConfirm,
-  warning = "会连同 refresh_token 和密码一起从本机清除，不可恢复；在切号池里的话也一并移出。",
+  warning = "会连同 refresh_token 和密码一起从本机清除，不可恢复。",
   label = "删除账号",
   onArmedChange,
 }: {

@@ -22,6 +22,8 @@ describe("qoder account display", () => {
   it("prefers the email, then the plan bucket's used percent", () => {
     expect(qoderTitle({ email: "a@b.c", displayName: "Ada", label: "label", accountRef: "global:1" })).toBe("a@b.c");
     expect(qoderRegion("cn")).toBe("国内版");
+    expect(qoderRegion("team")).toBe("团队版");
+    expect(qoderRegion("qwenwork")).toBe("千问办公");
     expect(qoderRegion("global")).toBe("国际版");
     expect(primaryBucket(usage({}))?.id).toBe("plan");
     expect(usedPercent(usage({}))).toBe(42);

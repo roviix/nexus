@@ -10,11 +10,12 @@ import type { Account, MeshStatus, UsageSummary } from "../ipc/types";
 import { setGatewayRunning } from "../relay/gatewayBus";
 import { useRelay } from "../relay/useRelay";
 import { localChannels } from "../gateway/channels";
-import { go, type Route } from "../shell/nav";
+import { ACCOUNT_PLATFORMS, go, type Route } from "../shell/nav";
 import { summarize } from "../ui/accounts";
-import { Banner, Icon, Switch } from "../ui/primitives";
+import { Icon, Switch } from "../ui/primitives";
 import { T } from "../ui/terms";
 import { toast } from "../ui/toast";
+import { usePlatformCounts } from "./accounts/platformCounts";
 import { UsagePanel, type UsageRange } from "./overview/UsagePanel";
 import { RequestStreamTable } from "./overview/RequestStreamTable";
 import { GatewayInspectorModal } from "../shell/GatewayPod";
@@ -28,7 +29,7 @@ interface Snapshot {
 let cachedOverviewSnap: Snapshot | null = null;
 let cachedOverviewUsage: UsageSummary | null = null;
 
-export function OverviewPage({ onGo, cursorMissing }: { onGo: (r: Route) => void; cursorMissing: boolean }) {
+export function OverviewPage({ onGo }: { onGo: (r: Route) => void; cursorMissing?: boolean }) {
   const [snap, setSnap] = useState<Snapshot | null>(() => cachedOverviewSnap);
   const [busy, setBusy] = useState(false);
   const [gatewayModalOpen, setGatewayModalOpen] = useState(false);
@@ -36,6 +37,7 @@ export function OverviewPage({ onGo, cursorMissing }: { onGo: (r: Route) => void
   const [tick, setTick] = useState(0);
   const [usageData, setUsageData] = useState<UsageSummary | null>(() => cachedOverviewUsage);
   const relay = useRelay({ catalogs: true, pollMs: 8000 });
+  const platformCounts = usePlatformCounts();
 
   const onUsageLoaded = useCallback((usage: UsageSummary) => {
     cachedOverviewUsage = usage;
@@ -59,7 +61,25 @@ export function OverviewPage({ onGo, cursorMissing }: { onGo: (r: Route) => void
   const live = useMemo(() => (snap?.accounts ?? []).filter((a) => !a.archivedAt), [snap?.accounts]);
   const summary = useMemo(() => summarize(live), [live]);
   const needsLogin = live.filter((a) => a.status === "needs_login").length;
-  const usable = (summary.by.long_lived ?? 0) + (summary.by.session ?? 0);
+
+  const accountStats = useMemo(() => {
+    const entries = Object.entries(platformCounts) as Array<[string, number | undefined]>;
+    let total = 0;
+    let activePlatforms = 0;
+    for (const [, count] of entries) {
+      if (typeof count === "number" && count > 0) {
+        total += count;
+        activePlatforms += 1;
+      }
+    }
+    const cursorCount = summary.total;
+    if (total === 0 && cursorCount > 0) {
+      total = cursorCount;
+      activePlatforms = 1;
+    }
+    const firstPlatform = ACCOUNT_PLATFORMS.find((p) => (platformCounts[p.id] ?? 0) > 0)?.id;
+    return { total, activePlatforms, loaded: entries.length > 0 || snap?.accounts != null, firstPlatform };
+  }, [platformCounts, summary.total, snap?.accounts]);
 
   // 走 gatewayBus：开关完广播一声，侧栏底座和别的页立刻同步，本页的 useRelay 也跟着重读。
   // 失败说出来（端口被占、权限不够），不吞 —— 以前开关拨回去了却一声不吭，用户只当没点上。
@@ -77,8 +97,11 @@ export function OverviewPage({ onGo, cursorMissing }: { onGo: (r: Route) => void
 
   const g = relay.gateway;
   const running = Boolean(g?.running);
-  // 用量那张卡空着时的四步引导看这两样；本页已经读着，不让它另读一遍。
-  const setupFacts = useMemo(() => ({ gateway: g, cursorAccounts: live.length }), [g, live.length]);
+  // 用量那张卡空着时的引导看这两样；本页已经读着，不让它另读一遍。
+  const setupFacts = useMemo(
+    () => ({ gateway: g, cursorAccounts: Math.max(live.length, accountStats.total) }),
+    [g, live.length, accountStats.total],
+  );
 
   // 目录：按类型数。
   const catalog = useMemo(() => {
@@ -107,18 +130,6 @@ export function OverviewPage({ onGo, cursorMissing }: { onGo: (r: Route) => void
 
   return (
     <div className="ovw">
-      {cursorMissing ? (
-        <Banner
-          tone="bad"
-          title="没找到本机的 Cursor"
-          action={
-            <button type="button" className="ti-key is-sm" onClick={() => onGo(go("settings", { tab: "advanced" }))}>
-              设置路径
-            </button>
-          }
-        />
-      ) : null}
-
       {/* 状态带：一张卡四格，格与格之间一道发丝线。 */}
       <section className="ovw-strip" aria-label="状态">
         <div className="ovw-cell is-gw">
@@ -153,23 +164,30 @@ export function OverviewPage({ onGo, cursorMissing }: { onGo: (r: Route) => void
         <CellLink label="可用通道" value={g ? String(localReady + remote) : "—"} sub={g ? `本地 ${localReady} · 远端 ${remote}` : "读取中…"} onClick={() => onGo(go("channels"))} />
 
         <CellLink
-          label="Cursor 账号"
-          value={snap?.accounts ? String(summary.total) : "—"}
+          label="账号与密钥"
+          value={accountStats.loaded ? String(accountStats.total) : "—"}
           sub={
-            !snap ? (
+            !accountStats.loaded ? (
               "读取中…"
-            ) : !snap.accounts ? (
-              "暂时读不到账号"
-            ) : summary.total === 0 ? (
+            ) : accountStats.total === 0 ? (
               "还没有账号"
             ) : (
               <>
-                {usable} 个可用
+                覆盖 {accountStats.activePlatforms} 个平台
                 {needsLogin > 0 ? <span className="is-warn"> · {needsLogin} 个待登录</span> : null}
               </>
             )
           }
-          onClick={() => onGo(go("accounts"))}
+          onClick={() =>
+            onGo(
+              go("accounts", {
+                platform:
+                  accountStats.firstPlatform && accountStats.firstPlatform !== "cursor"
+                    ? accountStats.firstPlatform
+                    : undefined,
+              }),
+            )
+          }
         />
 
         <CellLink label="模型" value={relay.local == null ? "—" : String(catalog.total)} sub={modelsSub} onClick={() => onGo(go("models"))} />

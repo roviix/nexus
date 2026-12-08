@@ -104,6 +104,10 @@ impl Probe {
                     refresh_token: None,
                     client_id: None,
                     client_secret: None,
+                    region: std::env::var("KIRO_REGION")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(Secret::new),
                 };
                 let method = std::env::var("KIRO_AUTH_METHOD").ok();
                 let arn = std::env::var("KIRO_PROFILE_ARN").ok();
@@ -419,6 +423,7 @@ async fn import_scenario() {
         )),
         client_id: None,
         client_secret: None,
+        region: None,
         expires_at: expiry_from_file(&raw),
     };
     let up = svc

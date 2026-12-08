@@ -1739,3 +1739,147 @@ async fn websocket_pool_reuses_session_with_incremental_delta_and_recovers_on_st
     );
     assert_eq!(frames[3]["input"].as_array().unwrap().len(), 5);
 }
+
+#[tokio::test]
+async fn codex_503_preserves_status_retry_after_and_relay_lane_cooldown() {
+    use crate::lane::{
+        Candidate, CandidateKind, QuotaHint, RelayLane, ResolvedToken, Roster, Source,
+    };
+
+    struct SingleAccountSource {
+        label: String,
+        token: String,
+    }
+
+    impl Source for SingleAccountSource {
+        fn name(&self) -> &'static str {
+            "test-chatgpt"
+        }
+
+        fn candidates(&self) -> Vec<Candidate> {
+            vec![Candidate {
+                label: self.label.clone(),
+                kind: CandidateKind::Subscription {
+                    channel: channel::CHATGPT,
+                    id: "acct_A".into(),
+                },
+                pinned_machine_id: None,
+                quota: QuotaHint::default(),
+            }]
+        }
+
+        fn resolve<'a>(
+            &'a self,
+            _candidate: &'a Candidate,
+        ) -> BoxFuture<'a, Result<ResolvedToken, UpstreamError>> {
+            let access_token = self.token.clone();
+            Box::pin(async move {
+                Ok(ResolvedToken {
+                    access_token,
+                    expires_at: None,
+                })
+            })
+        }
+    }
+
+    let make_relay = || -> Box<dyn Lane> {
+        let src: Arc<dyn Source> = Arc::new(SingleAccountSource {
+            label: "alice@example.com".into(),
+            token: jwt_with_account("acct_A"),
+        });
+        Box::new(RelayLane::new(
+            vec![src],
+            Arc::new(Roster::in_memory(&["alice@example.com"])),
+        ))
+    };
+
+    // 1. 流式 503 Provider + Retry-After: 45：
+    //    保留 503 状态码（不误改为 429 或开 200 SSE）、透传 Retry-After，且 RelayLane 冷却按 45s 生效。
+    let h_stream = spawn_with_lane(true, vec![], make_relay()).await;
+    h_stream.fake.queue.lock().unwrap().push(
+        Plan::error(
+            503,
+            json!({ "error": { "message": "backend unavailable" } }),
+        )
+        .with_header("retry-after", "45"),
+    );
+    let res = http()
+        .post(format!("{}/v1/responses", h_stream.base))
+        .json(&json!({ "model": "gpt-5.4", "stream": true, "input": "hi" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        503,
+        "普通 503 Provider 流式提前失败必须保留 503"
+    );
+    let retry_after: u64 = res
+        .headers()
+        .get("retry-after")
+        .expect("流式 503 应透传 Retry-After")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (40..=46).contains(&retry_after),
+        "预期 Retry-After 约 45s，实际 {retry_after}"
+    );
+    let lane_err = h_stream
+        .lane
+        .acquire("gpt-5.4")
+        .await
+        .expect_err("RelayLane 应按上游 Retry-After 进入冷却");
+    assert!(lane_err.retry_after_explicit);
+    let cd_secs = lane_err.retry_after_secs().expect("冷却剩余秒数");
+    assert!(
+        (40..=46).contains(&cd_secs),
+        "RelayLane 冷却应遵守 45s Retry-After，实际 {cd_secs}"
+    );
+
+    // 2. 非流式 503 server_is_overloaded + Retry-After: 45：
+    //    保留 503 状态码、透传 Retry-After，且 RelayLane 冷却按 45s 生效。
+    let h_sync = spawn_with_lane(true, vec![], make_relay()).await;
+    h_sync.fake.queue.lock().unwrap().push(
+        Plan::error(
+            503,
+            json!({ "error": { "code": "server_is_overloaded", "message": "The server is currently overloaded" } }),
+        )
+        .with_header("retry-after", "45"),
+    );
+    let res = http()
+        .post(format!("{}/v1/responses", h_sync.base))
+        .json(&json!({ "model": "gpt-5.4", "stream": false, "input": "hi" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        503,
+        "非流式 503 server_is_overloaded 必须保留 503 状态码"
+    );
+    let retry_after: u64 = res
+        .headers()
+        .get("retry-after")
+        .expect("非流式 503 server_is_overloaded 应透传 Retry-After")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (40..=46).contains(&retry_after),
+        "预期 Retry-After 约 45s，实际 {retry_after}"
+    );
+    let lane_err = h_sync
+        .lane
+        .acquire("gpt-5.4")
+        .await
+        .expect_err("RelayLane 应按上游 Retry-After 进入冷却");
+    assert!(lane_err.retry_after_explicit);
+    let cd_secs = lane_err.retry_after_secs().expect("冷却剩余秒数");
+    assert!(
+        (40..=46).contains(&cd_secs),
+        "RelayLane 冷却应遵守 45s Retry-After，实际 {cd_secs}"
+    );
+}

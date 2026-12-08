@@ -137,6 +137,26 @@ impl CursorPaths {
     pub fn product_json(&self) -> Option<PathBuf> {
         product_json_in(self.app.as_ref()?)
     }
+
+    /// 本机安装的客户端是否支持通过深链无重启热切。
+    ///
+    /// Grok Build / Cursor 3.33+ 引入了 `cursor_auth_login_link_gate` 安全闸门，
+    /// 主动拦截携带 `accessToken` / `refreshToken` 的 `cursor://cursorAuth?route=login` 深链
+    /// （返回 `carries-tokens`），因此 3.33+ 应直接走重启写库（冷切），避免白等 12 秒超时。
+    pub fn supports_hot_login(&self) -> bool {
+        self.app
+            .as_deref()
+            .map(app_supports_hot_login)
+            .unwrap_or(true)
+    }
+}
+
+/// 判断给定客户端安装目录是否支持深链热登录。
+pub(crate) fn app_supports_hot_login(app: &Path) -> bool {
+    let Some(version) = version_in(app) else {
+        return true;
+    };
+    parse_version_tuple(&version) < (3, 33, 0)
 }
 
 /// `product.json` 在这个安装目录里的位置。macOS 是 bundle 布局，Windows / Linux 是安装目录布局。
@@ -684,5 +704,24 @@ mod tests {
             select_best_user_dir(&[cursor_user, grok_user.clone()], Some(&fake_grok_app)),
             grok_user
         );
+    }
+
+    #[test]
+    fn hot_login_support_is_disabled_on_grok_build_333_and_newer() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = windows_install(dir.path(), "3.32.9");
+        assert!(app_supports_hot_login(&older));
+
+        let newer = dir.path().join("Grok Build");
+        let res = newer.join("resources/app");
+        std::fs::create_dir_all(&res).unwrap();
+        std::fs::write(res.join("product.json"), r#"{"version":"3.33.23"}"#).unwrap();
+        assert!(!app_supports_hot_login(&newer));
+
+        let exact = dir.path().join("Grok Build 333");
+        let res_exact = exact.join("resources/app");
+        std::fs::create_dir_all(&res_exact).unwrap();
+        std::fs::write(res_exact.join("product.json"), r#"{"version":"3.33.0"}"#).unwrap();
+        assert!(!app_supports_hot_login(&exact));
     }
 }

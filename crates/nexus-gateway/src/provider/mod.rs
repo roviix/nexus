@@ -67,6 +67,24 @@ fn enabled(db: &Db, members: Option<&ChannelMembers>) -> Vec<KeyProvider> {
     }
 }
 
+/// 识别常见的生图模型 ID（供目录分组与 `/v1/images/generations` 媒体门禁判断）。
+pub fn looks_like_image_model(id: &str) -> bool {
+    let lower = bare_model(id).to_ascii_lowercase();
+    lower.contains("gpt-image")
+        || lower.contains("dall-e")
+        || lower.contains("flux")
+        || lower.contains("kolors")
+        || lower.contains("imagen")
+        || lower.contains("seedream")
+        || lower.contains("cogview")
+        || lower.contains("wanx")
+        || lower.contains("qwen-image")
+        || lower.contains("ideogram")
+        || lower.contains("recraft")
+        || lower.contains("-image")
+        || lower.ends_with("/image")
+}
+
 pub struct ProviderGate {
     db: Arc<Db>,
     members: Option<Arc<ChannelMembers>>,
@@ -78,19 +96,23 @@ impl ChannelGate for ProviderGate {
     }
 
     fn owns(&self, cap: Capability, base_model: &str) -> bool {
-        cap == Capability::Chat
+        matches!(cap, Capability::Chat | Capability::Image)
             && enabled(&self.db, self.members.as_deref())
                 .iter()
                 .any(|p| p.serves(base_model))
     }
 
     fn models(&self, cap: Capability) -> Vec<String> {
-        if cap != Capability::Chat {
+        if !matches!(cap, Capability::Chat | Capability::Image) {
             return Vec::new();
         }
+        let want_image = cap == Capability::Image;
         let mut out: Vec<String> = Vec::new();
         for p in enabled(&self.db, self.members.as_deref()) {
             for m in p.models {
+                if looks_like_image_model(&m) != want_image {
+                    continue;
+                }
                 if !out.iter().any(|e| e.eq_ignore_ascii_case(&m)) {
                     out.push(m);
                 }
@@ -100,7 +122,9 @@ impl ChannelGate for ProviderGate {
     }
 
     fn media_ready(&self) -> bool {
-        false
+        enabled(&self.db, self.members.as_deref())
+            .iter()
+            .any(|p| p.models.iter().any(|m| looks_like_image_model(m)))
     }
 
     fn claims_bare(&self, model: &str) -> bool {
@@ -330,6 +354,15 @@ impl ProviderLane {
 
 impl Lane for ProviderLane {
     fn acquire<'a>(&'a self, model: &'a str) -> BoxFuture<'a, Result<Credential, UpstreamError>> {
+        self.acquire_preferred(model, None, &[])
+    }
+
+    fn acquire_preferred<'a>(
+        &'a self,
+        model: &'a str,
+        preferred_label: Option<&'a str>,
+        exclude_labels: &'a [String],
+    ) -> BoxFuture<'a, Result<Credential, UpstreamError>> {
         Box::pin(async move {
             let want = self.strip(model).to_string();
             let providers = self.serving_pool();
@@ -362,23 +395,38 @@ impl Lane for ProviderLane {
                 st.prune(now);
                 let m = want.to_ascii_lowercase();
                 let sticky = st.sticky.get(&m).cloned();
+                let pref = preferred_label.map(str::trim).filter(|s| !s.is_empty());
                 let mut order: Vec<&KeyProvider> = Vec::with_capacity(serving.len());
-                if let Some(s) = &sticky {
+                if let Some(p_lbl) = pref {
                     order.extend(
                         serving
                             .iter()
                             .copied()
-                            .filter(|p| p.name.eq_ignore_ascii_case(s)),
+                            .filter(|p| p.name.eq_ignore_ascii_case(p_lbl)),
                     );
+                }
+                if let Some(s) = &sticky {
+                    order.extend(serving.iter().copied().filter(|p| {
+                        p.name.eq_ignore_ascii_case(s)
+                            && pref.is_none_or(|p_lbl| !p.name.eq_ignore_ascii_case(p_lbl))
+                    }));
                 }
                 order.extend(serving.iter().copied().filter(|p| {
                     sticky
                         .as_deref()
                         .is_none_or(|s| !p.name.eq_ignore_ascii_case(s))
+                        && pref.is_none_or(|p_lbl| !p.name.eq_ignore_ascii_case(p_lbl))
                 }));
+                let is_excluded = |name: &str| {
+                    exclude_labels
+                        .iter()
+                        .any(|ex| ex.trim().eq_ignore_ascii_case(name))
+                };
                 let free = order.iter().copied().find(|p| {
                     let key = p.name.to_ascii_lowercase();
-                    !st.down.contains_key(&key) && !st.cooled.contains_key(&(key, m.clone()))
+                    !is_excluded(&p.name)
+                        && !st.down.contains_key(&key)
+                        && !st.cooled.contains_key(&(key, m.clone()))
                 });
                 match free {
                     Some(p) => Ok((*p).clone()),
@@ -397,6 +445,10 @@ impl Lane for ProviderLane {
                                             h.reason,
                                             h.until.saturating_duration_since(now).as_secs()
                                         )
+                                    })
+                                    .or_else(|| {
+                                        is_excluded(&p.name)
+                                            .then(|| format!("{}：本次已试过", p.name))
                                     })
                             })
                             .collect::<Vec<_>>()
@@ -546,6 +598,42 @@ impl Upstream for ProviderUpstream {
                 })?;
             let target = build_provider_target(p, credential, request);
             wire::execute(&target, request, on_delta).await
+        })
+    }
+
+    fn image<'a>(
+        &'a self,
+        credential: &'a Credential,
+        request: &'a crate::images::ImageRequest,
+    ) -> BoxFuture<'a, Result<crate::images::GeneratedImage, UpstreamError>> {
+        Box::pin(async move {
+            let p = key_providers::find_by_name(&self.db, &credential.label)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    key_providers::list(&self.db).ok().and_then(|all| {
+                        all.into_iter()
+                            .find(|item| item.name.eq_ignore_ascii_case(&credential.label))
+                    })
+                })
+                .ok_or_else(|| {
+                    UpstreamError::new(
+                        UpstreamKind::Upstream,
+                        404,
+                        format!("供应商「{}」刚被删掉了", credential.label),
+                    )
+                })?;
+            let target = wire::Target {
+                name: p.name,
+                base_url: p.base_url,
+                api_key: credential.access_token.clone(),
+                format: p.api_format,
+                auth: p.auth_field,
+                upstream_model: base_model(&request.model, &[]).to_string(),
+                extra_headers: Vec::new(),
+                claude_oauth: None,
+            };
+            wire::generate_image(&target, request).await
         })
     }
 }
@@ -746,5 +834,22 @@ mod tests {
             target.extra_headers,
             vec![("anthropic-beta".into(), "context-1m-2025-08-07".into())]
         );
+    }
+
+    #[test]
+    fn provider_gate_exposes_image_models_and_media_ready() {
+        let (db, _) = setup(&[(
+            "img-prov",
+            &["deepseek-v4-pro", "gpt-image-1", "flux-1-schnell"],
+        )]);
+        let gate = ProviderGate { db, members: None };
+        assert!(gate.media_ready());
+        assert_eq!(gate.models(Capability::Chat), vec!["deepseek-v4-pro"]);
+        assert_eq!(
+            gate.models(Capability::Image),
+            vec!["gpt-image-1", "flux-1-schnell"]
+        );
+        assert!(gate.owns(Capability::Image, "gpt-image-1"));
+        assert!(gate.owns(Capability::Image, "deepseek-v4-pro"));
     }
 }

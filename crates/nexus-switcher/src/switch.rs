@@ -107,10 +107,11 @@ impl Switcher {
     /// 没在切的时候换是安全的——`Cursor` 只是路径，每次操作现开现关，没有长连接要交接。
     pub fn retarget(&self, cursor: Cursor) -> Result<()> {
         if self.running.load(Ordering::SeqCst) {
-            return Err(
-                AppError::new(ErrorCode::Busy, "切号正在进行，等它结束再改 Cursor 目录。")
-                    .with_hint("改目录会换掉登录态库的路径，不能和切号叠在一起。"),
-            );
+            return Err(AppError::new(
+                ErrorCode::Busy,
+                "切号正在进行，等它结束再改 Grok Build 桌面端（Cursor）目录。",
+            )
+            .with_hint("改目录会换掉登录态库的路径，不能和切号叠在一起。"));
         }
         let control = Arc::new(cursor.control()) as Arc<dyn CursorControl>;
         *self.cursor.write().expect("cursor") = cursor;
@@ -159,6 +160,7 @@ impl Switcher {
             machine_id_short: ids.short(),
             has_original_machine: self.original_machine()?.is_some(),
             cursor_running: self.ctl().is_running().unwrap_or(false),
+            hot_switch_supported: self.ctl().supports_hot_login(),
             current,
             check,
         })
@@ -182,10 +184,11 @@ impl Switcher {
     pub fn capture_current(&self, note: Option<&str>) -> Result<crate::model::SwitchProfile> {
         let auth = self.cur().state.read_auth()?;
         if auth.email().is_none() {
-            return Err(
-                AppError::new(ErrorCode::ProfileIncomplete, "Cursor 当前没有登录账号。")
-                    .with_hint("先在 Cursor 里登录一个号，再回来收录。"),
-            );
+            return Err(AppError::new(
+                ErrorCode::ProfileIncomplete,
+                "Grok Build 桌面端（Cursor）当前没有登录账号。",
+            )
+            .with_hint("先在 Grok Build 桌面端（或 Cursor）里登录一个号，再回来收录。"));
         }
         // 第一次动手之前，把这台真机的原始机器码存下来。
         self.ensure_original_saved()?;
@@ -241,11 +244,11 @@ impl Switcher {
                 ErrorCode::CursorSchemaDrift,
                 check
                     .explain()
-                    .unwrap_or_else(|| "Cursor 状态库不可写。".into()),
+                    .unwrap_or_else(|| "Grok Build 桌面端（Cursor）状态库不可写。".into()),
             )
             // 提示不重复 `explain()` 已经说过的那句「降级为只读」—— 它俩会被界面前后
             // 贴在一起显示，同一句话说两遍读起来像是出了两个错。这里只补下一步。
-            .with_hint("在适配之前，可以直接在 Cursor 里手动登录这个号。"));
+            .with_hint("在适配之前，可以直接在编辑器里手动登录这个号。"));
         }
 
         progress(SwitchProgress::Started {
@@ -256,17 +259,36 @@ impl Switcher {
         let mut wrote_auth = false;
 
         let running = self.ctl().is_running().unwrap_or(false);
-        let hot = options.use_hot(running);
+        let hot_supported = self.ctl().supports_hot_login();
+        let hot = options.use_hot(running) && hot_supported;
 
         let outcome = if hot {
-            self.switch_hot(
+            match self.switch_hot(
                 &profile.email,
                 id,
                 &target,
                 progress,
                 &mut backup_id,
                 &mut wrote_auth,
-            )
+            ) {
+                Ok(done) => Ok(done),
+                Err(err) if !wrote_auth => {
+                    // 若服务端下发了深链登录拦截或深链在限时内未生效，且尚未改写本地登录态，
+                    // 直接无缝降级为重启写库（复用同一份备份），避免卡死报错。
+                    tracing::warn!(%err, "热切未能生效，自动无缝降级为重启写库");
+                    self.switch_cold(
+                        &profile.email,
+                        id,
+                        &target,
+                        &profile.machine_ids,
+                        options,
+                        progress,
+                        &mut backup_id,
+                        &mut wrote_auth,
+                    )
+                }
+                Err(err) => Err(err),
+            }
         } else {
             self.switch_cold(
                 &profile.email,
@@ -414,20 +436,22 @@ impl Switcher {
             self.ensure_original_saved()?;
         }
 
-        // 1) 备份当前登录态。
-        let current = self.cur().state.read_auth()?;
-        match self
-            .backups
-            .create(&current, BackupReason::PreSwitch, self.keep())?
-        {
-            Some(b) => {
-                *backup_id = Some(b.id.clone());
-                progress(SwitchProgress::BackedUp {
-                    backup_id: b.id,
-                    email: b.email,
-                });
+        // 1) 备份当前登录态（若热切降级进来已经存好，复用同一份，不重复备份）。
+        if backup_id.is_none() {
+            let current = self.cur().state.read_auth()?;
+            match self
+                .backups
+                .create(&current, BackupReason::PreSwitch, self.keep())?
+            {
+                Some(b) => {
+                    *backup_id = Some(b.id.clone());
+                    progress(SwitchProgress::BackedUp {
+                        backup_id: b.id,
+                        email: b.email,
+                    });
+                }
+                None => progress(SwitchProgress::BackupSkipped),
             }
-            None => progress(SwitchProgress::BackupSkipped),
         }
 
         // 2) 退出 Cursor，等进程真的消失。
@@ -506,11 +530,11 @@ impl Switcher {
             if Instant::now() >= deadline {
                 return Err(AppError::new(
                     ErrorCode::CursorControl,
-                    "热登录已发出，但 Cursor 没有在限时内吃进新登录态。",
+                    "热登录已发出，但 Grok Build 桌面端（Cursor）没有在限时内吃进新登录态。",
                 )
                 .with_hint(
-                    "确认 Cursor 在前台且 `cursor://` 协议可用；也可以打开设置里的\
-                     「切换时同时切机器码」改走冷切（会重启 Cursor）。",
+                    "确认编辑器在前台且深链协议（grok-build:// 或 cursor://）可用；也可以打开\
+                     「切号时重置机器码」改走冷切（会重启编辑器）。",
                 ));
             }
             std::thread::sleep(HOT_CONFIRM_POLL);
@@ -807,7 +831,10 @@ mod tests {
         let h = Harness::new();
         let err = h.switcher.capture_current(None).unwrap_err();
         assert_eq!(err.code, ErrorCode::ProfileIncomplete);
-        assert!(err.hint.unwrap().contains("先在 Cursor 里登录"));
+        assert!(err
+            .hint
+            .unwrap()
+            .contains("先在 Grok Build 桌面端（或 Cursor）里登录"));
     }
 
     /// 仅会话的号：同一把 JWT 写在两格。这就是 Cursor 自己续期之后的盘上稳态
@@ -1516,5 +1543,82 @@ mod tests {
         h.switcher.retarget(Cursor::at(&other)).unwrap();
         assert_eq!(h.switcher.cursor().paths.user_dir, other);
         assert_ne!(h.switcher.cursor().paths.user_dir, old);
+    }
+
+    #[test]
+    fn grok_build_333_skips_hot_login_and_switches_via_clean_restart() {
+        let h = Harness::new();
+        h.fake.disable_hot_login();
+        h.login_as("a@example.com");
+        h.switcher.capture_current(None).unwrap();
+        h.state().write_auth(&auth("b@example.com"), true).unwrap();
+        let b = h.switcher.capture_current(None).unwrap();
+        h.login_as("a@example.com");
+
+        assert!(!h.switcher.overview().unwrap().hot_switch_supported);
+
+        let events = std::cell::RefCell::new(Vec::new());
+        let out = h
+            .switcher
+            .switch_to(&b.id, SwitchOptions::default(), &|e| {
+                events.borrow_mut().push(e)
+            })
+            .unwrap();
+
+        assert!(!out.hot, "3.33+ 应直接走重启写库，不再发失效热登录");
+        assert!(!out.machine_switched, "默认不动机器码");
+        assert!(out.cursor_relaunched);
+        assert_eq!(h.fake.inject_count(), 0, "不得浪费时间尝试深链热切");
+        assert_eq!(h.fake.quit_count(), 1);
+        assert_eq!(h.fake.launch_count(), 1);
+        assert_eq!(
+            names(&events.borrow()),
+            vec![
+                "started",
+                "backedUp",
+                "cursorQuit",
+                "authWritten",
+                "cursorLaunched",
+                "done",
+            ]
+        );
+        assert_eq!(
+            h.state().read_auth().unwrap().email().as_deref(),
+            Some("b@example.com")
+        );
+    }
+
+    #[test]
+    fn failed_hot_login_automatically_falls_back_to_cold_switch_reusing_backup() {
+        let h = Harness::new();
+        h.fake.fail_inject();
+        h.login_as("a@example.com");
+        h.switcher.capture_current(None).unwrap();
+        h.state().write_auth(&auth("b@example.com"), true).unwrap();
+        let b = h.switcher.capture_current(None).unwrap();
+        h.login_as("a@example.com");
+
+        let events = std::cell::RefCell::new(Vec::new());
+        let out = h
+            .switcher
+            .switch_to(&b.id, SwitchOptions::default(), &|e| {
+                events.borrow_mut().push(e)
+            })
+            .unwrap();
+
+        assert!(!out.hot);
+        assert!(out.cursor_relaunched);
+        assert_eq!(h.fake.quit_count(), 1);
+        assert_eq!(h.fake.launch_count(), 1);
+        // 复用热切前已打好的同一份备份，不重复备份。
+        let backed_up_count = names(&events.borrow())
+            .into_iter()
+            .filter(|s| s == "backedUp")
+            .count();
+        assert_eq!(backed_up_count, 1);
+        assert_eq!(
+            h.state().read_auth().unwrap().email().as_deref(),
+            Some("b@example.com")
+        );
     }
 }

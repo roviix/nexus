@@ -233,7 +233,7 @@ export function AccountInspector({
 
 /** 未托管的号只在一个场景里出现：那个场景在「所在池」里叫什么。 */
 const SCENE_ROW_LABEL: Partial<Record<AccountView["placement"]["kind"], string>> = {
-  switcher: "切号池",
+  switcher: "桌面切号",
   gateway: "网关号池",
 };
 

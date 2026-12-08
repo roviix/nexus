@@ -814,13 +814,16 @@ pub async fn accounts_add_to_switch_book(
     if !account.can_write_cursor_login() {
         return Err(AppError::new(
             ErrorCode::ProfileIncomplete,
-            format!("{} 不能写进 Cursor 的登录态。", account.email),
+            format!(
+                "{} 不能写进 Grok Build 桌面端（Cursor）的登录态。",
+                account.email
+            ),
         )
         .with_hint(if account.session_only() {
-            "这个号的 session token 已经过期，写进去 Cursor 只会显示掉登录。到凭证页粘一份新的，\
-             或用密码授权一次拿到 refresh_token。"
+            "这个号的 session token 已经过期，写进去编辑器只会显示掉登录。到凭证页粘一份新的，\
+             或点击「授权」在隐私窗口完成 Grok Build 登录以拿到 refresh_token。"
         } else {
-            "切号要一把活着的会话：粘一份 session token，或授权一次拿到 refresh_token。"
+            "切号要一把活着的会话：粘一份 session token，或点击「授权」拿到 refresh_token。"
         }));
     }
 
@@ -838,8 +841,16 @@ pub async fn accounts_add_to_switch_book(
         None => session.access_token.clone(),
     };
 
+    let canonical_email = account
+        .usage
+        .as_ref()
+        .and_then(|u| u.email.as_deref())
+        .map(str::trim)
+        .filter(|e| e.contains('@'))
+        .unwrap_or(&account.email);
+
     let mut bundle = AuthBundle::new();
-    bundle.insert("cursorAuth/cachedEmail", &account.email);
+    bundle.insert("cursorAuth/cachedEmail", canonical_email);
     bundle.insert("cursorAuth/accessToken", session.access_token.expose());
     bundle.insert("cursorAuth/refreshToken", refresh.expose());
     bundle.insert("cursorAuth/cachedUserId", &session.user_id);

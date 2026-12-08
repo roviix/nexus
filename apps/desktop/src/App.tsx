@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
-import { app } from "./ipc/api";
+import { app, onAppNavigate, onGatewayStateEvent } from "./ipc/api";
 import type { AppStatus } from "./ipc/types";
+import { gatewayChanged } from "./relay/gatewayBus";
 import { AccountsPage } from "./pages/AccountsPage";
 import { ConnectPage } from "./pages/ConnectPage";
 import { ModelsPage } from "./pages/ModelsPage";
@@ -96,10 +97,34 @@ function Shell() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // 只有桌面模式下「Cursor 都找不到」才在导航上挂红点；无头服务端本来就不装 Cursor。
   const isServer = IS_WEB_ADMIN || status?.runtimeMode === "server";
-  const broken = !isServer && status != null && !status.cursor.dbPresent;
   const settings = sectionMeta("settings");
+
+  useEffect(() => {
+    if (isServer) return;
+    let offGw: (() => void) | undefined;
+    let offNav: (() => void) | undefined;
+    try {
+      void onGatewayStateEvent((st) => gatewayChanged(st))
+        .then((fn) => {
+          offGw = fn;
+        })
+        .catch(() => {});
+      void onAppNavigate((hash) => {
+        if (hash) window.location.hash = hash;
+      })
+        .then((fn) => {
+          offNav = fn;
+        })
+        .catch(() => {});
+    } catch {
+      // 非 Tauri 预览/单测环境下跳过事件监听。
+    }
+    return () => {
+      offGw?.();
+      offNav?.();
+    };
+  }, [isServer]);
 
   return (
     <div className={`shell${isMobile ? " is-mobile" : ""}`}>
@@ -188,7 +213,6 @@ function Shell() {
           >
             <Icon name={settings.icon} className="nav-icon" />
             <span>{settings.label}</span>
-            {broken ? <span className="nav-badge" title="有需要处理的问题" /> : null}
           </button>
         </nav>
       )}
@@ -196,12 +220,12 @@ function Shell() {
       {/* 主视图画布（直接拉满到顶） */}
       <div className="workspace-container">
         <main className={`main${route.section === "playground" ? " main-flush" : ""}`}>
-          {route.section === "overview" ? <OverviewPage onGo={navigate} cursorMissing={broken} /> : null}
+          {route.section === "overview" ? <OverviewPage onGo={navigate} /> : null}
           {route.section === "channels" ? <ChannelsPage route={route} onGo={navigate} /> : null}
           {route.section === "models" ? <ModelsPage route={route} onGo={navigate} /> : null}
           {route.section === "playground" ? <PlaygroundPage route={route} onGo={navigate} /> : null}
           {route.section === "connect" ? <ConnectPage route={route} onGo={navigate} /> : null}
-          {route.section === "gateway" ? <OverviewPage onGo={navigate} cursorMissing={broken} /> : null}
+          {route.section === "gateway" ? <OverviewPage onGo={navigate} /> : null}
           {route.section === "accounts" ? <AccountsPage route={route} onGo={navigate} /> : null}
           {route.section === "switcher" ? <SwitcherPage route={route} onGo={navigate} /> : null}
           {route.section === "panel" ? <CursorPanelPage route={route} onGo={navigate} /> : null}

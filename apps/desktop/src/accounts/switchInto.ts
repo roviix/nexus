@@ -31,7 +31,11 @@ export interface SwitchPlan {
 export async function readSwitchPlan(): Promise<SwitchPlan> {
   const [overview, status] = await Promise.all([switcher.overview(), app.status()]);
   return {
-    kind: switchKind(overview.cursorRunning, status.switchMachineIds),
+    kind: switchKind(
+      overview.cursorRunning,
+      status.switchMachineIds,
+      overview.hotSwitchSupported ?? true,
+    ),
     cursorRunning: overview.cursorRunning,
     blockedReason: overview.check.writable ? null : overview.check.blockedReason || "Cursor 状态库写不了，暂时不能切号",
   };

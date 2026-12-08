@@ -11,21 +11,28 @@ export interface SwitchPoolEntry {
 
 /**
  * 一次切号会怎么走，和后端的判据一一对应：
- * - `hot`：Cursor 在跑、不重置机器码 → 热切，不退出 Cursor，十秒内换成新号；
- * - `reset`：勾了「切号时重置机器码」→ 退出 Cursor、换机器码、再启动；
- * - `launch`：Cursor 没在跑 → 写好登录态后把它启动起来。
+ * - `hot`：旧版客户端在跑、不重置机器码且支持深链热登录 → 不退出，十秒内换成新号；
+ * - `restart`：Grok Build 3.33+ 等版本在跑、不重置机器码 → 退出、写盘、再重启（不动机器码）；
+ * - `reset`：勾了「切号时重置机器码」→ 退出、换机器码、再启动；
+ * - `launch`：客户端没在跑 → 写好登录态后把它启动起来。
  *
  * 界面上的键名、确认框正文都从这里取，三处说法不会各说各的。
  */
-export type SwitchKind = "hot" | "reset" | "launch";
+export type SwitchKind = "hot" | "restart" | "reset" | "launch";
 
-export function switchKind(cursorRunning: boolean, resetMachine: boolean): SwitchKind {
+export function switchKind(
+  cursorRunning: boolean,
+  resetMachine: boolean,
+  hotSupported = true,
+): SwitchKind {
   if (resetMachine) return "reset";
-  return cursorRunning ? "hot" : "launch";
+  if (!cursorRunning) return "launch";
+  return hotSupported ? "hot" : "restart";
 }
 
 export const SWITCH_ACTION_LABEL: Record<SwitchKind, string> = {
   hot: "热切上号",
+  restart: "重启并换号",
   reset: "重启并换号",
   launch: "切换并启动",
 };
@@ -36,17 +43,19 @@ export const SWITCH_ACTION_LABEL: Record<SwitchKind, string> = {
  */
 export const HOT_SWITCH_ARM_MS = 3000;
 
-/** 确认框正文：一句话说清这次切号对 Cursor 做什么。 */
+/** 确认框正文：一句话说清这次切号对 Grok Build 桌面端（Cursor）做什么。 */
 export function switchConsequence(kind: SwitchKind, cursorRunning: boolean): string {
   switch (kind) {
     case "hot":
-      return "Cursor 不会重启，十秒内换成这个号。";
+      return "Grok Build 桌面端（Cursor）不会重启，十秒内换成这个号。";
+    case "restart":
+      return "当前桌面端版本需要重启才能生效（不会改动机器码）。未保存的改动请先保存。";
     case "reset":
       return cursorRunning
-        ? "会退出 Cursor、重置机器码，再重新启动。未保存的改动请先保存。"
-        : "会重置机器码，然后启动 Cursor。";
+        ? "会退出 Grok Build 桌面端（Cursor）、重置机器码，再重新启动。未保存的改动请先保存。"
+        : "会重置机器码，然后启动 Grok Build 桌面端（Cursor）。";
     default:
-      return "Cursor 没在运行，写好登录态后会自动启动它。";
+      return "Grok Build 桌面端（Cursor）没在运行，写好登录态后会自动启动它。";
   }
 }
 
@@ -192,13 +201,16 @@ export function buildUnifiedSwitchList(
 
   const entries: UnifiedSwitchEntry[] = [];
 
+  const currentLower = currentEmail?.trim().toLowerCase() || null;
+
   for (const key of allEmails) {
     const prof = profileByEmail.get(key) ?? null;
     const acct = accountByEmail.get(key) ?? null;
     const email = prof?.email ?? acct?.email ?? key;
+    const usageEmail = acct?.usage?.email?.trim().toLowerCase() ?? null;
     const isCurrent =
       Boolean(prof?.isCurrent) ||
-      (currentEmail ? currentEmail.toLowerCase() === key : false);
+      (currentLower != null && (currentLower === key || currentLower === usageEmail));
 
     const canSwitch = prof ? prof.hasAuth : acct ? canAddToSwitchPool(acct) : false;
 

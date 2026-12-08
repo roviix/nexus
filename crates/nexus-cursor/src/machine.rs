@@ -54,9 +54,9 @@ impl MachineIds {
                 Ok(raw) => serde_json::from_str(&raw).map_err(|err| {
                     AppError::new(
                         ErrorCode::CursorSchemaDrift,
-                        format!("Cursor 的 storage.json 解析不了：{err}"),
+                        format!("Grok Build 桌面端（Cursor）的 storage.json 解析不了：{err}"),
                     )
-                    .with_hint("没有改动它。这个文件可能损坏了，可以让 Cursor 重建后再试。")
+                    .with_hint("没有改动它。这个文件可能损坏了，可以让编辑器重建后再试。")
                 })?,
                 // 文件不在才从空对象起：Cursor 会把缺的键补齐。
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),

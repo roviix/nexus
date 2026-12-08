@@ -384,7 +384,46 @@ impl Accounts {
         let now = now_iso();
         let json = serde_json::to_string(usage)?;
         let via_api_key = usage.via.as_deref() == Some("apiKey");
+        let server_email = usage
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| e.contains('@') && !e.is_empty())
+            .map(|e| e.to_ascii_lowercase());
         self.db.with(|c| {
+            // 若上游 /api/auth/me 返回的真实邮箱与当初录入/导入时的邮箱不同（例如换绑或标签录错），
+            // 且库里没有别的账号占用这个真实邮箱，则自动把主邮箱同步为服务端真实邮箱，并把旧邮箱记入空备注，
+            // 避免切进桌面端后显示的邮箱与账号库对不上、让人误以为切串了号。
+            if let Some(real_email) = server_email.as_deref() {
+                let current: Option<(String, Option<String>)> = c
+                    .query_row(
+                        "SELECT email, note FROM accounts WHERE id = ?1",
+                        [id.as_str()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .ok();
+                if let Some((old_email, old_note)) = current {
+                    if !old_email.eq_ignore_ascii_case(real_email) {
+                        let taken: bool = c
+                            .query_row(
+                                "SELECT 1 FROM accounts WHERE LOWER(email) = LOWER(?1) AND id != ?2 LIMIT 1",
+                                rusqlite::params![real_email, id.as_str()],
+                                |_| Ok(true),
+                            )
+                            .unwrap_or(false);
+                        if !taken {
+                            let next_note = match old_note.as_deref().map(str::trim) {
+                                Some(n) if !n.is_empty() => old_note,
+                                _ => Some(format!("原记录邮箱 {old_email}")),
+                            };
+                            let _ = c.execute(
+                                "UPDATE accounts SET email = ?2, note = ?3 WHERE id = ?1",
+                                rusqlite::params![id.as_str(), real_email, next_note],
+                            );
+                        }
+                    }
+                }
+            }
             c.execute(
                 "UPDATE accounts SET
                    usage_json = ?2, membership = ?3, last_checked_at = ?4,
@@ -1451,5 +1490,45 @@ mod tests {
         // 序列化给前端的那份同样干净。
         let json = serde_json::to_string(&accounts.list().unwrap()).unwrap();
         assert!(!json.contains("SUPER-SECRET"));
+    }
+
+    #[test]
+    fn record_usage_syncs_server_email_and_preserves_old_email_in_note() {
+        let (accounts, _) = setup();
+        let a = accounts
+            .upsert(with_refresh("old-label@gmail.com"))
+            .unwrap();
+        let other = accounts.upsert(with_refresh("taken@gmail.com")).unwrap();
+
+        accounts
+            .record_usage(
+                &a.id,
+                &AccountUsage {
+                    fetched_at: now_iso(),
+                    email: Some("RealServer@gmail.com".into()),
+                    plan: Some("premium".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let updated = accounts.get(&a.id).unwrap();
+        assert_eq!(updated.email, "realserver@gmail.com");
+        assert_eq!(
+            updated.note.as_deref(),
+            Some("原记录邮箱 old-label@gmail.com")
+        );
+
+        // 若服务端邮箱已被另一账号占用，不强行覆盖导致冲突。
+        accounts
+            .record_usage(
+                &a.id,
+                &AccountUsage {
+                    fetched_at: now_iso(),
+                    email: Some(other.email.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(accounts.get(&a.id).unwrap().email, "realserver@gmail.com");
     }
 }

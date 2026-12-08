@@ -8,7 +8,28 @@
  * 归档之后调一次 `accountsChanged()`，页签上的数就跟着变。
  */
 import { useEffect, useState } from "react";
-import { accounts, antigravity, chatgpt, claude, grok, keyProviders, kiro, qoder, zcode } from "../../ipc/api";
+import {
+  accounts,
+  antigravity,
+  catpaw,
+  chatgpt,
+  claude,
+  copilot,
+  doubao,
+  geminiWeb,
+  grok,
+  keyProviders,
+  kimiWork,
+  kiro,
+  minimax,
+  qoder,
+  quick,
+  stepcode,
+  tabbit,
+  trae,
+  workbuddy,
+  zcode,
+} from "../../ipc/api";
 import type { AccountPlatform } from "../../shell/nav";
 
 export type PlatformCounts = Partial<Record<AccountPlatform, number>>;
@@ -26,6 +47,17 @@ const COUNTERS: Array<[AccountPlatform, () => Promise<number>]> = [
   ["qoder", async () => (await qoder.list()).length],
   ["claude", async () => (await claude.list()).length],
   ["antigravity", async () => (await antigravity.list()).length],
+  ["doubao", async () => (await doubao.list()).length],
+  ["workbuddy", async () => (await workbuddy.list()).length],
+  ["copilot", async () => (await copilot.list()).length],
+  ["trae", async () => (await trae.list()).length],
+  ["tabbit", async () => (await tabbit.list()).length],
+  ["quick", async () => (await quick.list()).length],
+  ["kimi-work", async () => (await kimiWork.list()).length],
+  ["minimax-code", async () => (await minimax.list()).length],
+  ["stepcode", async () => (await stepcode.list()).length],
+  ["catpaw", async () => (await catpaw.list()).length],
+  ["gemini-web", async () => (await geminiWeb.list()).length],
   ["provider", async () => (await keyProviders.list()).length],
 ];
 

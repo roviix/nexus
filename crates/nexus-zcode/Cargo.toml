@@ -27,4 +27,5 @@ libc = "0.2"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 tempfile = "3"

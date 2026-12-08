@@ -112,6 +112,56 @@ fn rules(tool: Tool) -> &'static [Rule] {
             "DSH_HOME",
             "DeepSeek Harness 会去读这个目录里的配置和凭证，接入写在 ~/.dsh 的那份不生效。",
         )],
+        Tool::GeminiCli => &[
+            Rule::Exact(
+                "GEMINI_CLI_HOME",
+                "Gemini CLI 会去读这个目录里的配置，接入写在 ~/.gemini 的那份不生效。",
+            ),
+            Rule::Exact(
+                "GOOGLE_GEMINI_BASE_URL",
+                "终端里的这个变量会覆盖 ~/.gemini/.env 里写入的网关地址。",
+            ),
+            Rule::Exact(
+                "GEMINI_API_KEY",
+                "终端里的这把密钥会覆盖 ~/.gemini/.env 里的网关口令。",
+            ),
+            Rule::Exact(
+                "GOOGLE_GENAI_USE_VERTEXAI",
+                "开启后 Gemini CLI 会改走 Google Vertex AI，不经过本地网关。",
+            ),
+        ],
+        Tool::QwenCode => &[
+            Rule::Exact(
+                "OPENAI_BASE_URL",
+                "终端里的这个变量会覆盖 ~/.qwen/.env 里写入的网关地址。",
+            ),
+            Rule::Exact(
+                "OPENAI_API_KEY",
+                "终端里的这把密钥会覆盖 ~/.qwen/.env 里的网关口令。",
+            ),
+        ],
+        Tool::Zed => &[Rule::Exact(
+            "ZED_CONFIG_DIR",
+            "Zed 会去读这个目录里的 settings.json，接入写的那份不生效。",
+        )],
+        Tool::WorkBuddy => &[Rule::Exact(
+            "CODEBUDDY_ENDPOINT",
+            "终端里的这个变量可能覆盖 WorkBuddy / CodeBuddy 的请求地址。",
+        )],
+        Tool::Kimi => &[
+            Rule::Exact(
+                "KIMI_SHARE_DIR",
+                "Kimi CLI 会去读这个目录里的 config.toml，接入写在 ~/.kimi 的那份不生效。",
+            ),
+            Rule::Exact(
+                "KIMI_API_KEY",
+                "终端里的这把密钥可能覆盖 ~/.kimi/config.toml 里的网关口令。",
+            ),
+            Rule::Exact(
+                "KIMI_MODEL_NAME",
+                "终端里的这个变量会覆盖 Kimi CLI 的默认模型名。",
+            ),
+        ],
     }
 }
 
@@ -198,6 +248,12 @@ pub fn env_conflicts(tool: Tool, home: &Path) -> Vec<EnvConflict> {
     scan(tool, home, std::env::vars())
 }
 
+/// 只扫描目标家目录下的 shell 启动文件与客户端配置（不混入当前宿主进程环境变量），
+/// 供 Windows 下检查 WSL 发行版内的冲突环境变量使用。
+pub fn env_conflicts_in_home(tool: Tool, home: &Path) -> Vec<EnvConflict> {
+    scan(tool, home, std::iter::empty())
+}
+
 fn scan(tool: Tool, home: &Path, vars: impl Iterator<Item = (String, String)>) -> Vec<EnvConflict> {
     let rules = rules(tool);
     let effect_of = |name: &str| rules.iter().find_map(|r| r.matches(name));
@@ -279,7 +335,14 @@ fn scan(tool: Tool, home: &Path, vars: impl Iterator<Item = (String, String)>) -
             let auth_file = grok_dir.join("auth.json");
             if let Ok(text) = std::fs::read_to_string(&auth_file) {
                 if let Ok(serde_json::Value::Object(root)) = serde_json::from_str(&text) {
-                    let has_session = [
+                    let non_empty_str = |map: &serde_json::Map<String, serde_json::Value>,
+                                         k: &str| {
+                        map.get(k)
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .is_some_and(|s| !s.is_empty())
+                    };
+                    let has_flat_session = [
                         "access_token",
                         "refresh_token",
                         "id_token",
@@ -287,13 +350,21 @@ fn scan(tool: Tool, home: &Path, vars: impl Iterator<Item = (String, String)>) -
                         "refreshToken",
                     ]
                     .iter()
-                    .any(|k| {
-                        root.get(*k)
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::trim)
-                            .is_some_and(|s| !s.is_empty())
+                    .any(|k| non_empty_str(&root, k));
+                    let has_scoped_session = root.values().any(|val| {
+                        val.as_object().is_some_and(|entry| {
+                            [
+                                "key",
+                                "access_token",
+                                "refresh_token",
+                                "accessToken",
+                                "refreshToken",
+                            ]
+                            .iter()
+                            .any(|k| non_empty_str(entry, k))
+                        })
                     });
-                    if has_session {
+                    if has_flat_session || has_scoped_session {
                         out.push(EnvConflict {
                             name: "auth.json".into(),
                             value: "已登录会话".into(),

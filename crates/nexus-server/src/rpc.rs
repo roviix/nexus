@@ -35,6 +35,8 @@ pub mod events {
     pub const ANTIGRAVITY_LOGIN: &str = "antigravity://login";
     pub const GROK_LOGIN: &str = "grok://login";
     pub const KIRO_LOGIN: &str = "kiro://login";
+    pub const QODER_LOGIN: &str = "qoder://login";
+    pub const ZCODE_LOGIN: &str = "zcode://login";
     pub const ACCOUNT_REFRESHED: &str = "accounts://refreshed";
     pub const ACCOUNT_PROVISIONED: &str = "accounts://provisioned";
     pub const GATEWAY_TRY: &str = "gateway://try";
@@ -343,6 +345,13 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
             ok(state
                 .gateway
                 .set_account_channels(&platform, &account_id, &channels)?)
+        }
+        "gateway_ensure_default_channel" => {
+            let platform: String = arg(&args, "platform")?;
+            let account_ids: Vec<String> = arg(&args, "accountIds")?;
+            ok(state
+                .gateway
+                .ensure_accounts_in_default_channel(&platform, &account_ids)?)
         }
         "gateway_platform_set_current" => {
             let platform: String = arg(&args, "platform")?;
@@ -1185,6 +1194,28 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
         }
         "grok_models" => ok(state.grok.manifest()),
         "grok_refresh_models" => ok(state.grok.refresh_models_any().await?),
+        "grok_active_client" => {
+            let home = std::env::var_os("GROK_HOME")
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| state.home_dir.join(".grok"));
+            ok(state.grok.active_client(&home)?)
+        }
+        "grok_switch_to_client" => {
+            let id = GrokAccountId::from_raw(arg::<String>(&args, "id")?);
+            let home = std::env::var_os("GROK_HOME")
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| state.home_dir.join(".grok"));
+            let outcome = state.grok.switch_to_client(&id, &home).await?;
+            activity::info(
+                &state.db,
+                "grok",
+                Some(&outcome.label),
+                "已切号至本机 Grok Build CLI",
+            );
+            ok(outcome)
+        }
 
         // ── Kiro 账号池 ─────────────────────────────────────────────────────
         "kiro_list" => ok(state.kiro.list()?),
@@ -1316,6 +1347,49 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
 
         // ── ZCode 账号池 ────────────────────────────────────────────────────
         "zcode_list" => ok(state.zcode.list()?),
+        "zcode_login_start" => {
+            let provider: Option<String> = opt_arg(&args, "provider")?;
+            let note: Option<String> = opt_arg(&args, "note")?;
+            let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+            let started = state.zcode.start_login(provider.as_deref(), note).await?;
+            activity::info(&state.db, "zcode", None, "发起 ZCode 浏览器授权");
+            if started.callback_listening {
+                let zcode = state.zcode.clone();
+                let db = state.db.clone();
+                let hub = state.events.clone();
+                let session_id = started.login_id.clone();
+                tokio::spawn(async move {
+                    if let Ok(accounts) = zcode
+                        .wait_login(&session_id, &|st| {
+                            hub.emit(events::ZCODE_LOGIN, st);
+                        })
+                        .await
+                    {
+                        for a in accounts {
+                            activity::info(
+                                &db,
+                                "zcode",
+                                Some(&a.label()),
+                                "已通过浏览器登录添加 ZCode 账号",
+                            );
+                        }
+                    }
+                });
+            }
+            ok(started)
+        }
+        "zcode_login_cancel" => {
+            state.zcode.cancel_login();
+            Ok(Value::Null)
+        }
+        "zcode_refresh_quota" => {
+            let id = ZcodeAccountId::from_raw(arg::<String>(&args, "id")?);
+            ok(state.zcode.refresh_quota(&id).await?)
+        }
+        "zcode_claim_gifts" => {
+            let id = ZcodeAccountId::from_raw(arg::<String>(&args, "id")?);
+            ok(state.zcode.claim_gifts(&id).await?)
+        }
         "zcode_probe_client" => Ok(json!({
             "present": state.zcode.client_credentials_present(),
             "path": state.zcode.client_credentials_path().display().to_string(),
@@ -1382,6 +1456,58 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
 
         // ── Qoder 账号池 ────────────────────────────────────────────────────
         "qoder_list" => ok(state.qoder.list()?),
+        "qoder_login_start" => {
+            let backend: Option<String> = opt_arg(&args, "backend")?;
+            let note: Option<String> = opt_arg(&args, "note")?;
+            let backend = backend
+                .as_deref()
+                .map(QoderBackend::parse)
+                .unwrap_or(QoderBackend::Cn);
+            let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+            let started = state.qoder.start_login(backend, note)?;
+            activity::info(&state.db, "qoder", None, "发起 Qoder 浏览器授权");
+            if started.callback_listening {
+                let qoder = state.qoder.clone();
+                let db = state.db.clone();
+                let hub = state.events.clone();
+                let session_id = started.login_id.clone();
+                tokio::spawn(async move {
+                    if let Ok(account) = qoder
+                        .wait_login(&session_id, &|st| {
+                            hub.emit(events::QODER_LOGIN, st);
+                        })
+                        .await
+                    {
+                        activity::info(
+                            &db,
+                            "qoder",
+                            Some(&account.label()),
+                            "已通过浏览器登录添加 Qoder 账号",
+                        );
+                    }
+                });
+            }
+            ok(started)
+        }
+        "qoder_login_cancel" => {
+            state.qoder.cancel_login();
+            Ok(Value::Null)
+        }
+        "qoder_probe_local" => ok(state.qoder.probe_local()),
+        "qoder_import_local" => {
+            let note: Option<String> = opt_arg(&args, "note")?;
+            let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+            let report = state.qoder.import_local(note.as_deref()).await?;
+            for a in &report.accounts {
+                activity::info(
+                    &state.db,
+                    "qoder",
+                    Some(&a.label()),
+                    "从本机客户端导入 Qoder 账号",
+                );
+            }
+            ok(report)
+        }
         "qoder_import_text" => {
             let text: String = arg(&args, "text")?;
             let backend: Option<String> = opt_arg(&args, "backend")?;
@@ -1647,7 +1773,15 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
             let cookie: String = arg(&args, "cookie")?;
             let email: Option<String> = opt_arg(&args, "email")?;
             let note: Option<String> = opt_arg(&args, "note")?;
-            ok(state.gemini_web.import_cookie(&cookie, email, note)?)
+            let auto_channel: Option<bool> = opt_arg(&args, "autoChannel")?;
+            let account = state.gemini_web.import_cookie(&cookie, email, note)?;
+            if auto_channel.unwrap_or(true) {
+                let _ = state.gateway.ensure_accounts_in_default_channel(
+                    "gemini-web",
+                    &[account.id.as_str().to_string()],
+                );
+            }
+            ok(account)
         }
         "gemini_web_remove" => {
             let id: String = arg(&args, "id")?;
@@ -1672,6 +1806,792 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
             let id: String = arg(&args, "id")?;
             let note: Option<String> = opt_arg(&args, "note")?;
             ok(state.gemini_web.set_note(&id, note)?)
+        }
+
+        // ── 豆包工作账号池 ──────────────────────────────────────────────────
+        "doubao_list" => ok(state.doubao.list()?),
+        "doubao_import_local" => {
+            let auto_channel: Option<bool> = opt_arg(&args, "autoChannel")?;
+            let report = state.doubao.scan_local_sessions().await?;
+            if auto_channel.unwrap_or(true) && !report.imported.is_empty() {
+                let ids: Vec<String> = report
+                    .imported
+                    .iter()
+                    .map(|a| a.id.as_str().to_string())
+                    .collect();
+                let _ = state
+                    .gateway
+                    .ensure_accounts_in_default_channel("doubao", &ids);
+            }
+            ok(report)
+        }
+        "doubao_import" => {
+            let cookie: String = arg(&args, "cookie")?;
+            let display_name: Option<String> = opt_arg(&args, "displayName")?;
+            let note: Option<String> = opt_arg(&args, "note")?;
+            let auto_channel: Option<bool> = opt_arg(&args, "autoChannel")?;
+            let account = state.doubao.import_cookie(&cookie, display_name, note)?;
+            if auto_channel.unwrap_or(true) {
+                let _ = state.gateway.ensure_accounts_in_default_channel(
+                    "doubao",
+                    &[account.id.as_str().to_string()],
+                );
+            }
+            ok(account)
+        }
+        "doubao_qr_start" => ok(state.doubao.start_qr_login().await?),
+        "doubao_qr_poll" => {
+            let session_id: String = arg(&args, "sessionId")?;
+            let note: Option<String> = opt_arg(&args, "note")?;
+            let auto_channel: Option<bool> = opt_arg(&args, "autoChannel")?;
+            let out = state.doubao.poll_qr_login(&session_id, note).await?;
+            if auto_channel.unwrap_or(true) {
+                if let Some(ref acct) = out.account {
+                    let _ = state.gateway.ensure_accounts_in_default_channel(
+                        "doubao",
+                        &[acct.id.as_str().to_string()],
+                    );
+                }
+            }
+            ok(out)
+        }
+        "doubao_refresh_quota" => {
+            let id: String = arg(&args, "id")?;
+            ok(state.doubao.refresh_quota(&id).await?)
+        }
+        "doubao_checkin" => {
+            let id: String = arg(&args, "id")?;
+            ok(state.doubao.checkin(&id).await?)
+        }
+        "doubao_remove" => {
+            let id: String = arg(&args, "id")?;
+            let label = state
+                .doubao
+                .list()?
+                .into_iter()
+                .find(|a| a.id.as_str() == id)
+                .map(|a| a.label);
+            state.doubao.remove(&id)?;
+            state
+                .gateway
+                .forget_account("doubao", &id, label.as_deref().unwrap_or(""));
+            Ok(Value::Null)
+        }
+        "doubao_set_enabled" => {
+            let id: String = arg(&args, "id")?;
+            let enabled: bool = arg(&args, "enabled")?;
+            ok(state.doubao.set_enabled(&id, enabled)?)
+        }
+        "doubao_set_note" => {
+            let id: String = arg(&args, "id")?;
+            let note: Option<String> = opt_arg(&args, "note")?;
+            ok(state.doubao.set_note(&id, note)?)
+        }
+
+        // ── WorkBuddy 账号池 ────────────────────────────────────────────────
+        "workbuddy_list" => ok(state.workbuddy.list()?),
+        "workbuddy_import_json" => {
+            let text: String = arg(&args, "text")?;
+            let backend: Option<String> = opt_arg(&args, "backend")?;
+            let note: Option<String> = opt_arg(&args, "note")?;
+            let auto_channel: Option<bool> = opt_arg(&args, "autoChannel")?;
+            let hint = backend
+                .as_deref()
+                .map(nexus_workbuddy::WorkbuddyBackend::parse);
+            let imported = state.workbuddy.import_json(&text, hint, note)?;
+            let _ = state.workbuddy.refresh_account(imported.id.as_str()).await;
+            let account = state.workbuddy.get(&imported.id).unwrap_or(imported);
+            if auto_channel.unwrap_or(true) {
+                let _ = state.gateway.ensure_accounts_in_default_channel(
+                    "workbuddy",
+                    &[account.id.as_str().to_string()],
+                );
+            }
+            ok(account)
+        }
+        "workbuddy_import_local" => {
+            let auto_channel: Option<bool> = opt_arg(&args, "autoChannel")?;
+            let report = state.workbuddy.import_local(&state.home_dir)?;
+            if auto_channel.unwrap_or(true) && !report.accounts.is_empty() {
+                let ids: Vec<String> = report
+                    .accounts
+                    .iter()
+                    .map(|a| a.id.as_str().to_string())
+                    .collect();
+                let _ = state
+                    .gateway
+                    .ensure_accounts_in_default_channel("workbuddy", &ids);
+            }
+            ok(report)
+        }
+        "workbuddy_login_start" => {
+            let backend: Option<String> = opt_arg(&args, "backend")?;
+            let region = backend
+                .as_deref()
+                .map(nexus_workbuddy::WorkbuddyBackend::parse)
+                .unwrap_or(nexus_workbuddy::WorkbuddyBackend::Domestic);
+            ok(state.workbuddy.begin_login(region).await?)
+        }
+        "workbuddy_login_poll" => {
+            let session_id: String = arg(&args, "sessionId")?;
+            let note: Option<String> = opt_arg(&args, "note")?;
+            let auto_channel: Option<bool> = opt_arg(&args, "autoChannel")?;
+            let out = state.workbuddy.poll_login(&session_id, note).await?;
+            if auto_channel.unwrap_or(true) {
+                if let Some(ref acct) = out.account {
+                    let _ = state.gateway.ensure_accounts_in_default_channel(
+                        "workbuddy",
+                        &[acct.id.as_str().to_string()],
+                    );
+                }
+            }
+            ok(out)
+        }
+        "workbuddy_refresh_quota" => {
+            let id: String = arg(&args, "id")?;
+            ok(state.workbuddy.refresh_account(&id).await?)
+        }
+        "workbuddy_remove" => {
+            let id: String = arg(&args, "id")?;
+            let label = state
+                .workbuddy
+                .list()?
+                .into_iter()
+                .find(|a| a.id.as_str() == id)
+                .map(|a| a.label);
+            state.workbuddy.remove(&id)?;
+            state
+                .gateway
+                .forget_account("workbuddy", &id, label.as_deref().unwrap_or(""));
+            Ok(Value::Null)
+        }
+        "workbuddy_set_enabled" => {
+            let id: String = arg(&args, "id")?;
+            let enabled: bool = arg(&args, "enabled")?;
+            ok(state.workbuddy.set_enabled(&id, enabled)?)
+        }
+        "workbuddy_set_note" => {
+            let id: String = arg(&args, "id")?;
+            let note: Option<String> = opt_arg(&args, "note")?;
+            ok(state.workbuddy.set_note(&id, note)?)
+        }
+
+        // ── GitHub Copilot 账号池 ───────────────────────────────────────────
+        "copilot_list" => ok(state.copilot.list()?),
+        "copilot_device_start" => {
+            let enterprise_host: Option<String> = opt_arg(&args, "enterpriseHost")?;
+            ok(state
+                .copilot
+                .start_device_login(enterprise_host.as_deref())
+                .await?)
+        }
+        "copilot_device_poll" => {
+            let session_id: String = arg(&args, "sessionId")?;
+            let note: Option<String> = opt_arg(&args, "note")?;
+            let auto_channel: Option<bool> = opt_arg(&args, "autoChannel")?;
+            let out = state.copilot.poll_device_login(&session_id, note).await?;
+            if auto_channel.unwrap_or(true) {
+                if let nexus_copilot::CopilotDevicePollStatus::Complete { ref account } = out {
+                    let _ = state.gateway.ensure_accounts_in_default_channel(
+                        "copilot",
+                        &[account.id.as_str().to_string()],
+                    );
+                }
+            }
+            ok(out)
+        }
+        "copilot_import_local" => {
+            let auto_channel: Option<bool> = opt_arg(&args, "autoChannel")?;
+            let report = state.copilot.scan_local_sessions().await?;
+            if auto_channel.unwrap_or(true) && !report.imported.is_empty() {
+                let ids: Vec<String> = report
+                    .imported
+                    .iter()
+                    .map(|a| a.id.as_str().to_string())
+                    .collect();
+                let _ = state
+                    .gateway
+                    .ensure_accounts_in_default_channel("copilot", &ids);
+            }
+            ok(report)
+        }
+        "copilot_import" => {
+            let text: String = arg(&args, "text")?;
+            let enterprise_host: Option<String> = opt_arg(&args, "enterpriseHost")?;
+            let label: Option<String> = opt_arg(&args, "label")?;
+            let note: Option<String> = opt_arg(&args, "note")?;
+            let auto_channel: Option<bool> = opt_arg(&args, "autoChannel")?;
+            let acct = state
+                .copilot
+                .import_token_or_json(&text, enterprise_host.as_deref(), label, note)
+                .await?;
+            if auto_channel.unwrap_or(true) {
+                let _ = state
+                    .gateway
+                    .ensure_accounts_in_default_channel("copilot", &[acct.id.as_str().to_string()]);
+            }
+            ok(acct)
+        }
+        "copilot_refresh_quota" => {
+            let id: String = arg(&args, "id")?;
+            ok(state.copilot.refresh_quota(&id).await?)
+        }
+        "copilot_remove" => {
+            let id: String = arg(&args, "id")?;
+            let label = state.copilot.get(&id).ok().map(|a| a.label);
+            state.copilot.remove(&id)?;
+            state
+                .gateway
+                .forget_account("copilot", &id, label.as_deref().unwrap_or(""));
+            Ok(Value::Null)
+        }
+        "copilot_set_enabled" => {
+            let id: String = arg(&args, "id")?;
+            let enabled: bool = arg(&args, "enabled")?;
+            ok(state.copilot.set_enabled(&id, enabled)?)
+        }
+        "copilot_set_note" => {
+            let id: String = arg(&args, "id")?;
+            let note: Option<String> = opt_arg(&args, "note")?;
+            ok(state.copilot.update_note(&id, note)?)
+        }
+
+        // ── Trae 账号池 ─────────────────────────────────────────────────────
+        "trae_list" => ok(state.trae.list()?),
+        "trae_login_start" => {
+            let backend: Option<String> = opt_arg(&args, "backend")?;
+            let enterprise: Option<bool> = opt_arg(&args, "enterprise")?;
+            let b = backend
+                .as_deref()
+                .map(nexus_trae::TraeBackend::from_raw)
+                .unwrap_or(nexus_trae::TraeBackend::Domestic);
+            ok(state
+                .trae
+                .start_browser_login(b, enterprise.unwrap_or(false))
+                .await?)
+        }
+        "trae_login_poll" => {
+            let session_id: String = arg(&args, "sessionId")?;
+            let note: Option<String> = opt_arg(&args, "note")?;
+            let auto_channel: Option<bool> = opt_arg(&args, "autoChannel")?;
+            let out = state.trae.poll_browser_login(&session_id, note).await?;
+            if auto_channel.unwrap_or(true) {
+                if let nexus_trae::TraeLoginPollStatus::Complete { ref account } = out {
+                    let _ = state.gateway.ensure_accounts_in_default_channel(
+                        "trae",
+                        &[account.id.as_str().to_string()],
+                    );
+                }
+            }
+            ok(out)
+        }
+        "trae_import_local" => {
+            let auto_channel: Option<bool> = opt_arg(&args, "autoChannel")?;
+            let report = state.trae.scan_local_sessions().await?;
+            if auto_channel.unwrap_or(true) && !report.imported.is_empty() {
+                let ids: Vec<String> = report
+                    .imported
+                    .iter()
+                    .map(|a| a.id.as_str().to_string())
+                    .collect();
+                let _ = state
+                    .gateway
+                    .ensure_accounts_in_default_channel("trae", &ids);
+            }
+            ok(report)
+        }
+        "trae_import" => {
+            let text: String = arg(&args, "text")?;
+            let backend: Option<String> = opt_arg(&args, "backend")?;
+            let note: Option<String> = opt_arg(&args, "note")?;
+            let auto_channel: Option<bool> = opt_arg(&args, "autoChannel")?;
+            let b = backend.as_deref().map(nexus_trae::TraeBackend::from_raw);
+            let acct = state.trae.import_json(&text, b, note).await?;
+            if auto_channel.unwrap_or(true) {
+                let _ = state
+                    .gateway
+                    .ensure_accounts_in_default_channel("trae", &[acct.id.as_str().to_string()]);
+            }
+            ok(acct)
+        }
+        "trae_refresh_quota" => {
+            let id: String = arg(&args, "id")?;
+            ok(state.trae.refresh_quota(&id).await?)
+        }
+        "trae_checkin" => {
+            let id: String = arg(&args, "id")?;
+            ok(state.trae.checkin(&id).await?)
+        }
+        "trae_remove" => {
+            let id: String = arg(&args, "id")?;
+            let label = state.trae.get(&id).ok().map(|a| a.label);
+            state.trae.remove(&id)?;
+            state
+                .gateway
+                .forget_account("trae", &id, label.as_deref().unwrap_or(""));
+            Ok(Value::Null)
+        }
+        "trae_set_enabled" => {
+            let id: String = arg(&args, "id")?;
+            let enabled: bool = arg(&args, "enabled")?;
+            ok(state.trae.set_enabled(&id, enabled)?)
+        }
+        "trae_set_note" => {
+            let id: String = arg(&args, "id")?;
+            let note: Option<String> = opt_arg(&args, "note")?;
+            ok(state.trae.update_note(&id, note)?)
+        }
+
+        // ── Tabbit 账号池 ───────────────────────────────────────────────────
+        "tabbit_list" => ok(state.tabbit.list()?),
+        "tabbit_import_local" => {
+            let auto_channel: Option<bool> = opt_arg(&args, "autoChannel")?;
+            let report = state.tabbit.scan_local_sessions().await?;
+            if auto_channel.unwrap_or(true) && !report.imported.is_empty() {
+                let ids: Vec<String> = report
+                    .imported
+                    .iter()
+                    .map(|a| a.id.as_str().to_string())
+                    .collect();
+                let _ = state
+                    .gateway
+                    .ensure_accounts_in_default_channel("tabbit", &ids);
+            }
+            ok(report)
+        }
+        "tabbit_import" => {
+            let text: String = arg(&args, "text")?;
+            let site: Option<String> = opt_arg(&args, "site")?;
+            let display_name: Option<String> = opt_arg(&args, "displayName")?;
+            let note: Option<String> = opt_arg(&args, "note")?;
+            let auto_channel: Option<bool> = opt_arg(&args, "autoChannel")?;
+            let acct = state
+                .tabbit
+                .import_cookie_or_json(&text, site.as_deref(), display_name, note)
+                .await?;
+            if auto_channel.unwrap_or(true) {
+                let _ = state
+                    .gateway
+                    .ensure_accounts_in_default_channel("tabbit", &[acct.id.as_str().to_string()]);
+            }
+            ok(acct)
+        }
+        "tabbit_refresh_quota" => {
+            let id: String = arg(&args, "id")?;
+            ok(state.tabbit.refresh_quota(&id).await?)
+        }
+        "tabbit_checkin" => {
+            let id: String = arg(&args, "id")?;
+            ok(state.tabbit.checkin(&id).await?)
+        }
+        "tabbit_remove" => {
+            let id: String = arg(&args, "id")?;
+            let label = state.tabbit.get(&id).ok().map(|a| a.label);
+            state.tabbit.remove(&id)?;
+            state
+                .gateway
+                .forget_account("tabbit", &id, label.as_deref().unwrap_or(""));
+            Ok(Value::Null)
+        }
+        "tabbit_set_enabled" => {
+            let id: String = arg(&args, "id")?;
+            let enabled: bool = arg(&args, "enabled")?;
+            ok(state.tabbit.set_enabled(&id, enabled)?)
+        }
+        "tabbit_set_note" => {
+            let id: String = arg(&args, "id")?;
+            let note: Option<String> = opt_arg(&args, "note")?;
+            ok(state.tabbit.update_note(&id, note)?)
+        }
+
+        // ── Amazon Quick 账号池 ─────────────────────────────────────────────
+        "quick_list" => ok(state.quick.list()?),
+        "quick_login_start" => ok(state.quick.start_browser_login().await?),
+        "quick_login_poll" => {
+            let session_id: String = arg(&args, "sessionId")?;
+            let note: Option<String> = opt_arg(&args, "note")?;
+            let auto_channel: Option<bool> = opt_arg(&args, "autoChannel")?;
+            let out = state.quick.poll_browser_login(&session_id, note).await?;
+            if auto_channel.unwrap_or(true) {
+                if let nexus_quick::QuickLoginPollStatus::Complete { ref account } = out {
+                    let _ = state.gateway.ensure_accounts_in_default_channel(
+                        "quick",
+                        &[account.id.as_str().to_string()],
+                    );
+                }
+            }
+            ok(out)
+        }
+        "quick_import_local" => {
+            let auto_channel: Option<bool> = opt_arg(&args, "autoChannel")?;
+            let report = state.quick.scan_local_sessions().await?;
+            if auto_channel.unwrap_or(true) && !report.imported.is_empty() {
+                let ids: Vec<String> = report
+                    .imported
+                    .iter()
+                    .map(|a| a.id.as_str().to_string())
+                    .collect();
+                let _ = state
+                    .gateway
+                    .ensure_accounts_in_default_channel("quick", &ids);
+            }
+            ok(report)
+        }
+        "quick_import" => {
+            let text: String = arg(&args, "text")?;
+            let note: Option<String> = opt_arg(&args, "note")?;
+            let auto_channel: Option<bool> = opt_arg(&args, "autoChannel")?;
+            let acct = state.quick.import_json(&text, note).await?;
+            if auto_channel.unwrap_or(true) {
+                let _ = state
+                    .gateway
+                    .ensure_accounts_in_default_channel("quick", &[acct.id.as_str().to_string()]);
+            }
+            ok(acct)
+        }
+        "quick_refresh_quota" => {
+            let id: String = arg(&args, "id")?;
+            ok(state.quick.refresh_quota(&id).await?)
+        }
+        "quick_remove" => {
+            let id: String = arg(&args, "id")?;
+            let label = state.quick.get(&id).ok().map(|a| a.label);
+            state.quick.remove(&id)?;
+            state
+                .gateway
+                .forget_account("quick", &id, label.as_deref().unwrap_or(""));
+            Ok(Value::Null)
+        }
+        "quick_set_enabled" => {
+            let id: String = arg(&args, "id")?;
+            let enabled: bool = arg(&args, "enabled")?;
+            ok(state.quick.set_enabled(&id, enabled)?)
+        }
+        "quick_set_note" => {
+            let id: String = arg(&args, "id")?;
+            let note: Option<String> = opt_arg(&args, "note")?;
+            ok(state.quick.update_note(&id, note)?)
+        }
+
+        // ── Kimi Work 账号池 ────────────────────────────────────────────────
+        "kimi_work_list" => ok(state.kimi_work.list()?),
+        "kimi_work_probe_local" => ok(state.kimi_work.probe_local()),
+        "kimi_work_import_local" => {
+            let note: Option<String> = opt_arg(&args, "note")?;
+            let auto_channel: bool = opt_arg(&args, "autoChannel")?.unwrap_or(true);
+            let report = state.kimi_work.import_local(note.as_deref()).await?;
+            if auto_channel && !report.accounts.is_empty() {
+                let ids: Vec<String> = report
+                    .accounts
+                    .iter()
+                    .map(|a| a.id.as_str().to_string())
+                    .collect();
+                let _ = state
+                    .gateway
+                    .ensure_accounts_in_default_channel("kimi-work", &ids);
+            }
+            ok(report)
+        }
+        "kimi_work_import_text" => {
+            let text: String = arg(&args, "text")?;
+            let note: Option<String> = opt_arg(&args, "note")?;
+            let auto_channel: bool = opt_arg(&args, "autoChannel")?.unwrap_or(true);
+            let report = state.kimi_work.import_text(&text, note.as_deref()).await?;
+            if auto_channel && !report.accounts.is_empty() {
+                let ids: Vec<String> = report
+                    .accounts
+                    .iter()
+                    .map(|a| a.id.as_str().to_string())
+                    .collect();
+                let _ = state
+                    .gateway
+                    .ensure_accounts_in_default_channel("kimi-work", &ids);
+            }
+            ok(report)
+        }
+        "kimi_work_refresh_quota" => {
+            let id = nexus_core::KimiWorkAccountId::from_raw(arg::<String>(&args, "id")?);
+            ok(state.kimi_work.refresh_quota(&id).await?)
+        }
+        "kimi_work_remove" => {
+            let raw_id: String = arg(&args, "id")?;
+            let id = nexus_core::KimiWorkAccountId::from_raw(raw_id.clone());
+            let label = state.kimi_work.get(&id).ok().map(|a| a.label);
+            state
+                .gateway
+                .forget_account("kimi-work", &raw_id, label.as_deref().unwrap_or(""));
+            state.kimi_work.remove(&id)?;
+            Ok(Value::Null)
+        }
+        "kimi_work_set_enabled" => {
+            let id = nexus_core::KimiWorkAccountId::from_raw(arg::<String>(&args, "id")?);
+            let enabled: bool = arg(&args, "enabled")?;
+            let acct = state.kimi_work.set_enabled(&id, enabled)?;
+            if !enabled {
+                state.gateway.platform_forget("kimi-work", &acct.label);
+            }
+            ok(acct)
+        }
+        "kimi_work_set_note" => {
+            let id = nexus_core::KimiWorkAccountId::from_raw(arg::<String>(&args, "id")?);
+            let note: Option<String> = opt_arg(&args, "note")?;
+            ok(state.kimi_work.set_note(&id, note.as_deref())?)
+        }
+
+        // ── MiniMax Code 账号池 ─────────────────────────────────────────────
+        "minimax_list" => ok(state.minimax.list()?),
+        "minimax_device_start" => {
+            let region = opt_arg::<String>(&args, "region")?
+                .as_deref()
+                .map(nexus_minimax::MinimaxRegion::parse)
+                .unwrap_or(nexus_minimax::MinimaxRegion::Cn);
+            ok(state.minimax.start_device_login(region).await?)
+        }
+        "minimax_device_poll" => {
+            let session_id: String = arg(&args, "sessionId")?;
+            let note: Option<String> = opt_arg(&args, "note")?;
+            let auto_channel: bool = opt_arg(&args, "autoChannel")?.unwrap_or(true);
+            let out = state
+                .minimax
+                .poll_device_login(&session_id, note.as_deref())
+                .await?;
+            if auto_channel {
+                if let nexus_minimax::MinimaxPollStatus::Authorized { ref account } = out {
+                    let _ = state.gateway.ensure_accounts_in_default_channel(
+                        "minimax-code",
+                        &[account.id.as_str().to_string()],
+                    );
+                }
+            }
+            ok(out)
+        }
+        "minimax_import_text" => {
+            let text: String = arg(&args, "text")?;
+            let region = opt_arg::<String>(&args, "region")?
+                .as_deref()
+                .map(nexus_minimax::MinimaxRegion::parse)
+                .unwrap_or(nexus_minimax::MinimaxRegion::Cn);
+            let note: Option<String> = opt_arg(&args, "note")?;
+            let auto_channel: bool = opt_arg(&args, "autoChannel")?.unwrap_or(true);
+            let acct = state
+                .minimax
+                .import_text(&text, region, note.as_deref())
+                .await?;
+            if auto_channel {
+                let _ = state.gateway.ensure_accounts_in_default_channel(
+                    "minimax-code",
+                    &[acct.id.as_str().to_string()],
+                );
+            }
+            ok(acct)
+        }
+        "minimax_refresh_quota" => {
+            let id = nexus_core::MinimaxAccountId::from_raw(arg::<String>(&args, "id")?);
+            ok(state.minimax.refresh_quota(&id).await?)
+        }
+        "minimax_remove" => {
+            let raw_id: String = arg(&args, "id")?;
+            let id = nexus_core::MinimaxAccountId::from_raw(raw_id.clone());
+            let label = state.minimax.get(&id).ok().map(|a| a.label);
+            state
+                .gateway
+                .forget_account("minimax-code", &raw_id, label.as_deref().unwrap_or(""));
+            state.minimax.remove(&id)?;
+            Ok(Value::Null)
+        }
+        "minimax_set_enabled" => {
+            let id = nexus_core::MinimaxAccountId::from_raw(arg::<String>(&args, "id")?);
+            let enabled: bool = arg(&args, "enabled")?;
+            let acct = state.minimax.set_enabled(&id, enabled)?;
+            if !enabled {
+                state.gateway.platform_forget("minimax-code", &acct.label);
+            }
+            ok(acct)
+        }
+        "minimax_set_note" => {
+            let id = nexus_core::MinimaxAccountId::from_raw(arg::<String>(&args, "id")?);
+            let note: Option<String> = opt_arg(&args, "note")?;
+            ok(state.minimax.set_note(&id, note.as_deref())?)
+        }
+
+        // ── StepCode 账号池 ─────────────────────────────────────────────────
+        "stepcode_list" => ok(state.stepcode.list()?),
+        "stepcode_probe_local" => ok(state.stepcode.probe_local()),
+        "stepcode_login_start" => {
+            let backend = opt_arg::<String>(&args, "backend")?
+                .as_deref()
+                .map(nexus_stepcode::StepcodeBackend::parse)
+                .unwrap_or(nexus_stepcode::StepcodeBackend::StepPlan);
+            ok(state.stepcode.start_login(backend).await?)
+        }
+        "stepcode_login_poll" => {
+            let session_id: String = arg(&args, "sessionId")?;
+            let note: Option<String> = opt_arg(&args, "note")?;
+            let auto_channel: bool = opt_arg(&args, "autoChannel")?.unwrap_or(true);
+            let out = state
+                .stepcode
+                .poll_login(&session_id, note.as_deref())
+                .await?;
+            if auto_channel {
+                if let nexus_stepcode::StepcodeLoginPollStatus::Authorized { ref account } = out {
+                    let _ = state.gateway.ensure_accounts_in_default_channel(
+                        "stepcode",
+                        &[account.id.as_str().to_string()],
+                    );
+                }
+            }
+            ok(out)
+        }
+        "stepcode_import_local" => {
+            let note: Option<String> = opt_arg(&args, "note")?;
+            let auto_channel: bool = opt_arg(&args, "autoChannel")?.unwrap_or(true);
+            let report = state.stepcode.import_local(note.as_deref()).await?;
+            if auto_channel && !report.accounts.is_empty() {
+                let ids: Vec<String> = report
+                    .accounts
+                    .iter()
+                    .map(|a| a.id.as_str().to_string())
+                    .collect();
+                let _ = state
+                    .gateway
+                    .ensure_accounts_in_default_channel("stepcode", &ids);
+            }
+            ok(report)
+        }
+        "stepcode_import_text" => {
+            let text: String = arg(&args, "text")?;
+            let backend = opt_arg::<String>(&args, "backend")?
+                .as_deref()
+                .map(nexus_stepcode::StepcodeBackend::parse);
+            let note: Option<String> = opt_arg(&args, "note")?;
+            let auto_channel: bool = opt_arg(&args, "autoChannel")?.unwrap_or(true);
+            let report = state
+                .stepcode
+                .import_text(&text, backend, note.as_deref())
+                .await?;
+            if auto_channel && !report.accounts.is_empty() {
+                let ids: Vec<String> = report
+                    .accounts
+                    .iter()
+                    .map(|a| a.id.as_str().to_string())
+                    .collect();
+                let _ = state
+                    .gateway
+                    .ensure_accounts_in_default_channel("stepcode", &ids);
+            }
+            ok(report)
+        }
+        "stepcode_refresh_quota" => {
+            let id = nexus_core::StepcodeAccountId::from_raw(arg::<String>(&args, "id")?);
+            ok(state.stepcode.refresh_quota(&id).await?)
+        }
+        "stepcode_remove" => {
+            let raw_id: String = arg(&args, "id")?;
+            let id = nexus_core::StepcodeAccountId::from_raw(raw_id.clone());
+            let label = state.stepcode.get(&id).ok().map(|a| a.label);
+            state
+                .gateway
+                .forget_account("stepcode", &raw_id, label.as_deref().unwrap_or(""));
+            state.stepcode.remove(&id)?;
+            Ok(Value::Null)
+        }
+        "stepcode_set_enabled" => {
+            let id = nexus_core::StepcodeAccountId::from_raw(arg::<String>(&args, "id")?);
+            let enabled: bool = arg(&args, "enabled")?;
+            let acct = state.stepcode.set_enabled(&id, enabled)?;
+            if !enabled {
+                state.gateway.platform_forget("stepcode", &acct.label);
+            }
+            ok(acct)
+        }
+        "stepcode_set_note" => {
+            let id = nexus_core::StepcodeAccountId::from_raw(arg::<String>(&args, "id")?);
+            let note: Option<String> = opt_arg(&args, "note")?;
+            ok(state.stepcode.set_note(&id, note.as_deref())?)
+        }
+
+        // ── 美团妙手 CatPaw 账号池 ──────────────────────────────────────────
+        "catpaw_list" => ok(state.catpaw.list()?),
+        "catpaw_probe_local" => ok(state.catpaw.probe_local()),
+        "catpaw_login_start" => ok(state.catpaw.start_login().await?),
+        "catpaw_login_poll" => {
+            let session_id: String = arg(&args, "sessionId")?;
+            let note: Option<String> = opt_arg(&args, "note")?;
+            let auto_channel: bool = opt_arg(&args, "autoChannel")?.unwrap_or(true);
+            let out = state
+                .catpaw
+                .poll_login(&session_id, note.as_deref())
+                .await?;
+            if auto_channel {
+                if let nexus_catpaw::CatpawLoginPollStatus::Authorized { ref account } = out {
+                    let _ = state.gateway.ensure_accounts_in_default_channel(
+                        "catpaw",
+                        &[account.id.as_str().to_string()],
+                    );
+                }
+            }
+            ok(out)
+        }
+        "catpaw_import_local" => {
+            let note: Option<String> = opt_arg(&args, "note")?;
+            let auto_channel: bool = opt_arg(&args, "autoChannel")?.unwrap_or(true);
+            let report = state.catpaw.import_local(note.as_deref()).await?;
+            if auto_channel && !report.accounts.is_empty() {
+                let ids: Vec<String> = report
+                    .accounts
+                    .iter()
+                    .map(|a| a.id.as_str().to_string())
+                    .collect();
+                let _ = state
+                    .gateway
+                    .ensure_accounts_in_default_channel("catpaw", &ids);
+            }
+            ok(report)
+        }
+        "catpaw_import_text" => {
+            let text: String = arg(&args, "text")?;
+            let note: Option<String> = opt_arg(&args, "note")?;
+            let auto_channel: bool = opt_arg(&args, "autoChannel")?.unwrap_or(true);
+            let report = state.catpaw.import_text(&text, note.as_deref()).await?;
+            if auto_channel && !report.accounts.is_empty() {
+                let ids: Vec<String> = report
+                    .accounts
+                    .iter()
+                    .map(|a| a.id.as_str().to_string())
+                    .collect();
+                let _ = state
+                    .gateway
+                    .ensure_accounts_in_default_channel("catpaw", &ids);
+            }
+            ok(report)
+        }
+        "catpaw_refresh_quota" => {
+            let id = nexus_core::CatpawAccountId::from_raw(arg::<String>(&args, "id")?);
+            ok(state.catpaw.refresh_quota(&id).await?)
+        }
+        "catpaw_remove" => {
+            let raw_id: String = arg(&args, "id")?;
+            let id = nexus_core::CatpawAccountId::from_raw(raw_id.clone());
+            let label = state.catpaw.get(&id).ok().map(|a| a.label);
+            state
+                .gateway
+                .forget_account("catpaw", &raw_id, label.as_deref().unwrap_or(""));
+            state.catpaw.remove(&id)?;
+            Ok(Value::Null)
+        }
+        "catpaw_set_enabled" => {
+            let id = nexus_core::CatpawAccountId::from_raw(arg::<String>(&args, "id")?);
+            let enabled: bool = arg(&args, "enabled")?;
+            let acct = state.catpaw.set_enabled(&id, enabled)?;
+            if !enabled {
+                state.gateway.platform_forget("catpaw", &acct.label);
+            }
+            ok(acct)
+        }
+        "catpaw_set_note" => {
+            let id = nexus_core::CatpawAccountId::from_raw(arg::<String>(&args, "id")?);
+            let note: Option<String> = opt_arg(&args, "note")?;
+            ok(state.catpaw.set_note(&id, note.as_deref())?)
         }
 
         // ── API Key 供应商 ──────────────────────────────────────────────────

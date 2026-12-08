@@ -1,11 +1,9 @@
 /**
- * 账号卡末行左边的「所在池」小标：进了切号池、进了网关号池，各一枚。
+ * 账号卡末行左边的网关号池小标。
  *
- * 只标**进了**的：一列几十张卡，每张都挂两枚「未加入」等于没标。小标本身一律中性，颜色只给一颗点 ——
- * 网关此刻正用它接力，「网关号池」前面一颗绿点；名单里有、此刻拿不到凭证（接力时跳过），是一颗琥珀点。
- *
- * 给了 `onEnroll` 时，没进网关名单、又出得了流量的号在末尾多一枚虚线「+ 放进网关号池」：
- * 加了号还差这一步，直接在卡上补，不用跑去网关页。成败的那句话由调用方说（toast），这里只管转圈。
+ * 桌面切号已直接统一读取账号库，不再需要独立的「切号池」概念，因此卡片只标是否已加入网关号池：
+ * 网关此刻正用它接力 → 绿点；名单里有但拿不到凭证（接力时跳过）→ 琥珀点；
+ * 给了 `onEnroll` 且这个号出得了流量 → 虚线「+ 放进网关号池」键，直接在卡上补。
  */
 import { useState } from "react";
 import { Icon, Spinner } from "../ui/primitives";
@@ -31,7 +29,7 @@ export function PoolChips({
   const inGateway = inGatewayRoster(gw);
   // 网关自己说用不了（`none`：没有凭证来源）的号，放进名单也只会被跳过，别给这枚键。
   const canAdd = Boolean(onEnroll) && !inGateway && gw !== "none" && (addable ?? gw === "available");
-  if (!membership.switcher && !inGateway && !canAdd) return null;
+  if (!inGateway && !canAdd) return null;
 
   async function enroll() {
     if (!onEnroll || busy) return;
@@ -45,12 +43,6 @@ export function PoolChips({
 
   return (
     <>
-      {membership.switcher ? (
-        <span className="use-chip" title={membership.switcher.isCurrent ? "在切号池里，Cursor 当前登录的就是它" : "在切号池里"}>
-          <Icon name="switcher" size={10} />
-          切号池
-        </span>
-      ) : null}
       {inGateway ? (
         <span
           className="use-chip"

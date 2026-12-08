@@ -278,7 +278,7 @@ impl Upstream for AntigravityUpstream {
             let model =
                 upstream_model_with_effort(&request.model, request.requested_reasoning_effort());
             self.preflight_account(&credential.label, &model)?;
-            let project_name = self.project_for(&credential.label);
+            let project_name = self.resolve_project_for(&credential.label).await;
             let resolved = request.resolve_remote_media().await;
             let mut inner_req = build_request(&model, &resolved);
             // 按出站账号隔离加盐并转换为官方原生的 63 位负整数 `sessionId`，同时隔离签名账本防跨号 400。
@@ -541,7 +541,13 @@ impl Upstream for AntigravityUpstream {
             }
 
             if let (Some(session), Some(sig)) = (session_for_sig, thinking_signature.as_deref()) {
-                SHARED_SIGNATURE_LEDGER.remember(&session, prior_turns, sig);
+                let claude_fam = model.to_ascii_lowercase().contains("claude");
+                SHARED_SIGNATURE_LEDGER.remember_with_family(
+                    &session,
+                    prior_turns,
+                    sig,
+                    Some(claude_fam),
+                );
             }
 
             Ok(Completion {
@@ -622,7 +628,7 @@ impl Upstream for AntigravityUpstream {
             }
             let model = image_model(&request.model)?;
             self.preflight_account(&credential.label, &model)?;
-            let project = self.project_for(&credential.label);
+            let project = self.resolve_project_for(&credential.label).await;
             let payload = image_envelope(&project, &model, request)?;
             let mut last: Option<UpstreamError> = None;
             for attempt in 1..=IMAGE_ATTEMPTS {
@@ -685,11 +691,22 @@ impl AntigravityUpstream {
         })
     }
 
-    /// 这个号绑的 GCP 项目；没绑就用官方客户端的缺省项目。忽略大小写匹配 RelayLane 小写后的 label。
-    fn project_for(&self, label: &str) -> String {
-        self.account_for(label)
-            .and_then(|a| a.project_id)
-            .unwrap_or_else(|| "aicode-consumers".to_string())
+    /// 这个号绑的 GCP 项目；若尚未初始化且走真实 HTTPS 端点，先按需触发一次 `loadCodeAssist`/`onboardUser`
+    /// 拉回真实伴生项目并落库，避免拿缺省占位名撞 403。
+    async fn resolve_project_for(&self, label: &str) -> String {
+        if let Some(acc) = self.account_for(label) {
+            if let Some(pid) = acc.project_id.filter(|s| !s.trim().is_empty()) {
+                return pid;
+            }
+            if self.endpoints.iter().any(|o| o.starts_with("https://")) {
+                if let Ok(refreshed) = self.accounts.refresh_quota(acc.id.as_str()).await {
+                    if let Some(pid) = refreshed.project_id.filter(|s| !s.trim().is_empty()) {
+                        return pid;
+                    }
+                }
+            }
+        }
+        "aicode-consumers".to_string()
     }
 
     /// 发请求前的零网络开销预检：

@@ -87,6 +87,7 @@ pub struct Imported {
     pub access_token: Option<String>,
     pub refresh_token: Option<String>,
     pub id_token: Option<String>,
+    pub account_id: Option<String>,
 }
 
 impl Imported {
@@ -219,6 +220,15 @@ fn tokens_from_obj(obj: &serde_json::Value) -> Imported {
         refresh_token: pick_str(obj, &["refresh_token", "refreshToken"])
             .filter(|t| looks_like_opaque_token(t)),
         id_token: pick_str(obj, &["id_token", "idToken"]).filter(|t| looks_like_jwt(t)),
+        account_id: pick_str(
+            obj,
+            &[
+                "chatgpt_account_id",
+                "chatgptAccountId",
+                "account_id",
+                "accountId",
+            ],
+        ),
     }
 }
 
@@ -231,6 +241,9 @@ fn merge_imported(mut into: Imported, from: Imported) -> Imported {
     }
     if into.id_token.is_none() {
         into.id_token = from.id_token;
+    }
+    if into.account_id.is_none() {
+        into.account_id = from.account_id;
     }
     into
 }
@@ -844,10 +857,22 @@ impl ChatGptService {
 
     /// 一组已经到手的 token 入池：从 JWT 里读身份，按 `chatgpt_account_id` 建号或合并。
     pub fn add_tokens(&self, tokens: TokenSet, note: Option<&str>) -> Result<Upserted> {
-        let identity = identity_from_tokens(
+        self.add_tokens_for_workspace(tokens, None, note)
+    }
+
+    fn add_tokens_for_workspace(
+        &self,
+        tokens: TokenSet,
+        explicit_account_id: Option<&str>,
+        note: Option<&str>,
+    ) -> Result<Upserted> {
+        let mut identity = identity_from_tokens(
             tokens.id_token.as_ref().map(|t| t.expose()),
             Some(tokens.access_token.expose()),
         );
+        if let Some(acct_id) = explicit_account_id.map(str::trim).filter(|s| !s.is_empty()) {
+            identity.account_id = Some(acct_id.to_string());
+        }
         self.repo.upsert(&identity, &tokens, note)
     }
 
@@ -916,7 +941,7 @@ impl ChatGptService {
             }
             (None, None) => unreachable!("parse_import_text 不会给出两个都空的结果"),
         };
-        self.add_tokens(tokens, note)
+        self.add_tokens_for_workspace(tokens, imported.account_id.as_deref(), note)
     }
 
     /// 从本机 Codex CLI 的登录态导入（`<codex_home>/auth.json`，默认 `~/.codex`）。

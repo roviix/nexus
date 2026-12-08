@@ -533,6 +533,8 @@ impl ChatRequest {
             body.get("reasoning")
                 .and_then(|r| r.get("effort"))
                 .and_then(serde_json::Value::as_str),
+            body.pointer("/generationConfig/thinkingConfig/thinkingLevel")
+                .and_then(serde_json::Value::as_str),
         ]
         .into_iter()
         .flatten()
@@ -542,6 +544,13 @@ impl ChatRequest {
             {
                 return true;
             }
+        }
+        if body
+            .pointer("/generationConfig/thinkingConfig/thinkingBudget")
+            .and_then(serde_json::Value::as_i64)
+            == Some(0)
+        {
+            return true;
         }
         false
     }
@@ -558,6 +567,10 @@ impl ChatRequest {
             .or_else(|| {
                 body.get("output_config")
                     .and_then(|o| o.get("effort"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .or_else(|| {
+                body.pointer("/generationConfig/thinkingConfig/thinkingLevel")
                     .and_then(serde_json::Value::as_str)
             })
     }
@@ -607,6 +620,27 @@ impl ChatRequest {
         {
             return Some("medium");
         }
+        if let Some(budget) = body
+            .pointer("/generationConfig/thinkingConfig/thinkingBudget")
+            .and_then(serde_json::Value::as_i64)
+        {
+            if budget >= 24_000 {
+                return Some("high");
+            }
+            if !(0..8_000).contains(&budget) {
+                return Some("medium");
+            }
+            if budget > 0 {
+                return Some("low");
+            }
+        }
+        if body
+            .pointer("/generationConfig/thinkingConfig/includeThoughts")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            return Some("medium");
+        }
         None
     }
 
@@ -623,6 +657,17 @@ impl ChatRequest {
                 .filter(|&n| n > 0)
             {
                 return Some(budget.min(u32::MAX as u64) as u32);
+            }
+        }
+        if let Some(budget) = body
+            .pointer("/generationConfig/thinkingConfig/thinkingBudget")
+            .and_then(serde_json::Value::as_i64)
+        {
+            if budget > 0 {
+                return Some((budget as u64).min(u32::MAX as u64) as u32);
+            }
+            if budget < 0 {
+                return Some(10_240);
             }
         }
         if let Some(eff) = self.explicit_effort_str() {
@@ -752,6 +797,34 @@ impl ChatRequest {
                         }
                     }));
                 }
+            }
+        }
+        if let Some(gen_cfg) = body
+            .get("generationConfig")
+            .or_else(|| body.get("generation_config"))
+            .and_then(serde_json::Value::as_object)
+        {
+            let mime = gen_cfg
+                .get("responseMimeType")
+                .or_else(|| gen_cfg.get("response_mime_type"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if mime.eq_ignore_ascii_case("application/json") {
+                if let Some(schema) = gen_cfg
+                    .get("responseJsonSchema")
+                    .or_else(|| gen_cfg.get("response_json_schema"))
+                    .or_else(|| gen_cfg.get("responseSchema"))
+                    .or_else(|| gen_cfg.get("response_schema"))
+                {
+                    return Some(serde_json::json!({
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": "response",
+                            "schema": schema,
+                        }
+                    }));
+                }
+                return Some(serde_json::json!({ "type": "json_object" }));
             }
         }
         None

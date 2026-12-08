@@ -46,6 +46,26 @@ pub const CLAUDE: ChannelId = "claude";
 pub const ANTIGRAVITY: ChannelId = "antigravity";
 /// Gemini 网页协议。浏览器 Cookie 打 gemini.google.com，和反重力不是同一条通道。
 pub const GEMINI_WEB: ChannelId = "gemini-web";
+/// 豆包工作（Doubao Work）网页工作模式。
+pub const DOUBAO: ChannelId = "doubao";
+/// 腾讯 WorkBuddy / CodeBuddy（国内版 / 国际版）。
+pub const WORKBUDDY: ChannelId = "workbuddy";
+/// GitHub Copilot（GitHub.com 与企业版）。
+pub const COPILOT: ChannelId = "copilot";
+/// Trae（国内版 trae.cn 与国际版 trae.ai）。
+pub const TRAE: ChannelId = "trae";
+/// Tabbit 浏览器（国内站与国际站）。
+pub const TABBIT: ChannelId = "tabbit";
+/// Amazon Quick（AWS Quick 双向流）。
+pub const QUICK: ChannelId = "quick";
+/// Kimi 桌面版 Work 会员。
+pub const KIMI_WORK: ChannelId = "kimi-work";
+/// MiniMax Code（国内站 / 国际站）。
+pub const MINIMAX_CODE: ChannelId = "minimax-code";
+/// 阶跃星辰 StepCode。
+pub const STEPCODE: ChannelId = "stepcode";
+/// 美团妙手 CatPaw。
+pub const CATPAW: ChannelId = "catpaw";
 /// 用户自己的 API Key 供应商（`provider/`）。
 pub const PROVIDER: ChannelId = "provider";
 /// Nexus Mesh 去中心化共享网络（`mesh/`）。
@@ -66,6 +86,16 @@ pub fn parse_id(id: &str) -> Option<ChannelId> {
         "claude" => Some(CLAUDE),
         "antigravity" | "agy" | "google" => Some(ANTIGRAVITY),
         "gemini-web" | "gweb" => Some(GEMINI_WEB),
+        "doubao" | "doubao-work" => Some(DOUBAO),
+        "workbuddy" | "codebuddy" => Some(WORKBUDDY),
+        "copilot" | "github-copilot" => Some(COPILOT),
+        "trae" | "trae-cn" | "trae-global" => Some(TRAE),
+        "tabbit" => Some(TABBIT),
+        "quick" | "aws-quick" => Some(QUICK),
+        "kimi-work" | "kimi_work" => Some(KIMI_WORK),
+        "minimax-code" | "minimax_code" | "minimax-code-global" => Some(MINIMAX_CODE),
+        "stepcode" | "stepfun" => Some(STEPCODE),
+        "catpaw" => Some(CATPAW),
         "provider" => Some(PROVIDER),
         "mesh" | "p2p" => Some(MESH),
         _ => None,
@@ -73,7 +103,7 @@ pub fn parse_id(id: &str) -> Option<ChannelId> {
 }
 
 /// 设置里能填的通道 id，给报错用。
-pub const KNOWN_IDS: &str = "cursor / chatgpt / grok / kiro / zcode / qoder / claude / antigravity / gemini-web / provider / mesh";
+pub const KNOWN_IDS: &str = "cursor / chatgpt / grok / kiro / zcode / qoder / claude / antigravity / gemini-web / doubao / workbuddy / copilot / trae / tabbit / quick / kimi-work / minimax-code / stepcode / catpaw / provider / mesh";
 
 /// 目录 / 接入用的主键：`{通道}/{模型}`。已经带了本通道前缀的原样返回，避免叠两层。
 pub fn qualify(channel: &str, model: &str) -> String {

@@ -948,6 +948,116 @@ pub fn sanitize_input_items(input: Option<&Value>) -> Vec<Value> {
     out
 }
 
+/// 在全量历史（无 `previous_response_id`）模式下对账 `function_call` / `function_call_output` 配对，
+/// 避免因客户端按 Esc 中断工具执行或截断旧上下文触发上游 `400 No tool output/call found`。
+fn reconcile_full_history_tool_items(items: Vec<Value>) -> Vec<Value> {
+    let mut call_ids = std::collections::HashSet::new();
+    let mut output_ids = std::collections::HashSet::new();
+    for v in &items {
+        let Some(obj) = v.as_object() else { continue };
+        let t = type_of(obj);
+        let Some(cid) = obj
+            .get("call_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if TOOL_CALL_TYPES.contains(&t.as_str()) {
+            call_ids.insert(cid.to_string());
+        } else if TOOL_OUTPUT_TYPES.contains(&t.as_str()) {
+            output_ids.insert(cid.to_string());
+        }
+    }
+
+    let mut out = Vec::with_capacity(items.len());
+    for v in items {
+        let Some(obj) = v.as_object() else {
+            out.push(v);
+            continue;
+        };
+        let t = type_of(obj);
+        if TOOL_OUTPUT_TYPES.contains(&t.as_str()) {
+            if let Some(cid) = obj
+                .get("call_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !call_ids.contains(cid) {
+                    // 孤儿 tool output（前置 call 被滑动窗口截掉）：降级为普通用户上下文避免 400。
+                    let txt = match obj.get("output") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(other) => other.to_string(),
+                        None => String::new(),
+                    };
+                    if !txt.trim().is_empty() {
+                        out.push(json!({
+                            "type": "message",
+                            "role": "user",
+                            "content": format!("[Previous tool output]: {txt}"),
+                        }));
+                    }
+                    continue;
+                }
+            }
+            out.push(v);
+        } else if TOOL_CALL_TYPES.contains(&t.as_str()) {
+            let orphan_call = obj
+                .get("call_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .filter(|cid| !output_ids.contains(*cid))
+                .map(str::to_string);
+            let out_type = if t == "custom_tool_call" {
+                "custom_tool_call_output"
+            } else {
+                "function_call_output"
+            };
+            out.push(v);
+            if let Some(cid) = orphan_call {
+                output_ids.insert(cid.clone());
+                out.push(json!({
+                    "type": out_type,
+                    "call_id": cid,
+                    "output": "[Tool execution interrupted by user]",
+                }));
+            }
+        } else {
+            out.push(v);
+        }
+    }
+    out
+}
+
+fn raw_codex_effort(request: &ChatRequest) -> Option<&'static str> {
+    let body = request
+        .raw_inbound
+        .as_ref()
+        .map(|r| r.body.as_ref())
+        .or(request.raw_responses.as_deref())?;
+    let raw = body
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .or_else(|| body.pointer("/reasoning/effort").and_then(Value::as_str))
+        .or_else(|| {
+            body.pointer("/output_config/effort")
+                .and_then(Value::as_str)
+        })?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" => Some("none"),
+        "minimal" => Some("minimal"),
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" | "ultra" => Some("max"),
+        _ => None,
+    }
+}
+
 fn alias_for(name: &Value) -> Option<(String, String)> {
     let n = name.as_str()?.trim();
     let lower = n.to_ascii_lowercase();
@@ -1480,12 +1590,32 @@ pub fn build_bridge_body(request: &ChatRequest, opts: &PrepareOptions<'_>) -> Pr
     }
     // summary 有两个用处：客户端能看到思考，而且深档位思考几分钟不出正文时摘要增量让连接一直
     // 有字节流动，不被中间设备掐掉。
-    if let Some(effort) = to_effort(suffix_effort).or_else(|| request.requested_reasoning_effort())
+    if let Some(effort) = to_effort(suffix_effort)
+        .or_else(|| raw_codex_effort(request))
+        .or_else(|| request.requested_reasoning_effort())
     {
-        body.insert(
-            "reasoning".into(),
-            json!({ "effort": effort, "summary": "auto" }),
-        );
+        if effort == "none" {
+            let disabled_eff = if model.contains("-codex") || model == "gpt-5" {
+                "minimal"
+            } else {
+                "none"
+            };
+            body.insert("reasoning".into(), json!({ "effort": disabled_eff }));
+        } else {
+            body.insert(
+                "reasoning".into(),
+                json!({ "effort": effort, "summary": "auto" }),
+            );
+        }
+    } else if request.is_thinking_disabled()
+        && (model.starts_with("gpt-5") || model.starts_with("gpt-6"))
+    {
+        let disabled_eff = if model.contains("-codex") || model == "gpt-5" {
+            "minimal"
+        } else {
+            "none"
+        };
+        body.insert("reasoning".into(), json!({ "effort": disabled_eff }));
     } else if !request.is_thinking_disabled()
         && (model.starts_with("gpt-5") || model.starts_with("gpt-6"))
     {
@@ -1647,6 +1777,20 @@ pub fn repair_rejected_request(body: &Json, status: u16, response_text: &str) ->
         .and_then(|m| m.as_str())
         .unwrap_or("")
         .to_string();
+    let msg_lower = message.to_ascii_lowercase();
+    if msg_lower.contains("no tool output found") || msg_lower.contains("no tool call found") {
+        if let Some(items) = body.get("input").and_then(Value::as_array) {
+            let reconciled = reconcile_full_history_tool_items(items.clone());
+            if &reconciled != items {
+                let mut fixed = body.clone();
+                fixed.insert("input".into(), Value::Array(reconciled));
+                return Some(Repair {
+                    body: fixed,
+                    reason: "补齐中断或截断的工具调用配对".into(),
+                });
+            }
+        }
+    }
     let param = err
         .get("param")
         .and_then(|p| p.as_str())
@@ -1831,6 +1975,8 @@ pub struct Verdict {
     pub message: String,
     /// 上游明确告知的恢复时刻（Unix 毫秒）。
     pub reset_at_ms: Option<i64>,
+    /// 恢复时刻是否来自显式 `Retry-After` 响应头（调度层不得缩短，流式错误提前回真实 HTTP 状态）。
+    pub retry_after_explicit: bool,
 }
 
 struct ErrorBody {
@@ -1951,6 +2097,35 @@ fn header_num(headers: &reqwest::header::HeaderMap, name: &str) -> Option<f64> {
         .filter(|n| n.is_finite())
 }
 
+/// 解析上游 `Retry-After` 响应头为 Unix 毫秒截止时刻（支持正数秒值与 RFC HTTP-date）。
+/// 零值、负数、已过期日期或非法文本返回 `None`。
+pub fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap, now_ms: i64) -> Option<i64> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.bytes().all(|b| b.is_ascii_digit()) {
+        let secs = raw.parse::<i64>().ok().filter(|&s| s > 0)?;
+        return now_ms.checked_add(secs.checked_mul(1000)?);
+    }
+    if let Ok(secs) = raw.parse::<f64>() {
+        if secs.is_finite() && secs > 0.0 {
+            let delta = (secs * 1000.0).ceil();
+            if delta < i64::MAX as f64 {
+                return now_ms.checked_add(delta as i64);
+            }
+        }
+        return None;
+    }
+    let at = httpdate::parse_http_date(raw).ok()?;
+    let at_ms = i64::try_from(at.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis()).ok()?;
+    (at_ms > now_ms).then_some(at_ms)
+}
+
 /// HTTP 错误 → 分类。429 两种含义处置相反：`usage_limit_reached` 是窗口用满（带重置时刻），
 /// `rate_limit_exceeded` 是瞬时限速。两个都不判 quota——这条通道上 quota 留给「套餐不含」。
 pub fn classify_http_error(
@@ -1987,11 +2162,24 @@ pub fn classify_http_error(
             None
         }
     };
-    let retry_after = header_num(headers, "retry-after").map(|s| now_ms + (s * 1000.0) as i64);
+    let retry_after = parse_retry_after_ms(headers, now_ms);
     let verdict = |kind: UpstreamKind, message: String| Verdict {
         kind,
         message,
         reset_at_ms: None,
+        retry_after_explicit: false,
+    };
+    let with_retry_after = |kind: UpstreamKind, message: String, base_reset: Option<i64>| {
+        let reset_at_ms = match (base_reset, retry_after) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        Verdict {
+            kind,
+            message,
+            reset_at_ms,
+            retry_after_explicit: retry_after.is_some(),
+        }
     };
 
     if is_access_state_code(&e.code) {
@@ -2022,11 +2210,11 @@ pub fn classify_http_error(
             {
                 return verdict(UpstreamKind::Quota, format!("套餐不含此能力：{detail}"));
             }
-            Verdict {
-                kind: UpstreamKind::RateLimit,
-                message: format!("上游限流：{detail}"),
-                reset_at_ms: reset_from_body.or(reset_from_headers).or(retry_after),
-            }
+            with_retry_after(
+                UpstreamKind::RateLimit,
+                format!("上游限流：{detail}"),
+                reset_from_body.or(reset_from_headers),
+            )
         }
         402 => verdict(UpstreamKind::Quota, detail),
         404 => {
@@ -2043,7 +2231,11 @@ pub fn classify_http_error(
                 || c.contains("slow_down")
                 || is_transient_400(&e.message)
             {
-                return verdict(UpstreamKind::RateLimit, format!("上游瞬时故障：{detail}"));
+                return with_retry_after(
+                    UpstreamKind::RateLimit,
+                    format!("上游瞬时故障：{detail}"),
+                    reset_from_body.or(reset_from_headers),
+                );
             }
             let ck = format!("{} {}", e.code, e.kind).to_ascii_lowercase();
             let m = e.message.to_ascii_lowercase();
@@ -2066,14 +2258,26 @@ pub fn classify_http_error(
         }
         s if s >= 500 => {
             if looks_like_web_page(body) {
-                verdict(UpstreamKind::Upstream, format!("上游前置网关 {status}"))
+                with_retry_after(
+                    UpstreamKind::Upstream,
+                    format!("上游前置网关 {status}"),
+                    None,
+                )
             } else if e.code.to_ascii_lowercase().contains("server_is_overloaded")
                 || e.code.to_ascii_lowercase().contains("slow_down")
                 || is_transient_400(&e.message)
             {
-                verdict(UpstreamKind::RateLimit, format!("上游过载：{detail}"))
+                with_retry_after(
+                    UpstreamKind::RateLimit,
+                    format!("上游过载：{detail}"),
+                    reset_from_body.or(reset_from_headers),
+                )
             } else {
-                verdict(UpstreamKind::Provider, format!("上游 {status}：{detail}"))
+                with_retry_after(
+                    UpstreamKind::Provider,
+                    format!("上游 {status}：{detail}"),
+                    reset_from_body,
+                )
             }
         }
         _ => verdict(UpstreamKind::Upstream, format!("上游 {status}：{detail}")),
@@ -2106,6 +2310,7 @@ pub fn classify_stream_error(code: &str, message: &str) -> Verdict {
         kind,
         message,
         reset_at_ms: None,
+        retry_after_explicit: false,
     };
     if is_access_state_code(&c) {
         return v(UpstreamKind::Auth, format!("账号或工作区已被停用：{msg}"));
@@ -2638,6 +2843,27 @@ mod tests {
             repair_rejected_request(&body, 400, &err("nope", "x")).is_none(),
             "字段不在请求里"
         );
+        let orphan_body = json!({
+            "model": "gpt-5.4",
+            "input": [
+                { "type": "function_call", "call_id": "call_orphan", "name": "bash", "arguments": "{}" },
+                { "type": "function_call_output", "call_id": "call_stale", "output": "old" }
+            ]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let healed = repair_rejected_request(
+            &orphan_body,
+            400,
+            &json!({ "error": { "message": "No tool output found for function call call_orphan." } }).to_string(),
+        )
+        .unwrap();
+        let healed_input = healed.body["input"].as_array().unwrap();
+        assert_eq!(healed_input.len(), 3);
+        assert_eq!(healed_input[1]["type"], "function_call_output");
+        assert_eq!(healed_input[1]["call_id"], "call_orphan");
+        assert_eq!(healed_input[2]["type"], "message");
         assert!(repair_rejected_request(&body, 401, &err("safety_identifier", "x")).is_none());
         assert!(repair_rejected_request(&body, 400, "not json").is_none());
 
@@ -2899,5 +3125,123 @@ mod tests {
             "minted-by-A"
         );
         assert_eq!(prep_same.headers["x-codex-turn-state"], "minted-by-A");
+    }
+
+    #[test]
+    fn http_errors_preserve_retry_after_on_5xx_overloaded_and_transient_4xx() {
+        let now = 1_700_000_000_000;
+        let headers_with = |retry_after: &str| {
+            let mut h = reqwest::header::HeaderMap::new();
+            h.insert(reqwest::header::RETRY_AFTER, retry_after.parse().unwrap());
+            h
+        };
+
+        // 1. parse_retry_after_ms：正数秒值与 RFC HTTP-date；0/负数/过期/非法值忽略
+        assert_eq!(
+            parse_retry_after_ms(&headers_with("45"), now),
+            Some(now + 45_000)
+        );
+        assert_eq!(parse_retry_after_ms(&headers_with("0"), now), None);
+        assert_eq!(parse_retry_after_ms(&headers_with("-5"), now), None);
+        assert_eq!(parse_retry_after_ms(&headers_with("invalid"), now), None);
+        let future_date = httpdate::fmt_http_date(
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis((now + 90_000) as u64),
+        );
+        assert_eq!(
+            parse_retry_after_ms(&headers_with(&future_date), now),
+            Some(now + 90_000)
+        );
+        let past_date = httpdate::fmt_http_date(
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis((now - 10_000) as u64),
+        );
+        assert_eq!(parse_retry_after_ms(&headers_with(&past_date), now), None);
+
+        // 2. 503 + Retry-After: 45 + server_is_overloaded
+        let h45 = headers_with("45");
+        let overloaded_503 = classify_http_error(
+            503,
+            r#"{"error":{"code":"server_is_overloaded","message":"The server is currently overloaded"}}"#,
+            &h45,
+            now,
+        );
+        assert_eq!(overloaded_503.kind, UpstreamKind::RateLimit);
+        assert_eq!(overloaded_503.reset_at_ms, Some(now + 45_000));
+        assert!(overloaded_503.retry_after_explicit);
+
+        // 3. 普通 503 Provider + Retry-After（秒值 & HTTP-date）
+        let provider_503 = classify_http_error(503, r#"{"error":{"message":"boom"}}"#, &h45, now);
+        assert_eq!(provider_503.kind, UpstreamKind::Provider);
+        assert_eq!(provider_503.reset_at_ms, Some(now + 45_000));
+        assert!(provider_503.retry_after_explicit);
+
+        let provider_503_date = classify_http_error(
+            503,
+            r#"{"error":{"message":"maintenance"}}"#,
+            &headers_with(&future_date),
+            now,
+        );
+        assert_eq!(provider_503_date.kind, UpstreamKind::Provider);
+        assert_eq!(provider_503_date.reset_at_ms, Some(now + 90_000));
+        assert!(provider_503_date.retry_after_explicit);
+
+        // 4. 502 HTML 前置网关 + Retry-After
+        let gateway_502 = classify_http_error(502, "<html>bad gateway</html>", &h45, now);
+        assert_eq!(gateway_502.kind, UpstreamKind::Upstream);
+        assert_eq!(gateway_502.reset_at_ms, Some(now + 45_000));
+        assert!(gateway_502.retry_after_explicit);
+
+        // 5. 500 slow_down + Retry-After
+        let slow_500 = classify_http_error(
+            500,
+            r#"{"error":{"code":"slow_down","message":"Please slow down"}}"#,
+            &h45,
+            now,
+        );
+        assert_eq!(slow_500.kind, UpstreamKind::RateLimit);
+        assert_eq!(slow_500.reset_at_ms, Some(now + 45_000));
+        assert!(slow_500.retry_after_explicit);
+
+        // 6. 400 / 422 瞬时过载 + Retry-After
+        let transient_400 = classify_http_error(
+            400,
+            r#"{"error":{"message":"An error occurred while processing your request"}}"#,
+            &h45,
+            now,
+        );
+        assert_eq!(transient_400.kind, UpstreamKind::RateLimit);
+        assert_eq!(transient_400.reset_at_ms, Some(now + 45_000));
+        assert!(transient_400.retry_after_explicit);
+
+        let overloaded_422 = classify_http_error(
+            422,
+            r#"{"error":{"code":"server_is_overloaded","message":"busy"}}"#,
+            &h45,
+            now,
+        );
+        assert_eq!(overloaded_422.kind, UpstreamKind::RateLimit);
+        assert_eq!(overloaded_422.reset_at_ms, Some(now + 45_000));
+        assert!(overloaded_422.retry_after_explicit);
+
+        // 7. 429 合并 body resets_in_seconds 与 Retry-After，取更晚者并标记 retry_after_explicit
+        let merged_429 = classify_http_error(
+            429,
+            r#"{"error":{"type":"rate_limit_exceeded","message":"limit","resets_in_seconds":10}}"#,
+            &h45,
+            now,
+        );
+        assert_eq!(merged_429.kind, UpstreamKind::RateLimit);
+        assert_eq!(merged_429.reset_at_ms, Some(now + 45_000));
+        assert!(merged_429.retry_after_explicit);
+
+        // 无 Retry-After 时 retry_after_explicit 为 false
+        let plain_503 = classify_http_error(
+            503,
+            r#"{"error":{"message":"boom"}}"#,
+            &reqwest::header::HeaderMap::new(),
+            now,
+        );
+        assert_eq!(plain_503.kind, UpstreamKind::Provider);
+        assert_eq!(plain_503.reset_at_ms, None);
+        assert!(!plain_503.retry_after_explicit);
     }
 }

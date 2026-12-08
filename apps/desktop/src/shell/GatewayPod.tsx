@@ -117,7 +117,7 @@ export function GatewayInspectorModal({
 }) {
   const savedPort = status?.settings.port ?? 8787;
   const savedHost = status?.settings.bindHost ?? "127.0.0.1";
-  const savedAutostart = status?.settings.autostart ?? false;
+  const savedAutostart = status?.settings.autostart ?? true;
   const savedProxy = status?.settings.proxyUrl ?? "";
   const savedPublicUrl = status?.settings.publicUrl ?? "";
   const [portInput, setPortInput] = useState<string>(String(savedPort));

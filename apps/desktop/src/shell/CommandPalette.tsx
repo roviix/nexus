@@ -26,8 +26,13 @@ const CLIENTS: Array<{ id: ClientId; label: string }> = [
   { id: "cursor", label: "Cursor IDE" },
   { id: "claude", label: "Claude Code" },
   { id: "codex", label: "Codex CLI" },
+  { id: "gemini", label: "Gemini CLI" },
   { id: "opencode", label: "OpenCode" },
+  { id: "zed", label: "Zed" },
+  { id: "qwen", label: "Qwen Code" },
   { id: "grok", label: "Grok CLI" },
+  { id: "workbuddy", label: "WorkBuddy" },
+  { id: "kimi", label: "Kimi CLI" },
   { id: "pi", label: "Pi" },
   { id: "dsh", label: "DeepSeek Harness" },
 ];

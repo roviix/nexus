@@ -141,6 +141,24 @@ describe("channelOfModel / defaultChannelId", () => {
     expect(splitModelId("antigravity/gemini-3.1-pro").channel).toBe("antigravity");
     expect(splitModelId("agy/claude-3-7-sonnet").channel).toBe("antigravity");
     expect(splitModelId("google/gemini-2.5-pro").channel).toBe("antigravity");
+    expect(splitModelId("doubao/deepseek-v4-pro").channel).toBe("doubao");
+    expect(splitModelId("doubao-work/glm-5.3").channel).toBe("doubao");
+    expect(splitModelId("workbuddy/deepseek-v4-pro").channel).toBe("workbuddy");
+    expect(splitModelId("codebuddy/claude-4.0").channel).toBe("workbuddy");
+    expect(splitModelId("copilot/claude-sonnet-4.6").channel).toBe("copilot");
+    expect(splitModelId("ghcp/gpt-5.4").channel).toBe("copilot");
+    expect(splitModelId("trae/deepseek-v4.1-flash").channel).toBe("trae");
+    expect(splitModelId("trae-cn/glm-5.3").channel).toBe("trae");
+    expect(splitModelId("tabbit/DeepSeek-V4.1-Flash").channel).toBe("tabbit");
+    expect(splitModelId("quick/smart").channel).toBe("quick");
+    expect(splitModelId("aws-quick/advanced").channel).toBe("quick");
+    expect(splitModelId("kimi-work/k3d1-agent").channel).toBe("kimi-work");
+    expect(splitModelId("kimi/k3d1-agent-fast").channel).toBe("kimi-work");
+    expect(splitModelId("minimax-code/MiniMax-M3").channel).toBe("minimax-code");
+    expect(splitModelId("minimax/MiniMax-M3.1-Flash").channel).toBe("minimax-code");
+    expect(splitModelId("stepcode/step-5").channel).toBe("stepcode");
+    expect(splitModelId("stepfun/step-3.7-flash").channel).toBe("stepcode");
+    expect(splitModelId("catpaw/longcat-2.0").channel).toBe("catpaw");
     // 供应商的模型 id 自己带斜杠：不是已知前缀就当裸名。
     expect(splitModelId("anthropic/claude-sonnet").channel).toBeNull();
     expect(channelSummary({ ...channels[2]!, isDefault: false }).text).toContain("还没有供应商");

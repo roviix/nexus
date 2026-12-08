@@ -624,7 +624,7 @@ impl KeyRing {
         }
     }
 
-    /// 提取请求里的凭证字符串（优先 `Authorization: Bearer`，其次 `x-api-key`）。
+    /// 提取请求里的凭证字符串（优先 `Authorization: Bearer`，其次 `x-api-key`、`x-goog-api-key`）。
     pub fn extract_token(headers: &HeaderMap) -> Option<&str> {
         let header = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).map(str::trim);
         header("authorization")
@@ -635,6 +635,7 @@ impl KeyRing {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or_else(|| header("x-api-key").filter(|s| !s.is_empty()))
+            .or_else(|| header("x-goog-api-key").filter(|s| !s.is_empty()))
     }
 
     /// 请求头是否显式携带了 Nexus 口令或 Nexus 签发的 Cursor JWT（供本机回环 `/cursor/*` 判断是否走子密钥管控）。

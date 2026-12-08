@@ -29,45 +29,16 @@ use tokio::sync::mpsc;
 
 const MAX_LENDER_CODEX_ATTEMPTS: usize = 3;
 
-/// 判断一条远端 Mesh 通道是否应尝试走原生 Codex 双向流隧道。
-pub fn is_chatgpt_mesh_channel(channel_id: &str, sub_model: &str) -> bool {
+/// 判断一条远端 Mesh 通道是否显式属于 ChatGPT / Codex 通道（优先走原生 `/v1/responses` SSE 透传流）。
+/// 其余所有通道（包括托管了 `gpt-*` 模型的自定义 API 供应商通道）统一走 `gateway_bidi` 加密流。
+pub fn is_chatgpt_mesh_channel(channel_id: &str) -> bool {
     let cid = channel_id.trim().to_ascii_lowercase();
-    if cid == "chatgpt"
-        || cid.starts_with("chatgpt-")
-        || cid == "codex"
-        || cid.starts_with("codex-")
-    {
-        return true;
-    }
-    if matches!(
-        cid.as_str(),
-        "claude"
-            | "kiro"
-            | "grok"
-            | "zcode"
-            | "qoder"
-            | "antigravity"
-            | "gemini-web"
-            | "provider"
-            | "cursor"
-    ) || cid.starts_with("claude-")
-        || cid.starts_with("kiro-")
-        || cid.starts_with("grok-")
-        || cid.starts_with("zcode-")
-        || cid.starts_with("qoder-")
-        || cid.starts_with("antigravity-")
-        || cid.starts_with("provider-")
-    {
-        return false;
-    }
-    crate::codex::protocol::is_codex_model(sub_model)
+    cid == "chatgpt" || cid.starts_with("chatgpt-") || cid == "codex" || cid.starts_with("codex-")
 }
 
-/// 远端节点报错信息是否代表该节点为旧版本或该通道未接入原生全双工钩子（此时平滑回退 `invoke_remote`）。
+/// 远端节点报错信息是否代表该节点版本过低、尚未支持原生双向流。
 pub fn is_bidi_unsupported(message: &str) -> bool {
-    message.contains("不支持原生二进制全双工 RPC")
-        || message.contains("原生 RPC 中继尚未就绪")
-        || message.contains("本机原生 RPC 钩子尚未就绪")
+    super::gateway_bidi::is_outdated_peer_error("", message)
 }
 
 fn sanitize_turn_metadata_map(map: &Map<String, Value>) -> Option<String> {
@@ -731,11 +702,6 @@ async fn serve_lender_responses_stream(
 // 借用方（Consumer / MeshUpstream）侧：发起 E2EE 双向流并解析原生 Codex SSE / Compact
 // ============================================================================
 
-pub enum BidiStreamAttempt {
-    Completed(Box<Completion>),
-    FallbackLegacy,
-}
-
 fn prepare_borrower_outbound_headers(client: &HashMap<String, String>) -> Vec<(String, String)> {
     client
         .iter()
@@ -1125,6 +1091,7 @@ impl BorrowerSseState {
 pub async fn stream_codex_via_bidi(
     service: &MeshService,
     peer_node_id: &str,
+    peer_name: &str,
     channel_id: &str,
     sub_model: &str,
     routed_label: &str,
@@ -1133,7 +1100,7 @@ pub async fn stream_codex_via_bidi(
     emit_raw: bool,
     started: Instant,
     on_delta: DeltaSink<'_>,
-) -> Result<BidiStreamAttempt, UpstreamError> {
+) -> Result<Completion, UpstreamError> {
     let forward_headers = prepare_borrower_outbound_headers(&request.client_headers);
     let mut body_to_send = raw_body.clone();
     if let Some(obj) = body_to_send.as_object_mut() {
@@ -1160,7 +1127,7 @@ pub async fn stream_codex_via_bidi(
         Ok(s) => s,
         Err(err_msg) => {
             if is_bidi_unsupported(&err_msg) {
-                return Ok(BidiStreamAttempt::FallbackLegacy);
+                return Err(super::gateway_bidi::outdated_peer_upstream_error(peer_name));
             }
             return Err(super::invoke_error(&err_msg));
         }
@@ -1173,8 +1140,8 @@ pub async fn stream_codex_via_bidi(
     let (status, resp_headers) = match first {
         Some(ConsumerBidiEvent::ResponseHead { status, headers }) => (status, headers),
         Some(ConsumerBidiEvent::Error { code, message }) => {
-            if is_bidi_unsupported(&message) || code == "NOT_READY" {
-                return Ok(BidiStreamAttempt::FallbackLegacy);
+            if super::gateway_bidi::is_outdated_peer_error(&code, &message) || code == "NOT_READY" {
+                return Err(super::gateway_bidi::outdated_peer_upstream_error(peer_name));
             }
             return Err(super::remote_error(&code, &message));
         }
@@ -1197,15 +1164,21 @@ pub async fn stream_codex_via_bidi(
                     }
                 }
                 ConsumerBidiEvent::Error { code, message } => {
-                    if is_bidi_unsupported(&message) || code == "NOT_READY" {
-                        return Ok(BidiStreamAttempt::FallbackLegacy);
+                    if super::gateway_bidi::is_outdated_peer_error(&code, &message)
+                        || code == "NOT_READY"
+                    {
+                        return Err(super::gateway_bidi::outdated_peer_upstream_error(peer_name));
                     }
                     return Err(super::remote_error(&code, &message));
                 }
                 ConsumerBidiEvent::Eof | ConsumerBidiEvent::ResponseHead { .. } => break,
             }
         }
-        return Err(parse_bidi_http_error(status, &resp_headers, &err_buf));
+        let parsed = parse_bidi_http_error(status, &resp_headers, &err_buf);
+        if is_bidi_unsupported(&parsed.message) {
+            return Err(super::gateway_bidi::outdated_peer_upstream_error(peer_name));
+        }
+        return Err(parsed);
     }
 
     let relayed = filter_relayed_codex_headers(resp_headers);
@@ -1236,15 +1209,14 @@ pub async fn stream_codex_via_bidi(
         state.handle_event(sse_ev, &mut *on_delta)?;
     }
 
-    state
-        .into_completion(request)
-        .map(|done| BidiStreamAttempt::Completed(Box::new(done)))
+    state.into_completion(request)
 }
 
 /// 借用方通过 E2EE `open_bidi_remote` 调用远端 `/v1/responses/compact`。
 pub async fn compact_codex_via_bidi(
     service: &MeshService,
     peer_node_id: &str,
+    peer_name: &str,
     channel_id: &str,
     sub_model: &str,
     raw_body: &Value,
@@ -1272,7 +1244,13 @@ pub async fn compact_codex_via_bidi(
             forward_headers,
         )
         .await
-        .map_err(|e| super::invoke_error(&e))?;
+        .map_err(|e| {
+            if is_bidi_unsupported(&e) {
+                super::gateway_bidi::outdated_peer_upstream_error(peer_name)
+            } else {
+                super::invoke_error(&e)
+            }
+        })?;
 
     let _ = bidi.req_tx.send(Bytes::from(payload_bytes)).await;
     drop(bidi.req_tx);
@@ -1281,6 +1259,9 @@ pub async fn compact_codex_via_bidi(
     let (status, resp_headers) = match first {
         Some(ConsumerBidiEvent::ResponseHead { status, headers }) => (status, headers),
         Some(ConsumerBidiEvent::Error { code, message }) => {
+            if super::gateway_bidi::is_outdated_peer_error(&code, &message) || code == "NOT_READY" {
+                return Err(super::gateway_bidi::outdated_peer_upstream_error(peer_name));
+            }
             return Err(super::remote_error(&code, &message));
         }
         _ => {
@@ -1906,7 +1887,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn older_peer_without_codex_bidi_falls_back_seamlessly_to_legacy_invoke() {
+    async fn outdated_peer_without_bidi_hook_prompts_user_to_upgrade() {
         let broker = start(BrokerConfig {
             http_addr: "127.0.0.1:0".parse().unwrap(),
             tunnel_addr: None,
@@ -1937,38 +1918,13 @@ mod tests {
             })
             .await;
 
-        // 模拟旧版节点：bidi_hook 拒绝 chatgpt，仅 invoke_hook 可用
+        // 模拟旧版节点：bidi_hook 拒绝原生加密流
         let old_bidi: MeshBidiHook = Arc::new(|channel_id, _, _, _, _| {
             Box::pin(async move {
                 Err(format!("通道 [{channel_id}] 不支持原生二进制全双工 RPC"))
             })
         });
-        let legacy_invoke: nexus_mesh::tunnel::client::MeshInvokeHook =
-            Arc::new(|channel, model, _payload, tx, stream_id| {
-                Box::pin(async move {
-                    assert_eq!(channel, "chatgpt");
-                    assert_eq!(model, "gpt-5.4");
-                    let _ = tx
-                        .send(nexus_mesh::protocol::TunnelFrame::Delta {
-                            stream_id,
-                            text: "legacy fallback ok".into(),
-                            is_thinking: false,
-                        })
-                        .await;
-                    let _ = tx
-                        .send(nexus_mesh::protocol::TunnelFrame::Finish {
-                            stream_id,
-                            total_tokens: Some(5),
-                            finish_reason: Some("stop".into()),
-                            tool_calls: None,
-                            thinking_signature: None,
-                        })
-                        .await;
-                    Ok(())
-                })
-            });
         provider.set_bidi_hook(Some(old_bidi));
-        provider.set_invoke_hook(Some(legacy_invoke));
 
         for _ in 0..300 {
             if provider.get_status().await.connected {
@@ -2004,17 +1960,16 @@ mod tests {
             ..Default::default()
         };
 
-        let mut texts = Vec::new();
-        let mut sink = |d: Delta| {
-            if let Delta::Text(t) = d {
-                texts.push(t);
-            }
-        };
-        let done = borrower_upstream
+        let mut sink = |_d: Delta| {};
+        let err = borrower_upstream
             .stream(&dummy_cred, &req, &mut sink)
             .await
-            .expect("should fall back to legacy invoke_remote");
-        assert_eq!(done.text, "legacy fallback ok");
-        assert_eq!(texts, vec!["legacy fallback ok".to_string()]);
+            .expect_err("outdated peer must return explicit upgrade prompt");
+        assert_eq!(err.status, 502);
+        assert!(
+            err.message.contains("legacy-peer") && err.message.contains("版本过低"),
+            "unexpected error message: {}",
+            err.message
+        );
     }
 }

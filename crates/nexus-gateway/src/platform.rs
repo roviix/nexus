@@ -5,7 +5,8 @@
 //! 早就写着 `codex/gpt-5.5` 的，建了通道照样能用。一个平台还一条通道都没有时，这些前缀是墓碑。
 
 use crate::channel::{
-    parse_id, ANTIGRAVITY, CHATGPT, CLAUDE, CURSOR, GEMINI_WEB, GROK, KIRO, MESH, PROVIDER, QODER,
+    parse_id, ANTIGRAVITY, CATPAW, CHATGPT, CLAUDE, COPILOT, CURSOR, DOUBAO, GEMINI_WEB, GROK,
+    KIMI_WORK, KIRO, MESH, MINIMAX_CODE, PROVIDER, QODER, QUICK, STEPCODE, TABBIT, TRAE, WORKBUDDY,
     ZCODE,
 };
 
@@ -26,7 +27,7 @@ pub const PLATFORMS: &[PlatformInfo] = &[
     },
     PlatformInfo {
         id: GROK,
-        label: "Grok Build",
+        label: "Grok Build CLI",
         prefixes: nexus_grok::protocol::ROUTE_PREFIXES,
     },
     PlatformInfo {
@@ -58,6 +59,56 @@ pub const PLATFORMS: &[PlatformInfo] = &[
         id: GEMINI_WEB,
         label: "Gemini Web",
         prefixes: nexus_gemini_web::ROUTE_PREFIXES,
+    },
+    PlatformInfo {
+        id: DOUBAO,
+        label: "豆包工作",
+        prefixes: nexus_doubao::ROUTE_PREFIXES,
+    },
+    PlatformInfo {
+        id: WORKBUDDY,
+        label: "WorkBuddy",
+        prefixes: nexus_workbuddy::ROUTE_PREFIXES,
+    },
+    PlatformInfo {
+        id: COPILOT,
+        label: "GitHub Copilot",
+        prefixes: nexus_copilot::ROUTE_PREFIXES,
+    },
+    PlatformInfo {
+        id: TRAE,
+        label: "Trae",
+        prefixes: nexus_trae::ROUTE_PREFIXES,
+    },
+    PlatformInfo {
+        id: TABBIT,
+        label: "Tabbit",
+        prefixes: nexus_tabbit::ROUTE_PREFIXES,
+    },
+    PlatformInfo {
+        id: QUICK,
+        label: "Amazon Quick",
+        prefixes: nexus_quick::ROUTE_PREFIXES,
+    },
+    PlatformInfo {
+        id: KIMI_WORK,
+        label: "Kimi Work",
+        prefixes: nexus_kimi_work::ROUTE_PREFIXES,
+    },
+    PlatformInfo {
+        id: MINIMAX_CODE,
+        label: "MiniMax Code",
+        prefixes: nexus_minimax::ROUTE_PREFIXES,
+    },
+    PlatformInfo {
+        id: STEPCODE,
+        label: "StepCode",
+        prefixes: nexus_stepcode::ROUTE_PREFIXES,
+    },
+    PlatformInfo {
+        id: CATPAW,
+        label: "美团妙手",
+        prefixes: nexus_catpaw::ROUTE_PREFIXES,
     },
     PlatformInfo {
         id: PROVIDER,

@@ -33,7 +33,7 @@ impl SignatureLedger {
         self.remember_with_family(session, turn, signature, None);
     }
 
-    fn remember_with_family(
+    pub fn remember_with_family(
         &self,
         session: &str,
         turn: usize,

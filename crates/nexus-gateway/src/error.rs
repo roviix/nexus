@@ -81,6 +81,8 @@ pub struct UpstreamError {
     pub reset_at_ms: Option<i64>,
     /// 上游 Retry-After 指定的下限。调度不能用经验冷却或并发成功回报缩短它。
     pub(crate) retry_after_explicit: bool,
+    /// 经白名单过滤后需随错误响应透传给客户端的上游响应头（如 Anthropic 429 的 `anthropic-ratelimit-*`）。
+    pub passthrough_headers: Vec<(String, String)>,
 }
 
 impl UpstreamError {
@@ -92,6 +94,7 @@ impl UpstreamError {
             cursor_code: None,
             reset_at_ms: None,
             retry_after_explicit: false,
+            passthrough_headers: Vec::new(),
         }
     }
 
@@ -114,6 +117,13 @@ impl UpstreamError {
         if let Some(at) = at {
             self.reset_at_ms = Some(at);
             self.retry_after_explicit = true;
+        }
+        self
+    }
+
+    pub fn with_passthrough_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        if !headers.is_empty() {
+            self.passthrough_headers = headers;
         }
         self
     }

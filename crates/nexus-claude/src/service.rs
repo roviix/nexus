@@ -283,6 +283,53 @@ impl ClaudeService {
                         note: note.map(str::to_string),
                     })
                 }
+                ImportPiece::RefreshToken {
+                    refresh_token,
+                    email,
+                    account_uuid,
+                    plan,
+                } => match oauth::refresh(&refresh_token).await {
+                    Ok(mut tokens) => {
+                        if tokens.refresh_token.is_none() {
+                            tokens.refresh_token = Some(refresh_token);
+                        }
+                        if tokens.email.is_none() {
+                            tokens.email = email;
+                        }
+                        if tokens.account_uuid.is_none() {
+                            tokens.account_uuid = account_uuid;
+                        }
+                        let acct = self.store_tokens(tokens, None, note).await?;
+                        if acct.plan_type.is_none() && plan.is_some() {
+                            let _ = self.accounts.touch_profile(
+                                &acct.id,
+                                acct.email.as_deref(),
+                                plan.as_deref(),
+                            );
+                            self.accounts.get(&acct.id)
+                        } else {
+                            Ok(acct)
+                        }
+                    }
+                    Err(refresh_err) => {
+                        // 离线或尚未配好代理时，若导入包带有邮箱或 UUID，允许先离线落库保存 refresh_token，
+                        // 首次调用时由 `access_token()` 自动触发换票。
+                        if email.is_some() || account_uuid.is_some() {
+                            self.accounts.save_oauth(SavedOauth {
+                                account_ref: account_uuid
+                                    .unwrap_or_else(|| stable_ref("oauth-rt", &refresh_token)),
+                                email,
+                                plan,
+                                access_token: String::new(),
+                                refresh_token: Some(refresh_token),
+                                expires_at: None,
+                                note: note.map(str::to_string),
+                            })
+                        } else {
+                            Err(refresh_err)
+                        }
+                    }
+                },
                 ImportPiece::SetupToken(token) => self.accounts.save_static(SavedToken {
                     account_ref: stable_ref("setup", &token),
                     mode: ClaudeAuthMode::SetupToken,
@@ -571,6 +618,10 @@ impl ClaudeService {
             expires_at,
             note: note.map(str::to_string),
         })
+    }
+
+    pub fn access_expires_at(&self, id: &ClaudeAccountId) -> Result<Option<String>> {
+        self.accounts.access_expires_at(id)
     }
 
     fn expiry_of(&self, id: &ClaudeAccountId) -> Result<Option<String>> {

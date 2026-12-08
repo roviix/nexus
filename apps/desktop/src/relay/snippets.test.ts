@@ -14,6 +14,7 @@ import {
   envLines,
   grokToml,
   KEY_PLACEHOLDER,
+  kimiToml,
   opencodeJson,
   piModelsJson,
   piSettingsJson,
@@ -22,6 +23,7 @@ import {
   shellLabel,
   toolMeta,
   toolWhere,
+  workbuddyModelsJson,
 } from "./snippets";
 
 const LOCAL = endpointOf("http://127.0.0.1:8787");
@@ -95,6 +97,8 @@ describe("Codex config", () => {
     expect(clientModelId("provider/deepseek-v4-pro")).toBe("deepseek-v4-pro");
     expect(clientModelId("qoder/Qwen3.8-Max")).toBe("Qwen3.8-Max");
     expect(clientModelId("codex/gpt-5.5")).toBe("gpt-5.5");
+    expect(clientModelId("doubao/deepseek-v4-pro")).toBe("deepseek-v4-pro");
+    expect(clientModelId("workbuddy/glm-5.3")).toBe("glm-5.3");
     expect(clientModelId("anthropic/claude-sonnet")).toBe("anthropic/claude-sonnet");
   });
 
@@ -105,6 +109,13 @@ describe("Codex config", () => {
 
   it("points at the codex client scope", () => {
     expect(codexToml(clientEndpoint(LOCAL, "codex"), "k", "gpt-5.4")).toContain('base_url = "http://127.0.0.1:8787/client/codex/v1"');
+  });
+
+  it("writes Kimi CLI config with anthropic provider and quoted dotted model table", () => {
+    const toml = kimiToml(clientEndpoint(LOCAL, "kimi"), "nx-k", "provider/kimi-k3.1-pro");
+    expect(toml).toContain('type = "anthropic"');
+    expect(toml).toContain('base_url = "http://127.0.0.1:8787/client/kimi"');
+    expect(toml).toContain('[models."kimi-k3.1-pro"]');
   });
 });
 
@@ -228,6 +239,26 @@ describe("OpenCode / Grok CLI / Pi", () => {
     expect(toml).toContain('base_url = "http://127.0.0.1:8787/v1"');
     expect(toml).toContain('api_key = "nx-local-1"');
     expect(toml).toContain('api_backend = "responses"');
+  });
+
+  it("writes a Nexus vendor entry for WorkBuddy models.json", () => {
+    const doc = JSON.parse(
+      workbuddyModelsJson(clientEndpoint(LOCAL, "workbuddy"), "nx-wb-1", "workbuddy/deepseek-v4-pro"),
+    );
+    expect(doc.availableModels).toEqual(["deepseek-v4-pro"]);
+    expect(doc.models).toEqual([
+      {
+        id: "deepseek-v4-pro",
+        name: "deepseek-v4-pro (Nexus)",
+        vendor: "Nexus",
+        apiKey: "nx-wb-1",
+        url: "http://127.0.0.1:8787/client/workbuddy/v1/chat/completions",
+        maxInputTokens: 200000,
+        maxOutputTokens: 32000,
+        supportsToolCall: true,
+        supportsImages: true,
+      },
+    ]);
   });
 });
 

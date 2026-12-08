@@ -66,15 +66,14 @@ export const GATEWAY_MEMBERSHIP_LABEL: Record<GatewayMembership, string> = {
 export type PoolFilter = "any" | "switcher" | "gateway" | "unpooled";
 
 export const POOL_FILTER_LABEL: Record<PoolFilter, string> = {
-  any: "所在池：全部",
-  switcher: "在切号池",
-  // 和卡上那枚小标同一个词。
+  any: "网关号池：全部",
+  switcher: "已有切号快照",
   gateway: "在网关号池",
-  unpooled: "两个池都没进",
+  unpooled: "未进网关号池",
 };
 
-/** 「筛选与排序」面板里那四档的顺序。 */
-export const POOL_FILTER_ORDER: PoolFilter[] = ["any", "switcher", "gateway", "unpooled"];
+/** 「筛选与排序」面板里展示的网关筛选项（桌面切号已直接统一读取账号库，不再单独列「切号池」）。 */
+export const POOL_FILTER_ORDER: PoolFilter[] = ["any", "gateway", "unpooled"];
 
 export function matchesPoolFilter(m: PoolMembership, filter: PoolFilter): boolean {
   switch (filter) {
@@ -85,7 +84,7 @@ export function matchesPoolFilter(m: PoolMembership, filter: PoolFilter): boolea
     case "gateway":
       return inGatewayRoster(m.gateway);
     case "unpooled":
-      return m.switcher == null && !inGatewayRoster(m.gateway);
+      return !inGatewayRoster(m.gateway);
   }
 }
 

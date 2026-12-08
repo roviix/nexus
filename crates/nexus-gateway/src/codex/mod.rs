@@ -184,6 +184,17 @@ impl CodexUpstream {
         }
     }
 
+    fn verdict_to_error(status: u16, verdict: Verdict) -> UpstreamError {
+        let err = UpstreamError::new(verdict.kind, status, verdict.message);
+        if verdict.retry_after_explicit {
+            err.with_retry_after_at_ms(verdict.reset_at_ms)
+        } else if let Some(reset) = verdict.reset_at_ms {
+            err.with_reset_at_ms(reset)
+        } else {
+            err
+        }
+    }
+
     /// 发一次请求，2xx 就把响应交出来；上游 400 指着字段不认 / 别的号签的 reasoning 凭据时
     /// 修一下再发（同一个号上最多 `MAX_REPAIRS` 次，同一个修法不重复试）。其余错误分类后返回，
     /// 并把额度头 / 凭证状态写回账号。返回值里带修过什么，给调用方记日志。
@@ -281,12 +292,41 @@ impl CodexUpstream {
             let verdict = protocol::classify_http_error(status, &text, &res_headers, now_ms());
             self.note_usage(account_ref, &res_headers);
             self.note_verdict(account_ref, &verdict);
-            let mut err = UpstreamError::new(verdict.kind, status, verdict.message);
-            if let Some(reset) = verdict.reset_at_ms {
-                err = err.with_reset_at_ms(reset);
-            }
-            return Err(err);
+            return Err(Self::verdict_to_error(status, verdict));
         }
+    }
+
+    fn resolve_account_ref(&self, credential: &Credential) -> Result<String, UpstreamError> {
+        if let Some(svc) = &self.accounts {
+            if let Ok(all) = svc.list() {
+                if let Some(hit) = all.iter().find(|a| {
+                    crate::subscriptions::chatgpt_candidate_label(a, &all)
+                        .eq_ignore_ascii_case(&credential.label)
+                }) {
+                    if !hit.account_ref.trim().is_empty() {
+                        return Ok(hit.account_ref.clone());
+                    }
+                }
+                if let Some(hit) = all
+                    .iter()
+                    .find(|a| a.label().eq_ignore_ascii_case(&credential.label))
+                {
+                    if !hit.account_ref.trim().is_empty() {
+                        return Ok(hit.account_ref.clone());
+                    }
+                }
+            }
+        }
+        account_ref_from_token(&credential.access_token).ok_or_else(|| {
+            UpstreamError::new(
+                UpstreamKind::Auth,
+                401,
+                format!(
+                    "{}：access token 里没有 chatgpt_account_id，不是 ChatGPT 订阅账号",
+                    credential.label
+                ),
+            )
+        })
     }
 
     /// `/v1/images/generations` 的一张：Responses 请求 + `image_generation` 工具，图片在
@@ -296,16 +336,7 @@ impl CodexUpstream {
         credential: &Credential,
         request: &crate::images::ImageRequest,
     ) -> Result<crate::images::GeneratedImage, UpstreamError> {
-        let account_ref = account_ref_from_token(&credential.access_token).ok_or_else(|| {
-            UpstreamError::new(
-                UpstreamKind::Auth,
-                401,
-                format!(
-                    "{}：access token 里没有 chatgpt_account_id，不是 ChatGPT 订阅账号",
-                    credential.label
-                ),
-            )
-        })?;
+        let account_ref = self.resolve_account_ref(credential)?;
         let namespace = protocol::identity_namespace(&account_ref);
         // 出图没有会话可粘：每张一个新会话键，别让几张图共用一个缓存键。
         let session_key = format!("image:{}", uuid::Uuid::new_v4().simple());
@@ -358,6 +389,7 @@ impl CodexUpstream {
                         kind: e.kind,
                         message: e.message.clone(),
                         reset_at_ms: None,
+                        retry_after_explicit: false,
                     },
                 );
             }
@@ -371,16 +403,7 @@ impl CodexUpstream {
         request: &ChatRequest,
         on_delta: DeltaSink<'_>,
     ) -> Result<Completion, UpstreamError> {
-        let account_ref = account_ref_from_token(&credential.access_token).ok_or_else(|| {
-            UpstreamError::new(
-                UpstreamKind::Auth,
-                401,
-                format!(
-                    "{}：access token 里没有 chatgpt_account_id，不是 ChatGPT 订阅账号",
-                    credential.label
-                ),
-            )
-        })?;
+        let account_ref = self.resolve_account_ref(credential)?;
         let namespace = protocol::identity_namespace(&account_ref);
         let session_key = request
             .conversation_id
@@ -395,7 +418,7 @@ impl CodexUpstream {
         };
         let passthrough = request.raw_responses.is_some();
         let Prepared {
-            body,
+            mut body,
             headers: client_headers,
             tool_aliases,
             model: upstream_model,
@@ -505,11 +528,22 @@ impl CodexUpstream {
                                                 kind: err.kind,
                                                 message: err.message.clone(),
                                                 reset_at_ms: None,
+                                                retry_after_explicit: false,
                                             },
                                         );
                                     }
+                                    let repairable_sig = !emitted_to_client
+                                        && err.kind == UpstreamKind::BadRequest
+                                        && protocol::is_invalid_reasoning_signature(
+                                            400,
+                                            &err.message,
+                                        );
+                                    if repairable_sig {
+                                        protocol::strip_encrypted_reasoning(&mut body);
+                                    }
                                     let can_retry_fresh = !emitted_to_client
                                         && (err.kind == UpstreamKind::Upstream
+                                            || repairable_sig
                                             || (used_incremental
                                                 && err.kind == UpstreamKind::BadRequest));
                                     if !can_retry_fresh {
@@ -544,7 +578,8 @@ impl CodexUpstream {
                                     } else {
                                         Vec::new()
                                     };
-                                    on_delta(Delta::Headers(relay));
+                                    let mut pending_headers = Some(relay);
+                                    let mut emitted_ws = false;
                                     let mut reader = StreamReader::new(
                                         passthrough,
                                         tool_aliases.clone(),
@@ -560,19 +595,33 @@ impl CodexUpstream {
                                     {
                                         reader.note_server_model(&credential.label, hdr_model);
                                     }
-                                    let outcome = reader
-                                        .read_ws(
-                                            &mut ws_sess,
-                                            &account_ref,
-                                            &namespace,
-                                            self.accounts.as_deref(),
-                                            self.cfg.idle_timeout,
-                                            Instant::now() + self.cfg.max_turn,
-                                            on_delta,
-                                        )
-                                        .await;
-                                    match &outcome {
-                                        Ok(_) => {
+                                    let outcome = {
+                                        let mut sink = |d: Delta| {
+                                            if crate::server::reaches_the_client(&d) {
+                                                if let Some(h) = pending_headers.take() {
+                                                    on_delta(Delta::Headers(h));
+                                                }
+                                                emitted_ws = true;
+                                            }
+                                            on_delta(d);
+                                        };
+                                        reader
+                                            .read_ws(
+                                                &mut ws_sess,
+                                                &account_ref,
+                                                &namespace,
+                                                self.accounts.as_deref(),
+                                                self.cfg.idle_timeout,
+                                                Instant::now() + self.cfg.max_turn,
+                                                &mut sink,
+                                            )
+                                            .await
+                                    };
+                                    match outcome {
+                                        Ok(done) => {
+                                            if let Some(h) = pending_headers.take() {
+                                                on_delta(Delta::Headers(h));
+                                            }
                                             let (last_response_id, committed_items) =
                                                 ws::compute_committed_items(
                                                     body.get("input"),
@@ -591,6 +640,7 @@ impl CodexUpstream {
                                                     params_fingerprint: params_fp,
                                                 },
                                             );
+                                            return Ok(done);
                                         }
                                         Err(e) if e.kind == UpstreamKind::Auth => {
                                             self.note_verdict(
@@ -599,12 +649,40 @@ impl CodexUpstream {
                                                     kind: e.kind,
                                                     message: e.message.clone(),
                                                     reset_at_ms: None,
+                                                    retry_after_explicit: false,
                                                 },
                                             );
+                                            return Err(e);
                                         }
-                                        Err(_) => {}
+                                        Err(e)
+                                            if !emitted_ws
+                                                && e.kind == UpstreamKind::BadRequest
+                                                && (protocol::is_invalid_reasoning_signature(
+                                                    400, &e.message,
+                                                ) || protocol::repair_rejected_request(
+                                                    &body, 400, &e.message,
+                                                )
+                                                .is_some()) =>
+                                        {
+                                            if protocol::is_invalid_reasoning_signature(
+                                                400, &e.message,
+                                            ) {
+                                                protocol::strip_encrypted_reasoning(&mut body);
+                                            } else if let Some(repair) =
+                                                protocol::repair_rejected_request(
+                                                    &body, 400, &e.message,
+                                                )
+                                            {
+                                                body = repair.body;
+                                            }
+                                            tracing::info!(
+                                                account = %credential.label,
+                                                err = %e.message,
+                                                "Codex WS 首字节前遇到可自愈 400，回退 HTTP 修复重发"
+                                            );
+                                        }
+                                        Err(e) => return Err(e),
                                     }
-                                    return outcome;
                                 }
                             }
                             ws::WsConnectOutcome::FallbackToHttp { reason } => {
@@ -628,12 +706,7 @@ impl CodexUpstream {
                                 if verdict.kind != UpstreamKind::Upstream {
                                     self.note_usage(&account_ref, &rej_headers);
                                     self.note_verdict(&account_ref, &verdict);
-                                    let mut err =
-                                        UpstreamError::new(verdict.kind, status, verdict.message);
-                                    if let Some(reset) = verdict.reset_at_ms {
-                                        err = err.with_reset_at_ms(reset);
-                                    }
-                                    return Err(err);
+                                    return Err(Self::verdict_to_error(status, verdict));
                                 }
                             }
                         }
@@ -674,6 +747,7 @@ impl CodexUpstream {
                         kind: e.kind,
                         message: e.message.clone(),
                         reset_at_ms: None,
+                        retry_after_explicit: false,
                     },
                 );
             }
@@ -700,16 +774,7 @@ impl CodexUpstream {
                 .run_compact_via_v2_trigger(credential, raw_body, client_headers)
                 .await;
         }
-        let account_ref = account_ref_from_token(&credential.access_token).ok_or_else(|| {
-            UpstreamError::new(
-                UpstreamKind::Auth,
-                401,
-                format!(
-                    "{}：access token 里没有 chatgpt_account_id，不是 ChatGPT 订阅账号",
-                    credential.label
-                ),
-            )
-        })?;
+        let account_ref = self.resolve_account_ref(credential)?;
         let namespace = protocol::identity_namespace(&account_ref);
         let raw_obj = raw_body.as_object().ok_or_else(|| {
             UpstreamError::new(
@@ -758,55 +823,59 @@ impl CodexUpstream {
                 *v = "application/json".to_string();
             }
         }
-        let payload = serde_json::to_vec(&Value::Object(body)).map_err(|e| {
-            UpstreamError::new(UpstreamKind::BadRequest, 400, format!("序列化失败：{e}"))
-        })?;
+        let mut body = body;
         let client = self.client_for(&namespace);
-        let mut req = client
-            .post(self.compact_url())
-            .timeout(self.cfg.max_turn)
-            .body(payload);
-        for (k, v) in &headers {
-            req = req.header(k.as_str(), v.as_str());
-        }
-        if let Some(cookie) = outbound::infra_cookie_header(&namespace) {
-            req = req.header("cookie", cookie);
-        }
-        let res = req.send().await.map_err(|e| {
-            UpstreamError::new(
-                if e.is_timeout() {
-                    UpstreamKind::Timeout
-                } else {
-                    UpstreamKind::Upstream
-                },
-                if e.is_timeout() { 504 } else { 502 },
-                format!("远程压缩请求失败：{e}"),
-            )
-        })?;
-        self.absorb_http_cookies(&namespace, res.headers());
-        let status = res.status().as_u16();
-        let res_headers = res.headers().clone();
-        let text = res.text().await.unwrap_or_default();
-        self.note_usage(&account_ref, &res_headers);
-        if status == 404 {
-            return self
-                .run_compact_via_v2_trigger(credential, raw_body, client_headers)
-                .await;
-        }
-        if !(200..300).contains(&status) {
-            let verdict = protocol::classify_http_error(status, &text, &res_headers, now_ms());
-            self.note_verdict(&account_ref, &verdict);
-            let mut err = UpstreamError::new(verdict.kind, status, verdict.message);
-            if let Some(reset) = verdict.reset_at_ms {
-                err = err.with_reset_at_ms(reset);
+        for attempt in 0..2 {
+            let payload = serde_json::to_vec(&Value::Object(body.clone())).map_err(|e| {
+                UpstreamError::new(UpstreamKind::BadRequest, 400, format!("序列化失败：{e}"))
+            })?;
+            let mut req = client
+                .post(self.compact_url())
+                .timeout(self.cfg.max_turn)
+                .body(payload);
+            for (k, v) in &headers {
+                req = req.header(k.as_str(), v.as_str());
             }
-            return Err(err);
+            if let Some(cookie) = outbound::infra_cookie_header(&namespace) {
+                req = req.header("cookie", cookie);
+            }
+            let res = req.send().await.map_err(|e| {
+                UpstreamError::new(
+                    if e.is_timeout() {
+                        UpstreamKind::Timeout
+                    } else {
+                        UpstreamKind::Upstream
+                    },
+                    if e.is_timeout() { 504 } else { 502 },
+                    format!("远程压缩请求失败：{e}"),
+                )
+            })?;
+            self.absorb_http_cookies(&namespace, res.headers());
+            let status = res.status().as_u16();
+            let res_headers = res.headers().clone();
+            let text = res.text().await.unwrap_or_default();
+            self.note_usage(&account_ref, &res_headers);
+            if status == 404 {
+                return self
+                    .run_compact_via_v2_trigger(credential, raw_body, client_headers)
+                    .await;
+            }
+            if attempt == 0 && protocol::is_invalid_reasoning_signature(status, &text) {
+                protocol::strip_encrypted_reasoning(&mut body);
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                let verdict = protocol::classify_http_error(status, &text, &res_headers, now_ms());
+                self.note_verdict(&account_ref, &verdict);
+                return Err(Self::verdict_to_error(status, verdict));
+            }
+            let parsed: Value = serde_json::from_str(&text).map_err(|_| {
+                UpstreamError::new(UpstreamKind::Upstream, 502, "compact 返回了非 JSON 响应")
+            })?;
+            let relayed = protocol::relay_response_headers(&res_headers, &namespace);
+            return Ok((parsed, relayed));
         }
-        let parsed: Value = serde_json::from_str(&text).map_err(|_| {
-            UpstreamError::new(UpstreamKind::Upstream, 502, "compact 返回了非 JSON 响应")
-        })?;
-        let relayed = protocol::relay_response_headers(&res_headers, &namespace);
-        Ok((parsed, relayed))
+        unreachable!()
     }
 
     async fn run_compact_via_v2_trigger(

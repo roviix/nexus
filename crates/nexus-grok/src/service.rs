@@ -3,7 +3,7 @@
 //! 三条规矩和 ChatGPT 一样：刷完就存；同一号刷新不并发；致命失败标 `NeedsLogin`。
 //! 登录是 RFC 8628 device code，**没有** localhost 回调。
 
-use crate::model::{GrokAccount, GrokAuthKind, GrokStatus};
+use crate::model::{GrokAccount, GrokActiveInfo, GrokAuthKind, GrokStatus, GrokSwitchOutcome};
 use crate::oauth::{
     self, identity_from_tokens, jwt_expiry, looks_like_jwt, DeviceCode, Discovery, TokenClient,
     TokenSet,
@@ -15,7 +15,7 @@ use nexus_core::{AppError, ErrorCode, GrokAccountId, Result, Secret};
 use nexus_store::{settings, Db, GrokSecret, SecretStore};
 use serde::Serialize;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -168,7 +168,23 @@ fn fingerprint(key: &str) -> String {
     hex[..12].to_string()
 }
 
-/// 认 `~/.grok/auth.json`、CLIProxyAPI `type=xai` JSON、`access----refresh`、单独 JWT / refresh。
+/// 官方 `xai-grok-login` 写入 `~/.grok/auth.json` 时使用的 scope 键。
+pub const DEFAULT_AUTH_SCOPE: &str = "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828";
+pub const API_KEY_AUTH_SCOPE: &str = "xai::api_key";
+
+/// 解析 Grok Build CLI 的 `auth.json` 路径：优先 `GROK_AUTH_PATH`，其次 `<grok_home>/auth.json`。
+pub fn resolve_auth_json_path(grok_home: &Path) -> PathBuf {
+    if let Some(explicit) = std::env::var_os("GROK_AUTH_PATH") {
+        let p = PathBuf::from(explicit);
+        if !p.as_os_str().is_empty() {
+            return p;
+        }
+    }
+    grok_home.join("auth.json")
+}
+
+/// 认官方 `xai-grok-login` 的 `~/.grok/auth.json`（按 scope 映射 `GrokAuth`）、
+/// 旧版扁平 `auth.json`、CLIProxyAPI `type=xai` JSON、`access----refresh`、单独 JWT / refresh。
 pub fn parse_import_text(text: &str) -> Option<Imported> {
     let raw = text.trim();
     if raw.is_empty() || raw.starts_with('#') {
@@ -176,11 +192,6 @@ pub fn parse_import_text(text: &str) -> Option<Imported> {
     }
     if raw.starts_with('{') {
         let v: serde_json::Value = serde_json::from_str(raw).ok()?;
-        let tokens = v
-            .get("tokens")
-            .filter(|t| t.is_object())
-            .or_else(|| v.get("token").filter(|t| t.is_object()))
-            .unwrap_or(&v);
         let pick = |obj: &serde_json::Value, keys: &[&str]| {
             keys.iter().find_map(|k| {
                 obj.get(*k)
@@ -190,23 +201,46 @@ pub fn parse_import_text(text: &str) -> Option<Imported> {
                     .map(str::to_string)
             })
         };
-        let mut out = Imported {
-            access_token: pick(tokens, &["access_token", "accessToken"])
+        let extract_from = |obj: &serde_json::Value| Imported {
+            access_token: pick(obj, &["access_token", "accessToken", "key"])
                 .filter(|t| looks_like_jwt(t)),
-            refresh_token: pick(tokens, &["refresh_token", "refreshToken"])
+            refresh_token: pick(obj, &["refresh_token", "refreshToken"])
                 .filter(|t| looks_like_opaque_token(t)),
-            id_token: pick(tokens, &["id_token", "idToken"]).filter(|t| looks_like_jwt(t)),
+            id_token: pick(obj, &["id_token", "idToken"]).filter(|t| looks_like_jwt(t)),
         };
+
+        // 1) 官方 `xai-grok-login` AuthStore 形状：`{ "https://auth.x.ai::<client_id>": { "key": "<jwt>", "refresh_token": "..." } }`
+        if let Some(map) = v.as_object() {
+            if let Some(entry) = map.get(DEFAULT_AUTH_SCOPE).filter(|x| x.is_object()) {
+                let parsed = extract_from(entry);
+                if !parsed.is_empty() {
+                    return Some(parsed);
+                }
+            }
+            for (scope_key, entry) in map {
+                if !entry.is_object() || scope_key == API_KEY_AUTH_SCOPE {
+                    continue;
+                }
+                if scope_key.contains("::") || entry.get("auth_mode").is_some() {
+                    let parsed = extract_from(entry);
+                    if !parsed.is_empty() {
+                        return Some(parsed);
+                    }
+                }
+            }
+        }
+
+        let tokens = v
+            .get("tokens")
+            .filter(|t| t.is_object())
+            .or_else(|| v.get("token").filter(|t| t.is_object()))
+            .or_else(|| v.get("credentials").filter(|t| t.is_object()))
+            .unwrap_or(&v);
+        let mut out = extract_from(tokens);
         if out.is_empty() {
             // CLIProxyAPI 把 token 放在 attributes 里。
             if let Some(attrs) = v.get("attributes").or_else(|| v.get("auth")) {
-                out = Imported {
-                    access_token: pick(attrs, &["access_token", "accessToken"])
-                        .filter(|t| looks_like_jwt(t)),
-                    refresh_token: pick(attrs, &["refresh_token", "refreshToken"])
-                        .filter(|t| looks_like_opaque_token(t)),
-                    id_token: pick(attrs, &["id_token", "idToken"]).filter(|t| looks_like_jwt(t)),
-                };
+                out = extract_from(attrs);
             }
         }
         return (!out.is_empty()).then_some(out);
@@ -795,14 +829,298 @@ impl GrokService {
         self.add_tokens(tokens, note)
     }
 
-    /// 从本机 Grok CLI 登录态导入（`<grok_home>/auth.json`，默认 `~/.grok`）。
+    /// 从本机 Grok CLI 登录态导入（优先 `GROK_AUTH_PATH`，否则 `<grok_home>/auth.json`）。
     pub async fn import_grok_cli(&self, grok_home: &Path) -> Result<Upserted> {
-        let path = grok_home.join("auth.json");
+        let path = resolve_auth_json_path(grok_home);
         let raw = std::fs::read_to_string(&path).map_err(|e| {
             AppError::new(ErrorCode::Io, format!("读不到 {}：{e}", path.display()))
                 .with_hint("先在终端里跑一次 `grok login`，或者用「授权登录」。")
         })?;
+        if let Some(api_key) = extract_store_api_key(&raw) {
+            if parse_import_text(&raw).is_none() {
+                return self.add_api_key(&api_key, Some("来自本机 Grok CLI")).await;
+            }
+        }
         self.import_text(&raw, Some("来自本机 Grok CLI")).await
+    }
+
+    /// 将指定账号的最新有效凭证原子写回本机 Grok Build CLI 的 `auth.json`。
+    ///
+    /// 严格对齐官方 `xai-grok-login` 的 `AuthStore`（`BTreeMap<String, GrokAuth>`）格式：
+    /// - 订阅号写入 `https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828` scope；
+    /// - API Key 号写入 `xai::api_key` scope；
+    /// - 保留文件里其它企业 OIDC scope，避免覆盖用户其它环境配置。
+    pub async fn switch_to_client(
+        &self,
+        id: &GrokAccountId,
+        grok_home: &Path,
+    ) -> Result<GrokSwitchOutcome> {
+        let account = self.repo.get(id)?;
+        let auth_path = resolve_auth_json_path(grok_home);
+        if let Some(parent) = auth_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                AppError::new(
+                    ErrorCode::Io,
+                    format!("创建 Grok CLI 配置目录失败（{}）：{e}", parent.display()),
+                )
+            })?;
+        }
+
+        let now_iso = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .map_err(|e| AppError::internal(format!("格式化时间失败：{e}")))?;
+
+        let (scope_key, entry_val) = match account.auth_kind {
+            GrokAuthKind::Oauth => {
+                let access = self.access_token(id).await?;
+                let refresh = self.repo.secret(id, GrokSecret::Refresh)?;
+                let refreshed_account = self.repo.get(id).unwrap_or(account.clone());
+                let expires_at = refreshed_account.access_expires_at.clone().or_else(|| {
+                    jwt_expiry(access.expose()).and_then(|dt| dt.format(&Rfc3339).ok())
+                });
+                let mut obj = serde_json::Map::new();
+                obj.insert(
+                    "key".into(),
+                    serde_json::Value::String(access.expose().to_string()),
+                );
+                obj.insert("auth_mode".into(), serde_json::Value::String("oidc".into()));
+                obj.insert("create_time".into(), serde_json::Value::String(now_iso));
+                obj.insert(
+                    "user_id".into(),
+                    serde_json::Value::String(refreshed_account.account_ref.clone()),
+                );
+                obj.insert(
+                    "email".into(),
+                    refreshed_account
+                        .email
+                        .clone()
+                        .map(serde_json::Value::String)
+                        .unwrap_or(serde_json::Value::Null),
+                );
+                obj.insert(
+                    "coding_data_retention_opt_out".into(),
+                    serde_json::Value::Bool(true),
+                );
+                if let Some(rt) = refresh {
+                    obj.insert(
+                        "refresh_token".into(),
+                        serde_json::Value::String(rt.expose().to_string()),
+                    );
+                }
+                if let Some(exp) = expires_at {
+                    obj.insert("expires_at".into(), serde_json::Value::String(exp));
+                }
+                obj.insert(
+                    "oidc_issuer".into(),
+                    serde_json::Value::String(oauth::ISSUER.into()),
+                );
+                obj.insert(
+                    "oidc_client_id".into(),
+                    serde_json::Value::String(oauth::CLIENT_ID.into()),
+                );
+                (DEFAULT_AUTH_SCOPE, serde_json::Value::Object(obj))
+            }
+            GrokAuthKind::ApiKey => {
+                let key = self.access_token(id).await?;
+                let mut obj = serde_json::Map::new();
+                obj.insert(
+                    "key".into(),
+                    serde_json::Value::String(key.expose().to_string()),
+                );
+                obj.insert(
+                    "auth_mode".into(),
+                    serde_json::Value::String("api_key".into()),
+                );
+                obj.insert("create_time".into(), serde_json::Value::String(now_iso));
+                obj.insert(
+                    "user_id".into(),
+                    serde_json::Value::String(account.account_ref.clone()),
+                );
+                obj.insert(
+                    "email".into(),
+                    account
+                        .email
+                        .clone()
+                        .map(serde_json::Value::String)
+                        .unwrap_or(serde_json::Value::Null),
+                );
+                obj.insert(
+                    "coding_data_retention_opt_out".into(),
+                    serde_json::Value::Bool(true),
+                );
+                (API_KEY_AUTH_SCOPE, serde_json::Value::Object(obj))
+            }
+        };
+
+        // 读已有 auth.json（若为标准 AuthStore 映射则保留其它企业 OIDC scope；坏文件或扁平旧文件则重建映射）
+        let mut store: serde_json::Map<String, serde_json::Value> =
+            match std::fs::read_to_string(&auth_path) {
+                Ok(raw) => serde_json::from_str::<serde_json::Value>(&raw)
+                    .ok()
+                    .and_then(|v| v.as_object().cloned())
+                    .map(|mut map| {
+                        // 清理旧版扁平字段，保持官方 AuthStore 干净
+                        for flat in [
+                            "access_token",
+                            "refresh_token",
+                            "id_token",
+                            "tokens",
+                            "token",
+                        ] {
+                            map.remove(flat);
+                        }
+                        map
+                    })
+                    .unwrap_or_default(),
+                Err(_) => serde_json::Map::new(),
+            };
+
+        // OAuth 与 API Key 互斥替换各自默认 scope，避免旧登录态遮蔽刚切过去的新账号
+        if scope_key == DEFAULT_AUTH_SCOPE {
+            store.remove(API_KEY_AUTH_SCOPE);
+        } else {
+            store.remove(DEFAULT_AUTH_SCOPE);
+        }
+        store.insert(scope_key.to_string(), entry_val);
+
+        let raw_json = serde_json::to_string_pretty(&serde_json::Value::Object(store))
+            .map_err(|e| AppError::internal(format!("序列化 auth.json 失败：{e}")))?;
+
+        let tmp_name = format!(".auth.json.tmp.{}", std::process::id());
+        let tmp_path = auth_path.with_file_name(tmp_name);
+        std::fs::write(&tmp_path, &raw_json).map_err(|e| {
+            AppError::new(
+                ErrorCode::Io,
+                format!("写入临时凭证文件失败（{}）：{e}", tmp_path.display()),
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&tmp_path) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o600);
+                let _ = std::fs::set_permissions(&tmp_path, perms);
+            }
+        }
+        std::fs::rename(&tmp_path, &auth_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            AppError::new(
+                ErrorCode::Io,
+                format!("替换 {} 失败：{e}", auth_path.display()),
+            )
+        })?;
+
+        let cli_running = is_grok_cli_running();
+        let label = account.label();
+        let message = if cli_running {
+            "已切换本机 Grok Build CLI 凭证！检测到终端里的 grok 正在运行，新开会话或重进 grok 后生效。"
+                .to_string()
+        } else {
+            "已切换本机 Grok Build CLI 凭证！下次运行 `grok` 将直接使用此账号。".to_string()
+        };
+
+        Ok(GrokSwitchOutcome {
+            success: true,
+            account_id: id.to_string(),
+            label,
+            auth_path: auth_path.display().to_string(),
+            cli_running,
+            message,
+        })
+    }
+
+    /// 读取本机 Grok Build CLI 当前生效的登录态，并与本库账号比对匹配。
+    pub fn active_client(&self, grok_home: &Path) -> Result<Option<GrokActiveInfo>> {
+        let auth_path = resolve_auth_json_path(grok_home);
+        let Ok(raw) = std::fs::read_to_string(&auth_path) else {
+            return Ok(None);
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return Ok(None);
+        };
+        let Some(disk) = extract_active_disk_auth(&v) else {
+            return Ok(None);
+        };
+
+        let accounts = self.repo.list()?;
+        let mut matched_id: Option<String> = None;
+        let mut matched_email: Option<String> = disk.email.clone();
+
+        // 1) 按 user_id / account_ref 精确匹配
+        if let Some(ref uid) = disk.user_id {
+            if let Some(a) = accounts.iter().find(|a| a.account_ref == *uid) {
+                matched_id = Some(a.id.to_string());
+                if matched_email.is_none() {
+                    matched_email = a.email.clone();
+                }
+            }
+        }
+
+        // 2) 按邮箱匹配（区分 auth_kind，避免同邮箱 API Key 与订阅号误认）
+        if matched_id.is_none() {
+            if let Some(ref em) = disk.email {
+                if let Some(a) = accounts.iter().find(|a| {
+                    a.email
+                        .as_deref()
+                        .is_some_and(|e| e.eq_ignore_ascii_case(em))
+                        && (disk.auth_mode.as_deref() != Some("api_key")
+                            || a.auth_kind == GrokAuthKind::ApiKey)
+                }) {
+                    matched_id = Some(a.id.to_string());
+                }
+            }
+        }
+
+        // 3) 兜底按已存秘密（refresh_token / access_token / api_key）比对
+        if matched_id.is_none() {
+            for a in &accounts {
+                if disk.auth_mode.as_deref() == Some("api_key") {
+                    if let (Some(ref key), Ok(Some(saved))) =
+                        (&disk.key, self.repo.secret(&a.id, GrokSecret::ApiKey))
+                    {
+                        if saved.expose() == key {
+                            matched_id = Some(a.id.to_string());
+                            if matched_email.is_none() {
+                                matched_email = a.email.clone();
+                            }
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if let (Some(ref rt), Ok(Some(saved))) = (
+                    &disk.refresh_token,
+                    self.repo.secret(&a.id, GrokSecret::Refresh),
+                ) {
+                    if saved.expose() == rt {
+                        matched_id = Some(a.id.to_string());
+                        if matched_email.is_none() {
+                            matched_email = a.email.clone();
+                        }
+                        break;
+                    }
+                }
+                if let (Some(ref key), Ok(Some(saved))) =
+                    (&disk.key, self.repo.secret(&a.id, GrokSecret::Access))
+                {
+                    if saved.expose() == key {
+                        matched_id = Some(a.id.to_string());
+                        if matched_email.is_none() {
+                            matched_email = a.email.clone();
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        Ok(Some(GrokActiveInfo {
+            account_id: matched_id,
+            email: matched_email,
+            user_id: disk.user_id,
+            auth_mode: disk.auth_mode,
+        }))
     }
 
     /// 一份能直接出流量的凭证。API Key 号给 key；订阅号给（必要时续过的）access token。
@@ -898,6 +1216,136 @@ impl GrokService {
     }
 }
 
+struct DiskAuthSnapshot {
+    key: Option<String>,
+    refresh_token: Option<String>,
+    user_id: Option<String>,
+    email: Option<String>,
+    auth_mode: Option<String>,
+}
+
+fn extract_store_api_key(raw: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let key = v
+        .get(API_KEY_AUTH_SCOPE)
+        .and_then(|e| e.get("key"))
+        .and_then(|k| k.as_str())
+        .map(str::trim)?;
+    looks_like_api_key(key).then(|| key.to_string())
+}
+
+fn extract_active_disk_auth(v: &serde_json::Value) -> Option<DiskAuthSnapshot> {
+    let pick_str = |obj: &serde_json::Value, keys: &[&str]| -> Option<String> {
+        keys.iter().find_map(|k| {
+            obj.get(*k)
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+    };
+
+    let from_entry =
+        |entry: &serde_json::Value, default_mode: Option<&str>| -> Option<DiskAuthSnapshot> {
+            let key = pick_str(entry, &["key", "access_token", "accessToken"]);
+            let refresh_token = pick_str(entry, &["refresh_token", "refreshToken"]);
+            if key.is_none() && refresh_token.is_none() {
+                return None;
+            }
+            let mut user_id = pick_str(entry, &["user_id", "userId"]);
+            let mut email = pick_str(entry, &["email"]);
+            if let Some(ref k) = key {
+                if looks_like_jwt(k) {
+                    if let Some(claims) = oauth::decode_jwt_claims(k) {
+                        if user_id.is_none() {
+                            user_id = claims
+                                .get("sub")
+                                .and_then(|s| s.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                        }
+                        if email.is_none() {
+                            email = claims
+                                .get("email")
+                                .and_then(|s| s.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                        }
+                    }
+                }
+            }
+            let auth_mode = pick_str(entry, &["auth_mode", "authMode"])
+                .or_else(|| default_mode.map(str::to_string));
+            Some(DiskAuthSnapshot {
+                key,
+                refresh_token,
+                user_id,
+                email,
+                auth_mode,
+            })
+        };
+
+    if let Some(map) = v.as_object() {
+        if let Some(entry) = map.get(DEFAULT_AUTH_SCOPE).filter(|x| x.is_object()) {
+            if let Some(snap) = from_entry(entry, Some("oidc")) {
+                return Some(snap);
+            }
+        }
+        for (scope, entry) in map {
+            if !entry.is_object() || scope == API_KEY_AUTH_SCOPE {
+                continue;
+            }
+            if scope.contains("::") || entry.get("auth_mode").is_some() {
+                if let Some(snap) = from_entry(entry, Some("oidc")) {
+                    return Some(snap);
+                }
+            }
+        }
+        if let Some(entry) = map.get(API_KEY_AUTH_SCOPE).filter(|x| x.is_object()) {
+            if let Some(snap) = from_entry(entry, Some("api_key")) {
+                return Some(snap);
+            }
+        }
+    }
+
+    let flat = v
+        .get("tokens")
+        .filter(|x| x.is_object())
+        .or_else(|| v.get("token").filter(|x| x.is_object()))
+        .unwrap_or(v);
+    from_entry(flat, None)
+}
+
+fn is_grok_cli_running() -> bool {
+    #[cfg(unix)]
+    {
+        std::process::Command::new("pgrep")
+            .args(["-x", "grok"])
+            .output()
+            .is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("tasklist")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["/FI", "IMAGENAME eq grok.exe", "/FO", "CSV", "/NH"])
+            .output()
+            .is_ok_and(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .to_ascii_lowercase()
+                    .contains("\"grok.exe\"")
+            })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -938,5 +1386,99 @@ mod tests {
         );
         svc.set_proxy(Some(" ".into()));
         assert!(svc.proxy_url.read().unwrap().is_none());
+    }
+
+    #[test]
+    fn parse_official_grok_build_auth_store_json() {
+        let access = jwt(r#"{"sub":"sub-123","email":"dev@x.ai","exp":4102444800}"#);
+        let json = serde_json::json!({
+            DEFAULT_AUTH_SCOPE: {
+                "key": access,
+                "auth_mode": "oidc",
+                "create_time": "2026-12-05T09:00:00Z",
+                "user_id": "sub-123",
+                "email": "dev@x.ai",
+                "refresh_token": "rt_official_store_token_123456"
+            }
+        })
+        .to_string();
+        let parsed = parse_import_text(&json).expect("should parse AuthStore");
+        assert_eq!(parsed.access_token.as_deref(), Some(access.as_str()));
+        assert_eq!(
+            parsed.refresh_token.as_deref(),
+            Some("rt_official_store_token_123456")
+        );
+    }
+
+    #[tokio::test]
+    async fn switch_to_client_writes_auth_store_preserves_other_scopes_and_detects_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth_file = dir.path().join("auth.json");
+        std::fs::write(
+            &auth_file,
+            serde_json::json!({
+                "https://login.corp.example::corp-client": {
+                    "key": "corp-token",
+                    "auth_mode": "oidc",
+                    "user_id": "corp-u1"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let svc = GrokService::new(
+            Arc::new(Db::open_in_memory().unwrap()),
+            Arc::new(nexus_store::MemorySecrets::new()),
+        );
+        let access = jwt(r#"{"sub":"u-grok-42","email":"alice@x.ai","exp":4102444800}"#);
+        let up = svc
+            .add_tokens(
+                TokenSet {
+                    access_token: Secret::new(access.clone()),
+                    refresh_token: Some(Secret::new("rt_valid_token_987654321")),
+                    id_token: None,
+                    expires_at: jwt_expiry(&access),
+                },
+                None,
+            )
+            .unwrap();
+
+        let outcome = svc
+            .switch_to_client(&up.account.id, dir.path())
+            .await
+            .unwrap();
+        assert!(outcome.success);
+        assert_eq!(outcome.account_id, up.account.id.to_string());
+
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&auth_file).unwrap()).unwrap();
+        assert!(
+            written
+                .get("https://login.corp.example::corp-client")
+                .is_some(),
+            "existing enterprise OIDC scope must be preserved"
+        );
+        assert_eq!(
+            written[DEFAULT_AUTH_SCOPE]["key"].as_str(),
+            Some(access.as_str())
+        );
+        assert_eq!(
+            written[DEFAULT_AUTH_SCOPE]["refresh_token"].as_str(),
+            Some("rt_valid_token_987654321")
+        );
+        assert_eq!(
+            written[DEFAULT_AUTH_SCOPE]["oidc_issuer"].as_str(),
+            Some(oauth::ISSUER)
+        );
+        assert_eq!(
+            written[DEFAULT_AUTH_SCOPE]["oidc_client_id"].as_str(),
+            Some(oauth::CLIENT_ID)
+        );
+
+        let active = svc.active_client(dir.path()).unwrap().expect("active info");
+        assert_eq!(active.account_id.as_deref(), Some(up.account.id.as_str()));
+        assert_eq!(active.email.as_deref(), Some("alice@x.ai"));
+        assert_eq!(active.auth_mode.as_deref(), Some("oidc"));
     }
 }

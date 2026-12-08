@@ -17,7 +17,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { channelOfModel, defaultChannelId, isChannelId, localChannels, modelsOf, splitModelId, type LocalChannel, type LocalChannelId } from "../gateway/channels";
 import { connect as connectApi, errorText, gateway as gatewayApi, meshGetStatus, crsr as crsrApi, accounts as accountsApi, type ConnectTool } from "../ipc/api";
 import type { LocalModel, ModelVendor } from "../ipc/models";
-import type { Account, ClientRoute, ClientState, ConnectTest, CrsrStatus, DirectTakeoverStatus, GatewayStatus, MeshPeer, MeshStatus } from "../ipc/types";
+import type { Account, ClientRoute, ClientState, ConnectTest, CrsrStatus, DirectTakeoverStatus, GatewayStatus, MeshPeer, MeshStatus, WslDistroInfo } from "../ipc/types";
 import { planLabel } from "../ui/usage";
 import { ChannelSelect, routeBlockReason } from "../relay/ChannelPicker";
 import { gatewayChanged, setGatewayRunning } from "../relay/gatewayBus";
@@ -32,16 +32,23 @@ import {
   dshCredentialsYaml,
   dshPatchYaml,
   endpointOf,
+  geminiEnvText,
+  geminiSettingsJson,
   grokToml,
   KEY_PLACEHOLDER,
+  kimiToml,
   LANG_LABEL,
   opencodeJson,
   piModelsJson,
   piSettingsJson,
   PROTOCOL_INFO,
   protocolBase,
+  qwenEnvText,
+  qwenSettingsJson,
   sdkSnippet,
   shellLabel,
+  workbuddyModelsJson,
+  zedSettingsJson,
   type Endpoint,
   type Lang,
   type Protocol,
@@ -77,8 +84,13 @@ const CLIENTS: Record<ClientId, ClientMeta> = {
   cursor: { id: "cursor", label: "Cursor IDE", dialect: "Connect-RPC", file: "cursor-agent-host/dist/main.js", vendor: "cursor", glyph: "⌘" },
   claude: { id: "claude", label: "Claude Code", dialect: "Anthropic", file: ".claude/settings.json", vendor: "anthropic", glyph: "C" },
   codex: { id: "codex", label: "Codex CLI", dialect: "Responses", file: ".codex/config.toml", vendor: "openai", glyph: "≥" },
+  gemini: { id: "gemini", label: "Gemini CLI", dialect: "Gemini", file: ".gemini/settings.json", vendor: "google", glyph: "✦" },
   opencode: { id: "opencode", label: "OpenCode", dialect: "OpenAI", file: ".config/opencode/opencode.json", glyph: "○" },
+  zed: { id: "zed", label: "Zed", dialect: "Ollama", file: ".config/zed/settings.json", glyph: "Z" },
+  qwen: { id: "qwen", label: "Qwen Code", dialect: "OpenAI", file: ".qwen/settings.json", glyph: "Q" },
   grok: { id: "grok", label: "Grok CLI", dialect: "Responses", file: ".grok/config.toml", vendor: "xai", glyph: "G" },
+  workbuddy: { id: "workbuddy", label: "WorkBuddy", dialect: "OpenAI", file: ".workbuddy/models.json", vendor: "tencent", glyph: "W" },
+  kimi: { id: "kimi", label: "Kimi CLI", dialect: "Anthropic", file: ".kimi/config.toml", vendor: "moonshot", glyph: "K" },
   pi: { id: "pi", label: "Pi", dialect: "OpenAI", file: ".pi/agent/models.json", glyph: "π" },
   dsh: { id: "dsh", label: "DeepSeek Harness", dialect: "OpenAI", file: ".dsh/profiles/web/cordis.patch.yml", glyph: "D" },
 };
@@ -99,8 +111,13 @@ const PREFERRED: Record<ClientId, string[]> = {
     "gemini-3.8-flash-high",
   ],
   codex: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-5.6-sol"],
+  gemini: ["gemini-2.5-pro", "gemini-3.1-pro", "gemini-4-argon", "gemini-2.5-flash", "gemini-3.8-flash-high"],
   opencode: ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-astra", "claude-sonnet-5", "gemini-4-argon", "grok-4.7"],
+  zed: ["claude-sonnet-5", "claude-opus-5", "gpt-6.2-sol", "gemini-2.5-pro", "grok-4.7"],
+  qwen: ["qwen3-coder-plus", "qwen3-max", "claude-sonnet-5", "gpt-6.2-sol", "deepseek-v4-pro"],
   grok: ["grok-4.7", "grok-4.6", "grok-4.5", "grok-4-fast"],
+  workbuddy: ["deepseek-v4-pro", "glm-5.3", "deepseek-v4.1-flash", "claude-4.0", "gpt-6-astra", "claude-sonnet-5"],
+  kimi: ["k3d1-agent", "k3-agent", "kimi-for-coding", "kimi-k3.1-pro", "kimi-k3", "claude-sonnet-5"],
   pi: ["claude-sonnet-5", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-astra", "gemini-4-argon", "grok-4.7"],
   dsh: ["deepseek-v4-pro", "deepseek-v4-flash", "claude-sonnet-5", "gpt-6.2-sol", "gpt-6.1-sol", "gemini-4-argon"],
 };
@@ -112,7 +129,11 @@ const PREFERRED: Record<ClientId, string[]> = {
 const HOME_PLATFORM: Partial<Record<ClientId, string>> = {
   cursor: "cursor",
   codex: "chatgpt",
+  gemini: "antigravity",
+  qwen: "qoder",
   grok: "grok",
+  workbuddy: "workbuddy",
+  kimi: "kimi-work",
 };
 
 function pickDefault(client: ClientId, ids: string[], channels?: LocalChannel[]): string {
@@ -193,6 +214,7 @@ function channelById(channels: LocalChannel[], id: string | null | undefined): L
 }
 
 let cachedConnectStates: ClientState[] | null = null;
+let cachedWslDistros: WslDistroInfo[] = [];
 let cachedConnectMesh: MeshStatus | null = null;
 let cachedCursorStatus: CrsrStatus | null = null;
 let cachedDirectStatus: DirectTakeoverStatus | null = null;
@@ -202,10 +224,19 @@ let cachedConnectCustomModels: string[] = [];
 export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) => void }) {
   const relay = useRelay({ catalogs: true });
   const [meshStatus, setMeshStatus] = useState<MeshStatus | null>(() => cachedConnectMesh);
+  const [wslDistros, setWslDistros] = useState<WslDistroInfo[]>(() => cachedWslDistros);
+  /** `null` 表示本机系统环境；非空字符串表示选中的 Windows WSL 发行版名。 */
+  const [wslName, setWslName] = useState<string | null>(null);
   const [states, setStates] = useState<ClientState[] | null>(() => cachedConnectStates);
   const [stateError, setStateError] = useState<string | null>(null);
   const [pane, setPane] = useState<Pane>(route.client ?? "claude");
+  const [showUninstalled, setShowUninstalled] = useState(false);
   const [starting, setStarting] = useState(false);
+
+  const activeWsl = useMemo(
+    () => (wslName ? wslDistros.find((d) => d.name === wslName) ?? null : null),
+    [wslDistros, wslName],
+  );
 
   useEffect(() => {
     if (route.client) setPane(route.client);
@@ -230,24 +261,32 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
   const [directStatus, setDirectStatus] = useState<DirectTakeoverStatus | null>(() => cachedDirectStatus);
   const [qrOpen, setQrOpen] = useState(false);
 
-  const loadStates = useCallback(async () => {
+  const loadStates = useCallback(async (distroOverride?: string | null) => {
+    const targetDistro = distroOverride !== undefined ? distroOverride : wslName;
     try {
-      const [cStates, cStatus, dStatus] = await Promise.all([
-        connectApi.inspectAll(),
-        crsrApi.status().catch(() => null),
-        crsrApi.directStatus().catch(() => null),
+      const [cStates, cStatus, dStatus, distros] = await Promise.all([
+        connectApi.inspectAll(targetDistro),
+        targetDistro ? Promise.resolve(null) : crsrApi.status().catch(() => null),
+        targetDistro ? Promise.resolve(null) : crsrApi.directStatus().catch(() => null),
+        IS_WEB_ADMIN ? Promise.resolve([] as WslDistroInfo[]) : connectApi.wslDistros().catch(() => [] as WslDistroInfo[]),
       ]);
-      cachedConnectStates = cStates;
-      cachedCursorStatus = cStatus;
-      cachedDirectStatus = dStatus;
+      if (!targetDistro) {
+        cachedConnectStates = cStates;
+        cachedCursorStatus = cStatus;
+        cachedDirectStatus = dStatus;
+      }
+      cachedWslDistros = distros;
       setStates(cStates);
-      setCursorStatus(cStatus);
-      setDirectStatus(dStatus);
+      setWslDistros(distros);
+      if (!targetDistro) {
+        setCursorStatus(cStatus);
+        setDirectStatus(dStatus);
+      }
       setStateError(null);
     } catch (e) {
       setStateError(errorText(e));
     }
-  }, []);
+  }, [wslName]);
 
   useEffect(() => {
     void loadStates();
@@ -258,6 +297,67 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
   }, [relay, loadStates]);
 
   const byTool = useMemo(() => new Map((states ?? []).map((s) => [s.tool as ClientId, s])), [states]);
+  const availableClients = useMemo(
+    () => (IS_WEB_ADMIN || activeWsl ? CLIENT_IDS.filter((id) => id !== "cursor") : CLIENT_IDS),
+    [activeWsl],
+  );
+
+  // 切换到 WSL 环境时，桌面版 Cursor IDE 不在 Linux 里，自动切到第一款已装终端工具。
+  useEffect(() => {
+    if (activeWsl && pane === "cursor") {
+      setPane("claude");
+    }
+  }, [activeWsl, pane]);
+
+  const pickWsl = (next: string | null) => {
+    if (next === wslName) return;
+    setWslName(next);
+    setStates(null);
+    if (next && pane === "cursor") setPane("claude");
+  };
+  const isClientPresent = useCallback(
+    (id: ClientId): boolean => {
+      if (IS_WEB_ADMIN) return true;
+      if (id === "cursor") {
+        return Boolean(
+          cursorStatus?.cursorVersion ||
+            cursorStatus?.installed ||
+            directStatus?.cursorRunning ||
+            directStatus?.attachedToGateway ||
+            relay.gateway?.routes?.cursor?.model,
+        );
+      }
+      const st = byTool.get(id);
+      if (!st) return true;
+      if (st.installed === undefined) return true;
+      return Boolean(st.installed || st.exists || st.revertible || st.pointsTo !== "none" || relay.gateway?.routes?.[id]?.model);
+    },
+    [byTool, cursorStatus?.cursorVersion, cursorStatus?.installed, directStatus?.attachedToGateway, directStatus?.cursorRunning, relay.gateway?.routes],
+  );
+
+  const { primaryClients, hiddenClients } = useMemo(() => {
+    if (states == null || IS_WEB_ADMIN) {
+      return { primaryClients: availableClients, hiddenClients: [] as ClientId[] };
+    }
+    const present = availableClients.filter((id) => isClientPresent(id));
+    if (present.length === 0 || present.length === availableClients.length) {
+      return { primaryClients: availableClients, hiddenClients: [] as ClientId[] };
+    }
+    const primary = showUninstalled
+      ? availableClients
+      : availableClients.filter((id) => isClientPresent(id) || id === pane);
+    const hidden = showUninstalled ? [] : availableClients.filter((id) => !primary.includes(id));
+    return { primaryClients: primary, hiddenClients: hidden };
+  }, [availableClients, isClientPresent, pane, showUninstalled, states]);
+
+  // 未显式指定客户端时，默认落在第一款本机已装的工具上。
+  useEffect(() => {
+    if (route.client || states == null || IS_WEB_ADMIN) return;
+    if (pane !== "other" && !isClientPresent(pane)) {
+      const firstInstalled = availableClients.find((id) => isClientPresent(id));
+      if (firstInstalled) setPane(firstInstalled);
+    }
+  }, [availableClients, isClientPresent, pane, route.client, states]);
   const channels = useMemo(
     () => localChannels(relay.gateway, relay.local, peers),
     [relay.gateway, relay.local, peers],
@@ -301,9 +401,45 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
       ) : null}
       {stateError ? <Banner tone="bad" title="读不出客户端配置" hint={stateError} /> : null}
 
-      {/* 客户端选择条：一项一颗状态点，右侧带刷新按钮；← → 切换（全局给 role=tablist 装了方向键）。 */}
+      {/* Windows WSL 自动发现切换条：仅在机器上探到 WSL 发行版时显示。 */}
+      {wslDistros.length > 0 ? (
+        <div className="cenv-bar" role="group" aria-label="运行环境">
+          <span className="cenv-bar-label">环境</span>
+          <button
+            type="button"
+            className={`cenv-pill${activeWsl === null ? " is-active" : ""}`}
+            onClick={() => pickWsl(null)}
+          >
+            本机 Windows
+          </button>
+          {wslDistros.map((d) => (
+            <button
+              key={d.name}
+              type="button"
+              className={`cenv-pill${activeWsl?.name === d.name ? " is-active" : ""}`}
+              onClick={() => pickWsl(d.name)}
+              title={`WSL ${d.version} · ${d.homeLinux} · 网关地址 ${d.gatewayUrl}`}
+            >
+              <span>WSL · {d.name}</span>
+              {d.installedCount > 0 ? (
+                <span className="cenv-pill-count">{d.installedCount}</span>
+              ) : null}
+            </button>
+          ))}
+        </div>
+      ) : null}
+
+      {activeWsl && activeWsl.needsLanBind && !activeWsl.lanBindReady ? (
+        <Banner
+          tone="warn"
+          title={`WSL · ${activeWsl.name} 使用默认 NAT 网络`}
+          hint={`WSL 里的工具将通过 ${activeWsl.gatewayUrl} 访问本机网关；点「一键接入」时会自动开启 0.0.0.0 监听，无需手动改网络。`}
+        />
+      ) : null}
+
+      {/* 客户端选择条：优先摆本机已装的工具，未装的收拢可展开；右侧带刷新按钮。 */}
       <div className="cstrip" role="tablist" aria-label="客户端">
-        {(IS_WEB_ADMIN ? CLIENT_IDS.filter((id) => id !== "cursor") : CLIENT_IDS).map((id) => {
+        {primaryClients.map((id) => {
           const meta = CLIENTS[id];
           const saved = relay.gateway?.routes?.[id] ?? null;
           const look = id === "cursor" ? cursorLook(cursorStatus, directStatus, saved) : clientLook(byTool.get(id), saved);
@@ -326,6 +462,25 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
           active={pane === "other"}
           onPick={() => choose("other")}
         />
+        {hiddenClients.length > 0 ? (
+          <button
+            type="button"
+            className="ti-key is-quiet"
+            onClick={() => setShowUninstalled(true)}
+            title={`展开未在本机检测到的 ${hiddenClients.length} 款工具`}
+          >
+            <span>未装工具 ({hiddenClients.length})</span>
+          </button>
+        ) : showUninstalled ? (
+          <button
+            type="button"
+            className="ti-key is-quiet"
+            onClick={() => setShowUninstalled(false)}
+            title="只保留本机已安装的工具"
+          >
+            <span>收起未装</span>
+          </button>
+        ) : null}
         <span className="grow" />
         <button
           type="button"
@@ -366,9 +521,10 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
         <div className="skeleton" style={{ height: 320 }} />
       ) : (
         <ClientPanel
-          key={pane}
+          key={`${activeWsl?.name ?? "host"}:${pane}`}
           meta={CLIENTS[pane]}
           state={byTool.get(pane)}
+          wsl={activeWsl}
           gateway={relay.gateway}
           local={relay.local}
           channels={channels}
@@ -551,6 +707,7 @@ function initialRoute(
 function ClientPanel({
   meta,
   state,
+  wsl,
   gateway,
   local,
   channels,
@@ -561,6 +718,7 @@ function ClientPanel({
 }: {
   meta: ClientMeta;
   state: ClientState | undefined;
+  wsl: WslDistroInfo | null;
   gateway: GatewayStatus;
   local: LocalModel[] | null;
   channels: LocalChannel[];
@@ -677,14 +835,15 @@ function ClientPanel({
     setTest(null);
     try {
       // 网关关着时 connect_apply 自己会开；开了就广播一声，侧栏底座和别的页立即看到。
-      const r = await connectApi.apply(client as ConnectTool, next);
-      if (r.gatewayStarted) gatewayChanged();
+      const r = await connectApi.apply(client as ConnectTool, next, wsl?.name);
+      if (r.gatewayStarted || r.lanBindEnabled) gatewayChanged();
       setDraft(next);
+      const envTag = wsl ? `（WSL · ${wsl.name}）` : "";
       if (live) {
         toast.ok("路由已保存，下一条请求就按新的走");
       } else {
-        toast.ok(`已接入 ${meta.label}`, {
-          detail: `${r.gatewayStarted ? "网关已顺带开启；" : ""}重开 ${meta.label} 后生效，之后改路由不用再重开。`,
+        toast.ok(`已接入 ${meta.label}${envTag}`, {
+          detail: `${r.gatewayStarted ? "网关已顺带开启；" : ""}${r.lanBindEnabled ? "已自动开启 0.0.0.0 监听供 WSL 访问；" : ""}重开 ${meta.label} 后生效，之后改路由不用再重开。`,
         });
       }
       await onChanged();
@@ -696,17 +855,18 @@ function ClientPanel({
   }
 
   async function revert() {
-    const ok = await confirm(`${meta.label} 的配置恢复成接入前的样子，Nexus 新建的文件会删掉；之后它不再经过本地网关。`, {
-      title: `断开 ${meta.label} 的接入？`,
+    const envTag = wsl ? `（WSL · ${wsl.name}）` : "";
+    const ok = await confirm(`${meta.label}${envTag} 的配置恢复成接入前的样子，Nexus 新建的文件会删掉；之后它不再经过本地网关。`, {
+      title: `断开 ${meta.label}${envTag} 的接入？`,
       okLabel: T.disconnect,
       danger: true,
     });
     if (!ok) return;
     setBusy(true);
     try {
-      await connectApi.revert(client as ConnectTool);
+      await connectApi.revert(client as ConnectTool, wsl?.name);
       setTest(null);
-      toast.ok(`已断开 ${meta.label} 的接入`);
+      toast.ok(`已断开 ${meta.label}${envTag} 的接入`);
       await onChanged();
     } catch (e) {
       toast.error("断开接入失败", { detail: e });
@@ -744,7 +904,7 @@ function ClientPanel({
           : health === "other"
             ? { text: `现在指向 ${hostOf(state?.baseUrl)}；接入前会先备份原文件，断开接入时恢复` }
             : health === "none"
-              ? { text: `一键接入会写入 ${homePath(meta.file)}` }
+              ? { text: `一键接入会写入 ${wsl ? `${wsl.homeLinux}/${meta.file}` : homePath(meta.file)}` }
               : dirty
                 ? { text: "有未保存的改动，保存后下一条请求就按新的走" }
                 : { text: "换通道、换模型即时生效，不用重启客户端" };
@@ -896,7 +1056,7 @@ function ClientPanel({
 
             {state?.env.length ? <EnvWarnings env={state.env} /> : null}
 
-            <ConfigLiveBlock meta={meta} gateway={gateway} route={routeToSave()} />
+            <ConfigLiveBlock meta={meta} gateway={gateway} route={routeToSave()} wsl={wsl} />
           </div>
         </div>
       </div>
@@ -980,17 +1140,20 @@ function envRank(name: string): number {
   if (
     name === "CLAUDE_CONFIG_DIR" ||
     name === "CODEX_HOME" ||
+    name === "GEMINI_CLI_HOME" ||
+    name === "ZED_CONFIG_DIR" ||
     name === "OPENCODE_CONFIG" ||
     name === "OPENCODE_CONFIG_DIR" ||
     name === "GROK_HOME" ||
+    name === "KIMI_SHARE_DIR" ||
     name === "PI_CODING_AGENT_DIR" ||
     name === "DSH_HOME"
   ) {
     return 0;
   }
-  if (name === "CLAUDE_CODE_USE_BEDROCK" || name === "CLAUDE_CODE_USE_VERTEX") return 1;
-  if (name === "ANTHROPIC_BASE_URL") return 2;
-  if (name === "ANTHROPIC_API_KEY" || name === "ANTHROPIC_AUTH_TOKEN") return 3;
+  if (name === "CLAUDE_CODE_USE_BEDROCK" || name === "CLAUDE_CODE_USE_VERTEX" || name === "GOOGLE_GENAI_USE_VERTEXAI") return 1;
+  if (name === "ANTHROPIC_BASE_URL" || name === "GOOGLE_GEMINI_BASE_URL" || name === "OPENAI_BASE_URL") return 2;
+  if (name === "ANTHROPIC_API_KEY" || name === "ANTHROPIC_AUTH_TOKEN" || name === "GEMINI_API_KEY" || name === "OPENAI_API_KEY") return 3;
   return 4;
 }
 
@@ -999,20 +1162,28 @@ function envHeadline(name: string): string {
   switch (name) {
     case "CLAUDE_CONFIG_DIR":
     case "CODEX_HOME":
+    case "GEMINI_CLI_HOME":
+    case "ZED_CONFIG_DIR":
     case "OPENCODE_CONFIG":
     case "OPENCODE_CONFIG_DIR":
     case "GROK_HOME":
+    case "KIMI_SHARE_DIR":
     case "PI_CODING_AGENT_DIR":
     case "DSH_HOME":
       return `${name} 会让写入的配置不生效`;
     case "CLAUDE_CODE_USE_BEDROCK":
       return "CLAUDE_CODE_USE_BEDROCK 会改走 Bedrock";
     case "CLAUDE_CODE_USE_VERTEX":
-      return "CLAUDE_CODE_USE_VERTEX 会改走 Vertex";
+    case "GOOGLE_GENAI_USE_VERTEXAI":
+      return `${name} 会改走 Vertex`;
     case "ANTHROPIC_BASE_URL":
-      return "ANTHROPIC_BASE_URL 会改走另一个地址";
+    case "GOOGLE_GEMINI_BASE_URL":
+    case "OPENAI_BASE_URL":
+      return `${name} 会改走另一个地址`;
     case "ANTHROPIC_API_KEY":
     case "ANTHROPIC_AUTH_TOKEN":
+    case "GEMINI_API_KEY":
+    case "OPENAI_API_KEY":
       return `${name} 可能盖住访问口令`;
     default:
       return `${name} 可能盖住模型名`;
@@ -1168,10 +1339,29 @@ function previewFiles(meta: ClientMeta, ep: Endpoint, route: ClientRoute): Previ
       return [main((key) => claudeSettings(ep, key, route))];
     case "codex":
       return [main((key) => codexToml(clientEndpoint(ep, "codex"), key, written))];
+    case "gemini":
+      return [
+        main(() => geminiSettingsJson(written)),
+        { id: "cfg-env", file: ".gemini/.env", build: (key) => geminiEnvText(clientEndpoint(ep, "gemini"), key, written) },
+      ];
     case "opencode":
       return [main((key) => opencodeJson(clientEndpoint(ep, "opencode"), key, written))];
+    case "zed":
+      return [main(() => zedSettingsJson(clientEndpoint(ep, "zed"), written))];
+    case "qwen":
+      return [
+        main(() => qwenSettingsJson(written)),
+        { id: "cfg-env", file: ".qwen/.env", build: (key) => qwenEnvText(clientEndpoint(ep, "qwen"), key, written) },
+      ];
     case "grok":
       return [main((key) => grokToml(clientEndpoint(ep, "grok"), key, written))];
+    case "workbuddy":
+      return [
+        main((key) => workbuddyModelsJson(clientEndpoint(ep, "workbuddy"), key, written)),
+        { id: "cfg-codebuddy", file: ".codebuddy/models.json", build: (key) => workbuddyModelsJson(clientEndpoint(ep, "workbuddy"), key, written) },
+      ];
+    case "kimi":
+      return [main((key) => kimiToml(clientEndpoint(ep, "kimi"), key, written))];
     case "pi":
       return [
         main((key) => piModelsJson(clientEndpoint(ep, "pi"), key, written)),
@@ -1191,6 +1381,7 @@ function previewFiles(meta: ClientMeta, ep: Endpoint, route: ClientRoute): Previ
 function formatOf(file: string): string {
   if (file.endsWith(".toml")) return "TOML";
   if (file.endsWith(".yml") || file.endsWith(".yaml")) return "YAML";
+  if (file.endsWith(".env")) return "ENV";
   return "JSON";
 }
 
@@ -1203,9 +1394,19 @@ function KeyToggle({ visible, onToggle }: { visible: boolean; onToggle: () => vo
   );
 }
 
-function ConfigLiveBlock({ meta, gateway, route }: { meta: ClientMeta; gateway: GatewayStatus; route: ClientRoute }) {
+function ConfigLiveBlock({
+  meta,
+  gateway,
+  route,
+  wsl,
+}: {
+  meta: ClientMeta;
+  gateway: GatewayStatus;
+  route: ClientRoute;
+  wsl?: WslDistroInfo | null;
+}) {
   const { k, copied, copyWith } = useCopyWithKey();
-  const ep = gatewayEndpoint(gateway);
+  const ep = wsl ? endpointOf(wsl.gatewayUrl) : gatewayEndpoint(gateway);
   const files = previewFiles(meta, ep, route);
   const shown = k.visible && k.key ? k.key : KEY_PLACEHOLDER;
   return (
@@ -1213,7 +1414,7 @@ function ConfigLiveBlock({ meta, gateway, route }: { meta: ClientMeta; gateway: 
       {files.map((f, i) => (
         <ConfigBlock
           key={f.id}
-          title={homePath(f.file)}
+          title={wsl ? `${wsl.homeLinux}/${f.file}` : homePath(f.file)}
           format={formatOf(f.file)}
           code={f.build(shown)}
           copied={copied === f.id}

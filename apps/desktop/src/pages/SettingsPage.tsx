@@ -878,7 +878,7 @@ function AboutTab({ status, writable, isServer }: { status: AppStatus; writable:
               <Health tone="ok">服务端守护模式</Health>
             </Opt>
           ) : (
-            <Opt icon="window" title="Cursor" desc={<span className="mono">{status.cursorAppDir ?? status.cursorUserDir}</span>}>
+            <Opt icon="window" title="Grok Build 桌面（Cursor）" desc={<span className="mono">{status.cursorAppDir ?? status.cursorUserDir}</span>}>
               {status.cursorVersion ? <span className="faint mono tiny">v{status.cursorVersion}</span> : null}
               <Health tone={writable ? "ok" : "bad"}>{writable ? "可切号" : "只读"}</Health>
             </Opt>

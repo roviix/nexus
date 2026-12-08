@@ -85,7 +85,7 @@ describe("matchesPoolFilter", () => {
     expect(matchesPoolFilter(m("d@x.com"), "gateway")).toBe(false);
   });
 
-  it("finds the accounts no pool is using", () => {
+  it("finds the accounts not in the gateway roster", () => {
     expect(matchesPoolFilter(m("zzz@x.com"), "unpooled")).toBe(true);
     expect(matchesPoolFilter(m("d@x.com"), "unpooled")).toBe(true);
     expect(matchesPoolFilter(m("a@x.com"), "unpooled")).toBe(false);

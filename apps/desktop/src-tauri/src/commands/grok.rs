@@ -3,7 +3,9 @@
 use crate::commands::events;
 use crate::state::AppState;
 use nexus_core::{AppError, ErrorCode, GrokAccountId, Result};
-use nexus_grok::{GrokAccount, GrokManifestModel, LoginHandle, LoginState};
+use nexus_grok::{
+    GrokAccount, GrokActiveInfo, GrokManifestModel, GrokSwitchOutcome, LoginHandle, LoginState,
+};
 use nexus_store::activity;
 use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, State};
@@ -65,20 +67,47 @@ pub fn grok_login_cancel(state: State<'_, AppState>, session_id: String) -> Resu
     Ok(())
 }
 
+fn grok_home_dir(state: &AppState) -> PathBuf {
+    std::env::var_os("GROK_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| state.home_dir.join(".grok"))
+}
+
 #[tauri::command]
 pub async fn grok_import_cli(state: State<'_, AppState>) -> Result<GrokAccount> {
-    let home = std::env::var_os("GROK_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(|| state.home_dir.join(".grok"));
+    let home = grok_home_dir(&state);
     let up = state.grok.import_grok_cli(&home).await?;
     activity::info(
         &state.db,
         "grok",
         Some(&up.account.label()),
-        "从本机 Grok CLI 导入了账号",
+        "从本机 Grok Build CLI 导入了账号",
     );
     Ok(up.account)
+}
+
+#[tauri::command]
+pub async fn grok_switch_to_client(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<GrokSwitchOutcome> {
+    let account_id = GrokAccountId::from_raw(id);
+    let home = grok_home_dir(&state);
+    let outcome = state.grok.switch_to_client(&account_id, &home).await?;
+    activity::info(
+        &state.db,
+        "grok",
+        Some(&outcome.label),
+        "已切号至本机 Grok Build CLI",
+    );
+    Ok(outcome)
+}
+
+#[tauri::command(async)]
+pub fn grok_active_client(state: State<'_, AppState>) -> Result<Option<GrokActiveInfo>> {
+    let home = grok_home_dir(&state);
+    state.grok.active_client(&home)
 }
 
 #[tauri::command]

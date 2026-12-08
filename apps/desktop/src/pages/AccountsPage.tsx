@@ -104,7 +104,17 @@ import { ProvisionModal } from "./accounts/ProvisionModal";
 import { ChatGptAccounts } from "./accounts/ChatGptAccounts";
 import { ClaudeAccounts, GrokAccounts, KiroAccounts, QoderAccounts, ZcodeAccounts } from "./accounts/DeviceAccounts";
 import { AntigravityAccounts } from "./accounts/AntigravityAccounts";
+import { CatpawAccounts } from "./accounts/CatpawAccounts";
+import { CopilotAccounts } from "./accounts/CopilotAccounts";
+import { DoubaoAccounts } from "./accounts/DoubaoAccounts";
 import { GeminiWebAccounts } from "./accounts/GeminiWebAccounts";
+import { KimiWorkAccounts } from "./accounts/KimiWorkAccounts";
+import { MinimaxAccounts } from "./accounts/MinimaxAccounts";
+import { QuickAccounts } from "./accounts/QuickAccounts";
+import { StepcodeAccounts } from "./accounts/StepcodeAccounts";
+import { TabbitAccounts } from "./accounts/TabbitAccounts";
+import { TraeAccounts } from "./accounts/TraeAccounts";
+import { WorkbuddyAccounts } from "./accounts/WorkbuddyAccounts";
 import { accountsChanged, usePlatformCounts } from "./accounts/platformCounts";
 import { Tabs } from "../ui/Segmented";
 import { shownEmail, useEmailMask } from "../ui/privacy";
@@ -233,6 +243,26 @@ export function AccountsPage({ route, onGo }: { route: Route; onGo: (r: Route) =
         <ClaudeAccounts tabs={tabs} onGo={onGo} />
       ) : platform === "antigravity" ? (
         <AntigravityAccounts tabs={tabs} onGo={onGo} />
+      ) : platform === "doubao" ? (
+        <DoubaoAccounts tabs={tabs} onGo={onGo} />
+      ) : platform === "workbuddy" ? (
+        <WorkbuddyAccounts tabs={tabs} onGo={onGo} />
+      ) : platform === "copilot" ? (
+        <CopilotAccounts tabs={tabs} onGo={onGo} />
+      ) : platform === "trae" ? (
+        <TraeAccounts tabs={tabs} onGo={onGo} />
+      ) : platform === "tabbit" ? (
+        <TabbitAccounts tabs={tabs} onGo={onGo} />
+      ) : platform === "quick" ? (
+        <QuickAccounts tabs={tabs} onGo={onGo} />
+      ) : platform === "kimi-work" ? (
+        <KimiWorkAccounts tabs={tabs} onGo={onGo} />
+      ) : platform === "minimax-code" ? (
+        <MinimaxAccounts tabs={tabs} onGo={onGo} />
+      ) : platform === "stepcode" ? (
+        <StepcodeAccounts tabs={tabs} onGo={onGo} />
+      ) : platform === "catpaw" ? (
+        <CatpawAccounts tabs={tabs} onGo={onGo} />
       ) : platform === "gemini-web" ? (
         <GeminiWebAccounts tabs={tabs} onGo={onGo} />
       ) : platform === "provider" ? (
@@ -1187,7 +1217,7 @@ function CursorAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) => void })
                   Grok Bot 登着 <span className="mono">{shownEmail(grokMissing, masked)}</span>，账号库里还没有它
                 </>
               }
-              hint="收进来后能查用量、切号、进切号池和网关号池。"
+              hint="收进来后能查用量、桌面切号，也能放进网关号池接力。"
               action={
                 <button type="button" className="btn btn-sm" disabled={importingGrok} onClick={() => void importFromGrok()}>
                   {importingGrok ? <Spinner /> : null}
@@ -1232,7 +1262,10 @@ function CursorAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) => void })
           {visible.map((a) => {
             const refreshingAccount = refreshing.has(a.id);
             const picked = selected.has(a.id);
-            const usingCursor = Boolean(inCursor && a.email.toLowerCase() === inCursor);
+            const usingCursor = Boolean(
+              inCursor &&
+                (a.email.toLowerCase() === inCursor || a.usage?.email?.trim().toLowerCase() === inCursor),
+            );
             return (
               <AccountCard
                 key={a.id}
@@ -1294,7 +1327,11 @@ function CursorAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) => void })
       {openView ? (
         <AccountInspector
           view={openView}
-          inCursor={openView.label.toLowerCase() === inCursor}
+          inCursor={Boolean(
+            inCursor &&
+              (openView.label.toLowerCase() === inCursor ||
+                openView.managed?.usage?.email?.trim().toLowerCase() === inCursor),
+          )}
           onClose={() => setOpenId(null)}
           onChanged={reload}
           onSwitch={() => onGo(go("switcher", { email: openView.label }))}

@@ -592,6 +592,11 @@ function ChannelsMainView({
                   </span>
                 </div>
                 <div className="chn-badges">
+                  {peer.outdated ? (
+                    <span className="chn-badge is-bad" title="对方 Nexus 版本过低，请将其升级到最新版">
+                      需升级
+                    </span>
+                  ) : null}
                   {peer.pubkey ? (
                     <span className="chn-badge is-icon" aria-label="端到端加密" data-tip="端到端加密">
                       <Icon name="lock" size={11} />
@@ -620,6 +625,9 @@ function ChannelsMainView({
                   </div>
                 )}
               </div>
+              {peer.outdated ? (
+                <p className="chn-lend-err">对方设备的 Nexus 版本过低，请将其升级到最新版后再调用共享通道。</p>
+              ) : null}
               <footer className="chn-card-foot">
                 <Clients list={clients} />
                 <div className="row" style={{ gap: 6 }}>

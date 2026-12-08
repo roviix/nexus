@@ -22,6 +22,16 @@ nexus-qoder.workspace = true
 nexus-claude.workspace = true
 nexus-antigravity.workspace = true
 nexus-gemini-web.workspace = true
+nexus-doubao.workspace = true
+nexus-workbuddy.workspace = true
+nexus-copilot.workspace = true
+nexus-trae.workspace = true
+nexus-tabbit.workspace = true
+nexus-quick.workspace = true
+nexus-kimi-work.workspace = true
+nexus-minimax.workspace = true
+nexus-stepcode.workspace = true
+nexus-catpaw.workspace = true
 nexus-mesh.workspace = true
 
 bytes.workspace = true
@@ -33,8 +43,8 @@ regex.workspace = true
 # 请求账本（ledger）直接写 nexus-store 的库：按天聚合要在 SQL 里做，时区换算要 time。
 rusqlite.workspace = true
 time.workspace = true
-# net：本地 127.0.0.1 监听。
-tokio = { workspace = true, features = ["net"] }
+# net + io-util：本地 127.0.0.1 监听与出站双向 WebSocket 字节流。
+tokio = { workspace = true, features = ["net", "io-util"] }
 tracing.workspace = true
 # v5：x-session-id / x-cursor-config-version 是按账号算的 UUID v5（SHA-1，DNS 命名空间）。
 uuid = { workspace = true, features = ["v5"] }

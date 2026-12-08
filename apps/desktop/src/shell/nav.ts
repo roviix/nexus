@@ -30,10 +30,30 @@ export type Section =
  * 其余几家的号只喂本机网关。供应商（`provider`）是用户自己的 API Key——它同样是一条通道，
  * 「号」是一家家供应商，所以和它们并列一页签。
  */
-export type AccountPlatform = "cursor" | "chatgpt" | "grok" | "kiro" | "zcode" | "qoder" | "claude" | "antigravity" | "gemini-web" | "provider";
+export type AccountPlatform =
+  | "cursor"
+  | "chatgpt"
+  | "grok"
+  | "kiro"
+  | "zcode"
+  | "qoder"
+  | "claude"
+  | "antigravity"
+  | "doubao"
+  | "workbuddy"
+  | "copilot"
+  | "trae"
+  | "tabbit"
+  | "quick"
+  | "kimi-work"
+  | "minimax-code"
+  | "stepcode"
+  | "catpaw"
+  | "gemini-web"
+  | "provider";
 
 /** 能一键写配置的客户端。接入页按它选中哪一个。 */
-export type ClientId = "cursor" | "claude" | "codex" | "opencode" | "grok" | "pi" | "dsh";
+export type ClientId = "cursor" | "claude" | "codex" | "gemini" | "opencode" | "zed" | "qwen" | "grok" | "workbuddy" | "kimi" | "pi" | "dsh";
 
 /**
  * 游乐场的三个子项。对话与图片是两种会话（走的接口不同：chat completions / images），
@@ -106,7 +126,7 @@ export const SECTIONS: SectionMeta[] = [
   { id: "connect", label: "接入", icon: "plug" },
   { id: "models", label: "模型", icon: "layers" },
   { id: "playground", label: "体验", icon: "flask" },
-  { id: "switcher", label: "Cursor 专属", icon: "switcher" },
+  { id: "switcher", label: "桌面切号", icon: "switcher" },
   { id: "settings", label: "设置", icon: "settings" },
 ];
 
@@ -150,18 +170,41 @@ export interface AccountPlatformMeta {
 
 /** 账号页顶部的平台页签。供应商排最后：它是用户自己的 API Key，不是某个平台的订阅号。 */
 export const ACCOUNT_PLATFORMS: AccountPlatformMeta[] = [
-  { id: "cursor", label: "Cursor" },
+  { id: "cursor", label: "Grok Build 桌面（Cursor）" },
   { id: "chatgpt", label: "ChatGPT" },
-  { id: "grok", label: "Grok Build" },
+  { id: "grok", label: "Grok Build CLI" },
   { id: "kiro", label: "Kiro" },
   { id: "zcode", label: "ZCode" },
   { id: "qoder", label: "Qoder" },
   { id: "claude", label: "Claude" },
   { id: "antigravity", label: "Antigravity" },
+  { id: "doubao", label: "豆包工作" },
+  { id: "workbuddy", label: "WorkBuddy" },
+  { id: "copilot", label: "GitHub Copilot" },
+  { id: "trae", label: "Trae" },
+  { id: "tabbit", label: "Tabbit 浏览器" },
+  { id: "quick", label: "Amazon Quick" },
+  { id: "kimi-work", label: "Kimi Work" },
+  { id: "minimax-code", label: "MiniMax Code" },
+  { id: "stepcode", label: "阶跃 StepCode" },
+  { id: "catpaw", label: "美团妙手" },
   { id: "provider", label: "供应商" },
 ];
 
-export const CLIENT_IDS: ClientId[] = ["cursor", "claude", "codex", "opencode", "grok", "pi", "dsh"];
+export const CLIENT_IDS: ClientId[] = [
+  "cursor",
+  "claude",
+  "codex",
+  "gemini",
+  "opencode",
+  "zed",
+  "qwen",
+  "grok",
+  "workbuddy",
+  "kimi",
+  "pi",
+  "dsh",
+];
 
 export interface SettingsTabMeta {
   id: SettingsTab;

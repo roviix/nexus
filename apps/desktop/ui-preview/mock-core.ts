@@ -941,6 +941,10 @@ const MOCK_PLATFORMS: Record<string, { vendor: string; prefixes: string[]; chat:
   qoder: { vendor: "qoder", prefixes: ["qoder/"], chat: ["Qwen3.8-Max", "Auto"] },
   claude: { vendor: "anthropic", prefixes: ["claude/"], chat: ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"] },
   antigravity: { vendor: "google", prefixes: ["antigravity/", "agy/", "google/"], chat: ["gemini-3.1-pro", "claude-sonnet-4-6"], image: ["gemini-3.1-flash-image"] },
+  "kimi-work": { vendor: "moonshot", prefixes: ["kimi-work/", "kimi/"], chat: ["k3d1-agent", "k3d1-agent-fast", "k3-agent"] },
+  "minimax-code": { vendor: "minimax", prefixes: ["minimax-code/", "minimax/"], chat: ["MiniMax-M3", "MiniMax-M3.1-Flash"] },
+  stepcode: { vendor: "stepfun", prefixes: ["stepcode/", "stepfun/"], chat: ["step-5", "step-3.7-flash"] },
+  catpaw: { vendor: "meituan", prefixes: ["catpaw/"], chat: ["longcat-2.0", "glm-5.3-flashx", "deepseek-v4-pro"] },
   provider: { vendor: "provider", prefixes: ["provider/"], chat: [] },
 };
 
@@ -1144,6 +1148,11 @@ const CLIENTS: Record<string, ClientState> = EMPTY
       grok: none("grok", "/Users/me/.grok/config.toml"),
       pi: none("pi", "/Users/me/.pi/agent/models.json"),
       dsh: none("dsh", "/Users/me/.dsh/profiles/web/cordis.patch.yml"),
+      gemini: none("gemini", "/Users/me/.gemini/settings.json"),
+      zed: none("zed", "/Users/me/.config/zed/settings.json"),
+      qwen: none("qwen", "/Users/me/.qwen/settings.json"),
+      workbuddy: none("workbuddy", "/Users/me/.workbuddy/models.json"),
+      kimi: none("kimi", "/Users/me/.kimi/config.toml"),
     }
   : {
       claude: {
@@ -1165,6 +1174,11 @@ const CLIENTS: Record<string, ClientState> = EMPTY
       grok: none("grok", "/Users/me/.grok/config.toml"),
       pi: none("pi", "/Users/me/.pi/agent/models.json"),
       dsh: none("dsh", "/Users/me/.dsh/profiles/web/cordis.patch.yml"),
+      gemini: none("gemini", "/Users/me/.gemini/settings.json"),
+      zed: none("zed", "/Users/me/.config/zed/settings.json"),
+      qwen: none("qwen", "/Users/me/.qwen/settings.json"),
+      workbuddy: none("workbuddy", "/Users/me/.workbuddy/models.json"),
+      kimi: none("kimi", "/Users/me/.kimi/config.toml"),
     };
 
 /** 权限：macOS 上两项系统弹窗类还没申请过；两项探针类已通过。`&denied=1` 看被拒的样子。 */
@@ -1929,7 +1943,7 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
       GATEWAY.settings.autostart = true;
       GATEWAY.routes[a.tool] = a.route;
       const baseUrl = `http://127.0.0.1:8787/client/${a.tool}`;
-      Object.assign(c, { exists: true, baseUrl: a.tool === "claude" ? baseUrl : `${baseUrl}/v1`, model: a.route.model, revertible: true, appliedAt: new Date().toISOString(), pointsTo: "local", scoped: true, keyOk: true, portOk: true });
+      Object.assign(c, { exists: true, baseUrl: a.tool === "claude" || a.tool === "kimi" ? baseUrl : `${baseUrl}/v1`, model: a.route.model, revertible: true, appliedAt: new Date().toISOString(), pointsTo: "local", scoped: true, keyOk: true, portOk: true });
       const files = [{ path: c.path, created, backup }];
       if (a.tool === "codex") files.push({ path: "/Users/me/.codex/auth.json", created: true, backup: null });
       return delay({ files, gatewayStarted, autostartEnabled, onboarded: a.tool === "claude" && created, baseUrl } as T, 600);
@@ -2009,6 +2023,15 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
 
     case "qoder_list":
       return delay(QODER_ACCOUNTS.map((a) => ({ ...a })) as T, 160);
+    case "qoder_probe_local":
+      return delay({ present: false, path: "~/Library/Application Support/QoderCN/SharedClientCache" } as T, 80);
+    case "qoder_login_start":
+      return delay({ loginId: "preview-qoder", authorizeUrl: "https://qoder.cn/device/selectAccounts", callbackListening: true } as T, 200);
+    case "qoder_login_cancel":
+      return v(undefined);
+    case "qoder_import_local":
+    case "qoder_import_text":
+      return delay({ accounts: [], created: 0, updated: 0, skipped: [] } as T, 200);
     case "qoder_set_enabled": {
       const a = QODER_ACCOUNTS.find((x) => x.id === args?.id);
       if (a) a.enabled = Boolean(args?.enabled);
@@ -2058,8 +2081,51 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
       return delay(KIRO_ACCOUNTS.map((a) => ({ ...a })) as T, 120);
     case "zcode_list":
       return delay(ZCODE_ACCOUNTS.map((a) => ({ ...a })) as T, 120);
+    case "zcode_probe_client":
+      return delay({ present: false, path: "~/.zcode/v2/credentials.json" } as T, 80);
+    case "zcode_login_start":
+      return delay({ loginId: "preview-zcode", authorizeUrl: "https://zcode.z.ai/auth", callbackListening: true } as T, 200);
+    case "zcode_login_cancel":
+      return v(undefined);
+    case "zcode_import_client":
+    case "zcode_import_text":
+      return delay({ accounts: [], created: 0, updated: 0, skipped: [] } as T, 200);
+    case "zcode_refresh_quota": {
+      const a = ZCODE_ACCOUNTS.find((x) => x.id === args?.id);
+      return delay({ ...a } as T, 400);
+    }
+    case "zcode_claim_gifts":
+      return delay({ claimed: 0, already: 0, message: "当前没有可领取的赠送额度" } as T, 400);
     case "antigravity_list":
       return delay(AGY_ACCOUNTS.map((a) => ({ ...a })) as T, 120);
+    case "gemini_web_list":
+    case "doubao_list":
+    case "workbuddy_list":
+    case "copilot_list":
+    case "trae_list":
+    case "tabbit_list":
+    case "quick_list":
+    case "kimi_work_list":
+    case "minimax_list":
+    case "stepcode_list":
+    case "catpaw_list":
+      return delay([] as unknown as T, 100);
+    case "kimi_work_probe_local":
+    case "stepcode_probe_local":
+    case "catpaw_probe_local":
+      return v({ present: false, path: "" });
+    case "kimi_work_import_local":
+    case "stepcode_import_local":
+    case "catpaw_import_local":
+      return delay({ accounts: [], created: 0, updated: 0 } as unknown as T, 150);
+    case "workbuddy_import_local":
+      return delay({ accounts: [], imported: 0, skipped: [] } as unknown as T, 150);
+    case "copilot_import_local":
+    case "doubao_import_local":
+    case "trae_import_local":
+    case "tabbit_import_local":
+    case "quick_import_local":
+      return delay({ scannedPaths: [], imported: [] } as unknown as T, 150);
 
     case "perms_check":
       return v({ ...PERMS, preflightDone: PREFLIGHT_DONE });

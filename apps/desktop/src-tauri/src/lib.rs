@@ -5,6 +5,7 @@
 
 mod commands;
 mod state;
+mod tray;
 
 use nexus_store::activity;
 use state::AppState;
@@ -231,10 +232,20 @@ pub fn run() {
             let db = state.db.clone();
             let mesh = state.mesh.clone();
             app.manage(state);
+            if let Err(err) = tray::install(app) {
+                tracing::warn!(%err, "初始化系统菜单栏图标失败");
+            }
             if autostart {
+                let tray_app = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    if let Err(err) = gateway.start().await {
-                        tracing::error!(%err, "网关自动启动失败");
+                    match gateway.start().await {
+                        Ok(st) => {
+                            tray::refresh(&tray_app);
+                            let _ = tray_app.emit(commands::events::GATEWAY_CHANGED, st);
+                        }
+                        Err(err) => {
+                            tracing::error!(%err, "网关自动启动失败");
+                        }
                     }
                 });
             }
@@ -265,6 +276,12 @@ pub fn run() {
                             let state: State<'_, AppState> = handle.state();
                             match state.kiro.complete_social_login("", &raw_url).await {
                                 Ok(up) => {
+                                    if up.created {
+                                        let _ = state.gateway.ensure_accounts_in_default_channel(
+                                            "kiro",
+                                            &[up.account.id.as_str().to_string()],
+                                        );
+                                    }
                                     activity::info(
                                         &state.db,
                                         "kiro",
@@ -427,6 +444,7 @@ pub fn run() {
             commands::gateway::gateway_channel_update,
             commands::gateway::gateway_channel_delete,
             commands::gateway::gateway_account_channels,
+            commands::gateway::gateway_ensure_default_channel,
             commands::gateway::gateway_platform_set_current,
             commands::gateway::gateway_platform_reset_lane,
             commands::gateway::gateway_media_jobs,
@@ -472,6 +490,8 @@ pub fn run() {
             commands::grok::grok_set_media_override,
             commands::grok::grok_models,
             commands::grok::grok_refresh_models,
+            commands::grok::grok_switch_to_client,
+            commands::grok::grok_active_client,
             commands::kiro::kiro_list,
             commands::kiro::kiro_login_start,
             commands::kiro::kiro_login_cancel,
@@ -487,6 +507,10 @@ pub fn run() {
             commands::kiro::kiro_switch_to_client,
             commands::kiro::kiro_active_client,
             commands::zcode::zcode_list,
+            commands::zcode::zcode_login_start,
+            commands::zcode::zcode_login_cancel,
+            commands::zcode::zcode_refresh_quota,
+            commands::zcode::zcode_claim_gifts,
             commands::zcode::zcode_probe_client,
             commands::zcode::zcode_import_client,
             commands::zcode::zcode_import_text,
@@ -494,6 +518,10 @@ pub fn run() {
             commands::zcode::zcode_set_enabled,
             commands::zcode::zcode_set_note,
             commands::qoder::qoder_list,
+            commands::qoder::qoder_login_start,
+            commands::qoder::qoder_login_cancel,
+            commands::qoder::qoder_probe_local,
+            commands::qoder::qoder_import_local,
             commands::qoder::qoder_import_text,
             commands::qoder::qoder_remove,
             commands::qoder::qoder_set_enabled,
@@ -526,7 +554,99 @@ pub fn run() {
             commands::gemini_web::gemini_web_remove,
             commands::gemini_web::gemini_web_set_enabled,
             commands::gemini_web::gemini_web_set_note,
+            commands::doubao::doubao_list,
+            commands::doubao::doubao_import,
+            commands::doubao::doubao_import_local,
+            commands::doubao::doubao_qr_start,
+            commands::doubao::doubao_qr_poll,
+            commands::doubao::doubao_refresh_quota,
+            commands::doubao::doubao_checkin,
+            commands::doubao::doubao_remove,
+            commands::doubao::doubao_set_enabled,
+            commands::doubao::doubao_set_note,
+            commands::workbuddy::workbuddy_list,
+            commands::workbuddy::workbuddy_import_json,
+            commands::workbuddy::workbuddy_import_local,
+            commands::workbuddy::workbuddy_login_start,
+            commands::workbuddy::workbuddy_login_poll,
+            commands::workbuddy::workbuddy_refresh_quota,
+            commands::workbuddy::workbuddy_remove,
+            commands::workbuddy::workbuddy_set_enabled,
+            commands::workbuddy::workbuddy_set_note,
+            commands::copilot::copilot_list,
+            commands::copilot::copilot_device_start,
+            commands::copilot::copilot_device_poll,
+            commands::copilot::copilot_import_local,
+            commands::copilot::copilot_import,
+            commands::copilot::copilot_refresh_quota,
+            commands::copilot::copilot_remove,
+            commands::copilot::copilot_set_enabled,
+            commands::copilot::copilot_set_note,
+            commands::trae::trae_list,
+            commands::trae::trae_login_start,
+            commands::trae::trae_login_poll,
+            commands::trae::trae_import_local,
+            commands::trae::trae_import,
+            commands::trae::trae_refresh_quota,
+            commands::trae::trae_checkin,
+            commands::trae::trae_remove,
+            commands::trae::trae_set_enabled,
+            commands::trae::trae_set_note,
+            commands::tabbit::tabbit_list,
+            commands::tabbit::tabbit_import_local,
+            commands::tabbit::tabbit_import,
+            commands::tabbit::tabbit_refresh_quota,
+            commands::tabbit::tabbit_checkin,
+            commands::tabbit::tabbit_remove,
+            commands::tabbit::tabbit_set_enabled,
+            commands::tabbit::tabbit_set_note,
+            commands::quick::quick_list,
+            commands::quick::quick_login_start,
+            commands::quick::quick_login_poll,
+            commands::quick::quick_import_local,
+            commands::quick::quick_import,
+            commands::quick::quick_refresh_quota,
+            commands::quick::quick_remove,
+            commands::quick::quick_set_enabled,
+            commands::quick::quick_set_note,
+            commands::kimi_work::kimi_work_list,
+            commands::kimi_work::kimi_work_probe_local,
+            commands::kimi_work::kimi_work_import_local,
+            commands::kimi_work::kimi_work_import_text,
+            commands::kimi_work::kimi_work_refresh_quota,
+            commands::kimi_work::kimi_work_remove,
+            commands::kimi_work::kimi_work_set_enabled,
+            commands::kimi_work::kimi_work_set_note,
+            commands::minimax::minimax_list,
+            commands::minimax::minimax_device_start,
+            commands::minimax::minimax_device_poll,
+            commands::minimax::minimax_import_text,
+            commands::minimax::minimax_refresh_quota,
+            commands::minimax::minimax_remove,
+            commands::minimax::minimax_set_enabled,
+            commands::minimax::minimax_set_note,
+            commands::stepcode::stepcode_list,
+            commands::stepcode::stepcode_probe_local,
+            commands::stepcode::stepcode_login_start,
+            commands::stepcode::stepcode_login_poll,
+            commands::stepcode::stepcode_import_local,
+            commands::stepcode::stepcode_import_text,
+            commands::stepcode::stepcode_refresh_quota,
+            commands::stepcode::stepcode_remove,
+            commands::stepcode::stepcode_set_enabled,
+            commands::stepcode::stepcode_set_note,
+            commands::catpaw::catpaw_list,
+            commands::catpaw::catpaw_probe_local,
+            commands::catpaw::catpaw_login_start,
+            commands::catpaw::catpaw_login_poll,
+            commands::catpaw::catpaw_import_local,
+            commands::catpaw::catpaw_import_text,
+            commands::catpaw::catpaw_refresh_quota,
+            commands::catpaw::catpaw_remove,
+            commands::catpaw::catpaw_set_enabled,
+            commands::catpaw::catpaw_set_note,
             // 一键接入（改客户端配置文件）
+            commands::connect::connect_wsl_distros,
             commands::connect::connect_inspect,
             commands::connect::connect_inspect_all,
             commands::connect::connect_apply,
@@ -612,16 +732,40 @@ pub fn run() {
                 responder.respond(response);
             });
         })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    let quitting = window
+                        .app_handle()
+                        .try_state::<tray::TrayState>()
+                        .is_some_and(|t| t.is_quitting());
+                    if !quitting {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+            }
+        })
         .build(tauri::generate_context!())
         .expect("启动 Nexus 失败")
         .run(|app, event| {
-            // 隧道是我们唯一会留在系统里的子进程；应用退出时显式收掉，别让一条 ssh 挂在那儿
-            // 占着远程端口。`kill_on_drop` 是兜底，不是主路径。
-            if let tauri::RunEvent::ExitRequested { .. } = event {
-                if let Some(state) = app.try_state::<AppState>() {
-                    let hub = state.sand_remote.clone();
-                    tauri::async_runtime::block_on(hub.shutdown());
+            match event {
+                // 隧道是我们唯一会留在系统里的子进程；应用退出时显式收掉，别让一条 ssh 挂在那儿
+                // 占着远程端口。`kill_on_drop` 是兜底，不是主路径。
+                tauri::RunEvent::ExitRequested { .. } => {
+                    if let Some(state) = app.try_state::<AppState>() {
+                        let hub = state.sand_remote.clone();
+                        tauri::async_runtime::block_on(hub.shutdown());
+                    }
                 }
+                #[cfg(target_os = "macos")]
+                tauri::RunEvent::Reopen {
+                    has_visible_windows: false,
+                    ..
+                } => {
+                    tray::show_main_window(app, None);
+                }
+                _ => {}
             }
         });
 }

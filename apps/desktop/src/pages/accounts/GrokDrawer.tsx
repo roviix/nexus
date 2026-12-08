@@ -19,6 +19,7 @@ import { toast } from "../../ui/toast";
 import { resetInShort, shortDateTime, untilText } from "../../ui/usage";
 import { DrawerSection } from "./ChatGptProviderParts";
 import {
+  ClientSwitchKey,
   DeviceDrawer,
   deviceHealth,
   DrawerMeters,
@@ -32,9 +33,15 @@ import {
 import { deviceCanServe, deviceIsApiKey, pct100, stampText, windowLabel } from "./DeviceListParts";
 
 export function GrokDrawer({
+  clientActive,
+  onSwitchedClient,
   onMediaChanged,
   ...base
 }: DeviceDrawerBase & {
+  /** 本机 Grok Build CLI（`~/.grok/auth.json`）此刻登着的就是这个号。 */
+  clientActive: boolean;
+  /** 切完本机 CLI 凭证后重读列表与当前登录态。 */
+  onSwitchedClient: () => Promise<void>;
   /** 改完生图 / 生视频资格之后：页面重读列表，开关跟着变。 */
   onMediaChanged: () => Promise<void>;
 }) {
@@ -66,7 +73,7 @@ export function GrokDrawer({
     <DeviceDrawer
       {...base}
       platform="grok"
-      platformLabel="Grok Build"
+      platformLabel="Grok Build CLI"
       title={title}
       logo={<VendorLogo vendor="xai" size={18} />}
       plan={plan}
@@ -77,6 +84,20 @@ export function GrokDrawer({
       problem={isApiKey ? "这把 Key 用不了了" : undefined}
       canRefresh={!isApiKey}
       reauth={isApiKey ? null : { label: deviceCanServe(a) ? "重新授权" : "授权" }}
+      actions={(ctx) =>
+        ctx.usable || clientActive ? (
+          <ClientSwitchKey
+            client="Grok Build CLI"
+            active={clientActive}
+            shown={ctx.shown}
+            onSwitch={async () => {
+              const out = await grok.switchToClient(a.id);
+              return out?.cliRunning ? "检测到终端里的 grok 正在运行：新开会话或重进 grok 后生效。" : null;
+            }}
+            onSwitched={onSwitchedClient}
+          />
+        ) : null
+      }
       overview={(ctx) =>
         isApiKey ? (
           <>
@@ -126,8 +147,12 @@ export function GrokDrawer({
       // 删的只是 Nexus 里这一份：xAI 那边的 Key 不会被吊销，免得以为删了就安全了。
       deleteWarning={
         isApiKey
-          ? "会把这把 API Key 从 Nexus 删除，不可恢复；xAI 那边的 Key 仍然有效，要作废去 console.x.ai。"
-          : "会连同它的凭证一起从 Nexus 删除，不可恢复。"
+          ? clientActive
+            ? "会把这把 API Key 从 Nexus 删除，不可恢复；xAI 那边的 Key 与本机 CLI 当前配置不受影响。"
+            : "会把这把 API Key 从 Nexus 删除，不可恢复；xAI 那边的 Key 仍然有效，要作废去 console.x.ai。"
+          : clientActive
+            ? "会连同它的凭证一起从 Nexus 删除，不可恢复；本机 Grok Build CLI 的登录不受影响。"
+            : "会连同它的凭证一起从 Nexus 删除，不可恢复。"
       }
     />
   );

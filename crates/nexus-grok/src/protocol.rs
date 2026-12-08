@@ -20,7 +20,7 @@ use std::time::Duration;
 
 pub const CLI_CHAT_PROXY: &str = "https://cli-chat-proxy.grok.com/v1";
 pub const XAI_API: &str = "https://api.x.ai/v1";
-pub const CLIENT_VERSION: &str = "2.0.5";
+pub const CLIENT_VERSION: &str = "2.0.9";
 pub const TOKEN_AUTH: &str = "xai-grok-cli";
 pub const CLIENT_IDENTIFIER: &str = "grok-shell";
 

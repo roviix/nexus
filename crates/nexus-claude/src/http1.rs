@@ -65,6 +65,11 @@ impl Response {
         header(&self.headers, &name.to_ascii_lowercase())
     }
 
+    /// 返回全部已解析响应头（名字已按 HTTP/1.1 规范归一化为小写）。
+    pub fn headers(&self) -> &[(String, String)] {
+        &self.headers
+    }
+
     pub async fn chunk(&mut self) -> Result<Option<Vec<u8>>, TransportError> {
         self.body.chunk().await
     }
@@ -839,5 +844,130 @@ mod tests {
         }
         assert!(decoder.done);
         assert_eq!(out, plain);
+    }
+
+    #[tokio::test]
+    async fn tls_exchange_exposes_all_parsed_response_headers() {
+        use boring2::asn1::Asn1Time;
+        use boring2::bn::BigNum;
+        use boring2::hash::MessageDigest;
+        use boring2::pkey::PKey;
+        use boring2::rsa::Rsa;
+        use boring2::ssl::{SslAcceptor, SslConnector, SslMethod, SslVerifyMode};
+        use boring2::x509::{X509Builder, X509NameBuilder};
+
+        let rsa = Rsa::generate(2048).unwrap();
+        let pkey = PKey::from_rsa(rsa).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "localhost").unwrap();
+        let name = name.build();
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        let serial = BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap();
+        builder.set_serial_number(&serial).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&pkey).unwrap();
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        builder.sign(&pkey, MessageDigest::sha256()).unwrap();
+        let cert = builder.build();
+
+        let mut acceptor_builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        acceptor_builder.set_private_key(&pkey).unwrap();
+        acceptor_builder.set_certificate(&cert).unwrap();
+        let acceptor = acceptor_builder.build();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = tokio_boring2::accept(&acceptor, tcp).await.unwrap();
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 512];
+            while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tls.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&tmp[..n]);
+            }
+            let body =
+                r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#;
+            let raw_resp = format!(
+                "HTTP/1.1 429 Too Many Requests\r\n\
+                 Content-Type: application/json\r\n\
+                 Retry-After: 30\r\n\
+                 Anthropic-Ratelimit-Unified-Status: rejected\r\n\
+                 Anthropic-Ratelimit-Unified-5h-Utilization: 1.0\r\n\
+                 Anthropic-Ratelimit-Unified-5h-Reset: 1893456000\r\n\
+                 Set-Cookie: session=secret\r\n\
+                 X-Request-Id: req_tls_1\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            tls.write_all(raw_resp.as_bytes()).await.unwrap();
+            tls.shutdown().await.unwrap();
+        });
+
+        let mut conn_builder = SslConnector::builder(SslMethod::tls()).unwrap();
+        conn_builder.set_verify(SslVerifyMode::NONE);
+        let connector = conn_builder.build();
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let conf = connector.configure().unwrap();
+        let tls = tokio_boring2::connect(conf, "localhost", tcp)
+            .await
+            .unwrap();
+
+        let resp = exchange(
+            tls,
+            ExchangeRequest {
+                profile: Profile::Inference,
+                method: "POST",
+                host: "localhost",
+                port: addr.port(),
+                path: "/v1/messages",
+                headers: &[("content-type".into(), "application/json".into())],
+                body: Some(b"{}"),
+                deadline: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resp.status(), 429);
+        assert_eq!(
+            resp.headers(),
+            &[
+                ("content-type".to_string(), "application/json".to_string()),
+                ("retry-after".to_string(), "30".to_string()),
+                (
+                    "anthropic-ratelimit-unified-status".to_string(),
+                    "rejected".to_string()
+                ),
+                (
+                    "anthropic-ratelimit-unified-5h-utilization".to_string(),
+                    "1.0".to_string()
+                ),
+                (
+                    "anthropic-ratelimit-unified-5h-reset".to_string(),
+                    "1893456000".to_string()
+                ),
+                ("set-cookie".to_string(), "session=secret".to_string()),
+                ("x-request-id".to_string(), "req_tls_1".to_string()),
+                ("content-length".to_string(), "74".to_string()),
+                ("connection".to_string(), "close".to_string()),
+            ]
+        );
+        let text = resp.text().await.unwrap();
+        assert!(text.contains("rate_limit_error"));
+        server.await.unwrap();
     }
 }

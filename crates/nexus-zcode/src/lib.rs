@@ -20,10 +20,13 @@ pub mod repo;
 pub mod service;
 
 pub use import::ImportedAccount;
-pub use model::{ZcodeAccount, ZcodePlan, ZcodeProvider, ZcodeStatus};
+pub use model::{
+    ZcodeAccount, ZcodeGiftBalance, ZcodePlan, ZcodeProvider, ZcodeStatus, ZcodeUsage,
+    ZcodeUsageWindow,
+};
 pub use protocol::{
     catalog, chat_url, default_max_tokens, is_zcode_model, upstream_model, ModelSpec, MODELS,
     ROUTE_PREFIXES,
 };
 pub use repo::{Upserted, ZcodeAccounts};
-pub use service::{ImportReport, ZcodeService};
+pub use service::{ClaimReport, ImportReport, LoginStart, LoginState, ZcodeService};

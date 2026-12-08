@@ -102,6 +102,15 @@ const MODELS: &[ModelSpec] = &[
     spec("GLM-5.2", "gm51model", QoderBackend::Cn, true, false),
     spec("Kimi-K2.7-Code", "kmodel", QoderBackend::Cn, true, false),
     spec("MiniMax-M2.7", "mmodel", QoderBackend::Cn, false, false),
+    spec("Standard", "flash", QoderBackend::Qwenwork, false, false),
+    spec("Pro", "pro", QoderBackend::Qwenwork, true, false),
+    spec(
+        "Qwen3.8-Max",
+        "qwen3.8-max-preview",
+        QoderBackend::Qwenwork,
+        true,
+        false,
+    ),
 ];
 
 const fn spec(
@@ -129,17 +138,51 @@ pub struct ResolvedModel {
     pub effort: Option<String>,
 }
 
+pub fn web_base(backend: QoderBackend) -> &'static str {
+    match backend {
+        QoderBackend::Global => "https://qoder.com",
+        QoderBackend::Cn => "https://qoder.cn",
+        QoderBackend::Team => "https://qoder.com.cn",
+        QoderBackend::Qwenwork => "https://gateway.qwenwork.cn",
+    }
+}
+
 pub fn openapi_base(backend: QoderBackend) -> &'static str {
     match backend {
         QoderBackend::Global => "https://openapi.qoder.sh",
-        QoderBackend::Cn => "https://openapi.qoder.com.cn",
+        QoderBackend::Cn | QoderBackend::Team => "https://openapi.qoder.com.cn",
+        QoderBackend::Qwenwork => "https://gateway.qwenwork.cn",
     }
 }
 
 pub fn gateway_base(backend: QoderBackend) -> &'static str {
     match backend {
         QoderBackend::Global => "https://api3.qoder.sh/",
-        QoderBackend::Cn => "https://gateway.qoder.com.cn/",
+        QoderBackend::Cn | QoderBackend::Team => "https://gateway.qoder.com.cn/",
+        QoderBackend::Qwenwork => "https://gateway.qwenwork.cn/",
+    }
+}
+
+pub fn client_id(backend: QoderBackend) -> &'static str {
+    match backend {
+        QoderBackend::Global => "732aef47-9cf2-46a2-95fe-4cebb5d0d1fa",
+        QoderBackend::Cn | QoderBackend::Team | QoderBackend::Qwenwork => {
+            "e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb"
+        }
+    }
+}
+
+pub fn redirect_uri(backend: QoderBackend) -> Option<&'static str> {
+    match backend {
+        QoderBackend::Qwenwork => Some("qwenwork-cn://"),
+        _ => None,
+    }
+}
+
+pub fn gateway_cosy_version(backend: QoderBackend) -> &'static str {
+    match backend {
+        QoderBackend::Qwenwork => "1.1.59",
+        _ => GATEWAY_COSY_VERSION,
     }
 }
 
@@ -147,8 +190,30 @@ pub fn exchange_url(backend: QoderBackend) -> String {
     format!("{}/api/v1/jobToken/exchange", openapi_base(backend))
 }
 
+pub fn me_job_token_url(backend: QoderBackend) -> String {
+    format!("{}/api/v1/me/jobToken", openapi_base(backend))
+}
+
+pub fn job_token_refresh_url(backend: QoderBackend) -> String {
+    format!("{}/api/v1/jobToken/refresh", openapi_base(backend))
+}
+
+pub fn device_token_poll_url(backend: QoderBackend) -> String {
+    format!("{}/api/v1/deviceToken/poll", openapi_base(backend))
+}
+
+pub fn device_token_refresh_url(backend: QoderBackend) -> String {
+    format!("{}/api/v1/deviceToken/refresh", openapi_base(backend))
+}
+
 pub fn user_info_url(backend: QoderBackend) -> String {
-    format!("{}/api/v1/userinfo", openapi_base(backend))
+    match backend {
+        QoderBackend::Qwenwork => format!(
+            "{}/api/v1/adapter/user/account-context?include=user,plan,quota",
+            openapi_base(backend)
+        ),
+        _ => format!("{}/api/v1/userinfo", openapi_base(backend)),
+    }
 }
 
 /// 账号 Credits 额度。官方 CLI 的 `getUsageInfo` 读的就是这一路。
@@ -210,9 +275,20 @@ pub fn known_model(model: &str) -> bool {
 pub fn resolve_model(backend: QoderBackend, model: &str) -> Option<ResolvedModel> {
     let (base, effort) = split_effort(strip_prefix(model));
     let folded = fold(base);
+    let lookup_backend = match backend {
+        QoderBackend::Team => QoderBackend::Cn,
+        other => other,
+    };
     let hit = MODELS
         .iter()
-        .find(|m| m.backend == backend && (fold(m.id) == folded || fold(m.key) == folded))?;
+        .find(|m| m.backend == lookup_backend && (fold(m.id) == folded || fold(m.key) == folded))
+        .or_else(|| {
+            (backend == QoderBackend::Qwenwork).then(|| {
+                MODELS.iter().find(|m| {
+                    m.backend == QoderBackend::Cn && (fold(m.id) == folded || fold(m.key) == folded)
+                })
+            })?
+        })?;
     let effort = effort.filter(|_| hit.supports_effort);
     Some(ResolvedModel {
         id: hit.id.to_string(),

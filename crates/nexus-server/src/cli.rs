@@ -43,18 +43,18 @@ Nexus Server & CLI (nexusd) —— 统一双协议推理网关、去中心化 Me
   import <文件|目录|-|文本> [--platform P] [--note 备注] [--no-channel]
                                 导入 nexus-accounts / sub2api-data / CLIProxyAPI 目录 / auth.json 等
                                 （默认自动创建/并入对应平台通道并热刷新正在运行的 nexusd serve）
-  export [--platform p1,p2] [--format nexus|sub2api] [-o <文件>]
-                                导出全平台或指定平台明文 JSON 凭证包（默认输出到 stdout，支持 SSH 管道）
+  export [--platform p1,p2] [--format nexus|sub2api|cpa] [-o <文件或目录>]
+                                导出全平台或指定平台明文 JSON 凭证（cpa 模式写入目录可生成单账号文件）
 
 账号与供应商细粒度管理:
   accounts list [--platform P] [--json]
                                 列出全部或指定平台的账号与额度摘要
   accounts import [平台] [--file <路径> | --stdin | <凭证文本>] [--note <备注>]
                                 导入订阅凭证（不填平台或传整包 JSON 自动识别并建通道）
-  accounts export [--platform p1,p2] [--format nexus|sub2api] [-o <文件>]
+  accounts export [--platform p1,p2] [--format nexus|sub2api|cpa] [-o <文件或目录>]
                                 等同于顶层 `nexusd export`
-  accounts add-provider --name <名称> --base-url <地址> --api-key <Key> --models <m1,m2> [--format openai_chat|anthropic|openai_responses]
-                                添加第三方 OpenAI / Anthropic 兼容 API 供应商
+  accounts add-provider --name <名称> --base-url <地址> --api-key <Key> --models <m1,m2> [--format openai_chat|anthropic|openai_responses|gemini]
+                                添加第三方 OpenAI / Anthropic / Gemini 兼容 API 供应商
   accounts refresh <平台> [ID]  立即向上游刷新账号实时配额（不填 ID 则刷该平台全部可用号）
   accounts enable|disable|remove <平台> <ID>
                                 启用、暂停或删除指定账号
@@ -392,6 +392,16 @@ async fn cmd_status(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()
         "zcode": state.zcode.list()?.len(),
         "antigravity": state.antigravity.list()?.len(),
         "geminiWeb": state.gemini_web.list()?.len(),
+        "doubao": state.doubao.list()?.len(),
+        "workbuddy": state.workbuddy.list()?.len(),
+        "copilot": state.copilot.list()?.len(),
+        "trae": state.trae.list()?.len(),
+        "tabbit": state.tabbit.list()?.len(),
+        "quick": state.quick.list()?.len(),
+        "kimiWork": state.kimi_work.list()?.len(),
+        "minimaxCode": state.minimax.list()?.len(),
+        "stepcode": state.stepcode.list()?.len(),
+        "catpaw": state.catpaw.list()?.len(),
         "cursor": state.accounts.repo.list()?.len(),
         "provider": nexus_store::key_providers::list(&state.db)?.len(),
     });
@@ -439,7 +449,7 @@ async fn cmd_status(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()
         );
     }
     println!(
-        "  账号库存 : claude={} chatgpt={} kiro={} grok={} qoder={} zcode={} antigravity={} gemini-web={} provider={}",
+        "  账号库存 : claude={} chatgpt={} kiro={} grok={} qoder={} zcode={} antigravity={} gemini-web={} doubao={} workbuddy={} provider={}",
         counts["claude"],
         counts["chatgpt"],
         counts["kiro"],
@@ -448,6 +458,8 @@ async fn cmd_status(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()
         counts["zcode"],
         counts["antigravity"],
         counts["geminiWeb"],
+        counts["doubao"],
+        counts["workbuddy"],
         counts["provider"]
     );
     println!(
@@ -659,24 +671,61 @@ async fn cmd_export_bundle(state: Arc<ServerState>, mut args: Vec<String>) -> Re
         state.gateway.export_bundle(opts)?
     };
 
+    let skip_note = if res.skipped > 0 {
+        format!("，已跳过当前格式不支持的 {} 个账号", res.skipped)
+    } else {
+        String::new()
+    };
+
     if let Some(path) = out_file {
         let p = PathBuf::from(&path);
-        std::fs::write(&p, format!("{}\n", res.json))
-            .map_err(|e| AppError::invalid(format!("写入导出文件 {path} 失败：{e}")))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+        let write_as_dir = res.format == nexus_gateway::BundleFormat::Cpa
+            && !res.files.is_empty()
+            && (res.files.len() > 1
+                || path.ends_with('/')
+                || path.ends_with('\\')
+                || p.is_dir()
+                || !path.to_ascii_lowercase().ends_with(".json"));
+        if write_as_dir {
+            std::fs::create_dir_all(&p)
+                .map_err(|e| AppError::invalid(format!("创建导出目录 {path} 失败：{e}")))?;
+            for f in &res.files {
+                let safe_name = std::path::Path::new(&f.filename)
+                    .file_name()
+                    .ok_or_else(|| AppError::invalid(format!("非法导出文件名：{}", f.filename)))?;
+                let target = p.join(safe_name);
+                std::fs::write(&target, format!("{}\n", f.json)).map_err(|e| {
+                    AppError::invalid(format!("写入导出文件 {} 失败：{e}", target.display()))
+                })?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600));
+                }
+            }
+            eprintln!(
+                "✅ 已导出 {} 个 CPA 凭证文件至目录 {path}{skip_note}（权限 0600，内含明文凭证请妥善保管）",
+                res.files.len()
+            );
+        } else {
+            std::fs::write(&p, format!("{}\n", res.json))
+                .map_err(|e| AppError::invalid(format!("写入导出文件 {path} 失败：{e}")))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+            }
+            eprintln!(
+                "✅ 已导出 {} 个账号至 {path}{skip_note}（权限 0600，内含明文凭证请妥善保管）",
+                res.total
+            );
         }
-        eprintln!(
-            "✅ 已导出 {} 个账号至 {path}（权限 0600，内含明文凭证请妥善保管）",
-            res.total
-        );
     } else {
         // 纯净 JSON 打到 stdout，方便 `nexusd export | ssh server "nexusd import -"`
         println!("{}", res.json);
         eprintln!(
-            "# 已导出 {} 个账号（内含明文凭证）{}",
+            "# 已导出 {} 个账号{skip_note}（内含明文凭证）{}",
             res.total,
             if res.has_single_use_refresh {
                 "；含 ChatGPT 单次轮换 refresh_token，避免同一账号在两端同时独立刷新（临时共享建议走 Mesh）"
@@ -847,6 +896,16 @@ async fn cmd_accounts(state: Arc<ServerState>, mut args: Vec<String>) -> Result<
                     "zcode",
                     "antigravity",
                     "gemini-web",
+                    "doubao",
+                    "workbuddy",
+                    "copilot",
+                    "trae",
+                    "tabbit",
+                    "quick",
+                    "kimi-work",
+                    "minimax-code",
+                    "stepcode",
+                    "catpaw",
                     "cursor",
                     "provider",
                 ],
@@ -862,6 +921,16 @@ async fn cmd_accounts(state: Arc<ServerState>, mut args: Vec<String>) -> Result<
                     "zcode" => "zcode_list",
                     "antigravity" => "antigravity_list",
                     "gemini-web" => "gemini_web_list",
+                    "doubao" => "doubao_list",
+                    "workbuddy" => "workbuddy_list",
+                    "copilot" | "github-copilot" => "copilot_list",
+                    "trae" => "trae_list",
+                    "tabbit" => "tabbit_list",
+                    "quick" | "aws-quick" => "quick_list",
+                    "kimi-work" => "kimi_work_list",
+                    "minimax-code" => "minimax_list",
+                    "stepcode" => "stepcode_list",
+                    "catpaw" => "catpaw_list",
                     "cursor" => "accounts_list",
                     "provider" => "key_providers_list",
                     other => {
@@ -935,6 +1004,19 @@ async fn cmd_accounts(state: Arc<ServerState>, mut args: Vec<String>) -> Result<
                     | "zcode"
                     | "antigravity"
                     | "gemini-web"
+                    | "doubao"
+                    | "workbuddy"
+                    | "codebuddy"
+                    | "copilot"
+                    | "github-copilot"
+                    | "trae"
+                    | "tabbit"
+                    | "quick"
+                    | "aws-quick"
+                    | "kimi-work"
+                    | "minimax-code"
+                    | "stepcode"
+                    | "catpaw"
                     | "cursor"
                     | "provider"
             );
@@ -965,15 +1047,16 @@ async fn cmd_accounts(state: Arc<ServerState>, mut args: Vec<String>) -> Result<
                 "openai_chat" | "openai" => "openai_chat",
                 "anthropic" => "anthropic",
                 "openai_responses" | "responses" => "openai_responses",
+                "gemini" | "google" => "gemini",
                 other => {
                     return Err(AppError::invalid(format!(
-                        "未知 API 格式 `{other}`（支持 openai_chat | anthropic | openai_responses）。"
+                        "未知 API 格式 `{other}`（支持 openai_chat | anthropic | openai_responses | gemini）。"
                     )));
                 }
             };
             let auth_field = match auth_raw.as_str() {
                 "auth_token" | "bearer" => "auth_token",
-                "api_key" | "x-api-key" => "api_key",
+                "api_key" | "x-api-key" | "x-goog-api-key" => "api_key",
                 other => {
                     return Err(AppError::invalid(format!(
                         "未知认证头类型 `{other}`（支持 auth_token | api_key）。"
@@ -1024,6 +1107,17 @@ async fn cmd_accounts(state: Arc<ServerState>, mut args: Vec<String>) -> Result<
                 "grok" => ("grok_list", "grok_refresh_quota"),
                 "qoder" => ("qoder_list", "qoder_refresh_usage"),
                 "antigravity" => ("antigravity_list", "antigravity_refresh_quota"),
+                "doubao" => ("doubao_list", "doubao_refresh_quota"),
+                "workbuddy" | "codebuddy" => ("workbuddy_list", "workbuddy_refresh_quota"),
+                "copilot" | "github-copilot" => ("copilot_list", "copilot_refresh_quota"),
+                "trae" => ("trae_list", "trae_refresh_quota"),
+                "tabbit" => ("tabbit_list", "tabbit_refresh_quota"),
+                "quick" | "aws-quick" => ("quick_list", "quick_refresh_quota"),
+                "zcode" => ("zcode_list", "zcode_refresh_quota"),
+                "kimi-work" => ("kimi_work_list", "kimi_work_refresh_quota"),
+                "minimax-code" => ("minimax_list", "minimax_refresh_quota"),
+                "stepcode" => ("stepcode_list", "stepcode_refresh_quota"),
+                "catpaw" => ("catpaw_list", "catpaw_refresh_quota"),
                 "cursor" => ("accounts_list", "accounts_refresh_usage"),
                 other => {
                     return Err(AppError::invalid(format!(
@@ -1068,6 +1162,16 @@ async fn cmd_accounts(state: Arc<ServerState>, mut args: Vec<String>) -> Result<
                     "zcode" => "zcode_remove",
                     "antigravity" => "antigravity_remove",
                     "gemini-web" => "gemini_web_remove",
+                    "doubao" => "doubao_remove",
+                    "workbuddy" | "codebuddy" => "workbuddy_remove",
+                    "copilot" | "github-copilot" => "copilot_remove",
+                    "trae" => "trae_remove",
+                    "tabbit" => "tabbit_remove",
+                    "quick" | "aws-quick" => "quick_remove",
+                    "kimi-work" => "kimi_work_remove",
+                    "minimax-code" => "minimax_remove",
+                    "stepcode" => "stepcode_remove",
+                    "catpaw" => "catpaw_remove",
                     "cursor" => "accounts_remove",
                     "provider" => "key_providers_delete",
                     other => return Err(AppError::invalid(format!("未知平台 `{other}`"))),
@@ -1090,6 +1194,16 @@ async fn cmd_accounts(state: Arc<ServerState>, mut args: Vec<String>) -> Result<
                     "zcode" => "zcode_set_enabled",
                     "antigravity" => "antigravity_set_enabled",
                     "gemini-web" => "gemini_web_set_enabled",
+                    "doubao" => "doubao_set_enabled",
+                    "workbuddy" | "codebuddy" => "workbuddy_set_enabled",
+                    "copilot" | "github-copilot" => "copilot_set_enabled",
+                    "trae" => "trae_set_enabled",
+                    "tabbit" => "tabbit_set_enabled",
+                    "quick" | "aws-quick" => "quick_set_enabled",
+                    "kimi-work" => "kimi_work_set_enabled",
+                    "minimax-code" => "minimax_set_enabled",
+                    "stepcode" => "stepcode_set_enabled",
+                    "catpaw" => "catpaw_set_enabled",
                     "provider" => "key_providers_set_enabled",
                     other => {
                         return Err(AppError::invalid(format!(

@@ -142,16 +142,19 @@ impl GrokUpstream {
         request: &ChatRequest,
         on_delta: DeltaSink<'_>,
     ) -> Result<Completion, UpstreamError> {
-        let passthrough = request.raw_responses.is_some();
+        let passthrough = request
+            .raw_responses
+            .as_ref()
+            .is_some_and(|raw| !has_custom_or_namespaced_tools(raw));
         let (name, _) = split_route_prefix(&request.model);
         let model = name.trim().to_string();
         let session = scoped_grok_session(&credential.label, request.conversation_id.as_deref());
         let body = match &request.raw_responses {
-            Some(raw) => match raw.as_object() {
+            Some(raw) if passthrough => match raw.as_object() {
                 Some(o) => prepare_passthrough(o, &model, &session),
                 None => build_bridge(request, &model, &session),
             },
-            None => build_bridge(request, &model, &session),
+            _ => build_bridge(request, &model, &session),
         };
         let payload = serde_json::to_vec(&Value::Object(body)).map_err(|e| {
             UpstreamError::new(
@@ -295,7 +298,14 @@ impl GrokUpstream {
         let (b64, mime) = match item.get("b64_json").and_then(Value::as_str) {
             Some(b) if !b.is_empty() => (b.to_string(), "image/png".to_string()),
             _ => match item.get("url").and_then(Value::as_str) {
-                Some(url) if !url.is_empty() => fetch_as_b64(&self.client, url).await?,
+                Some(url) if !url.is_empty() => {
+                    let dl_http = if url.starts_with("https://") {
+                        crate::outbound::http_client()
+                    } else {
+                        self.client.clone()
+                    };
+                    fetch_as_b64(&dl_http, url).await?
+                }
                 _ => {
                     self.media_verdict(credential, false);
                     return Err(UpstreamError::new(
@@ -477,10 +487,41 @@ pub fn quota_headers(headers: &reqwest::header::HeaderMap) -> Vec<(String, Strin
         .collect()
 }
 
+fn has_custom_or_namespaced_tools(raw: &Value) -> bool {
+    let check_tool = |t: &Value| {
+        let ty = t.get("type").and_then(Value::as_str).unwrap_or("");
+        ty == "custom" || ty == "namespace" || t.get("namespace").is_some()
+    };
+    if raw
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|ts| ts.iter().any(check_tool))
+    {
+        return true;
+    }
+    raw.get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|it| {
+                let ty = it.get("type").and_then(Value::as_str).unwrap_or("");
+                ty == "custom_tool_call"
+                    || ty == "custom_tool_call_output"
+                    || it
+                        .get("tools")
+                        .and_then(Value::as_array)
+                        .is_some_and(|ts| ts.iter().any(check_tool))
+            })
+        })
+}
+
 fn convert_custom_tool_to_function(tool: &Value) -> Vec<Value> {
     let Some(t) = tool.as_object() else {
         return Vec::new();
     };
+    let ty = t.get("type").and_then(Value::as_str).unwrap_or("");
+    if ty == "tool_search" {
+        return Vec::new();
+    }
     if let Some(Value::Array(inner)) = t.get("tools") {
         return inner
             .iter()
@@ -556,9 +597,16 @@ fn sanitize_grok_passthrough_items(body: &mut Map<String, Value>) {
                 .unwrap_or("")
                 .to_string();
             match ty.as_str() {
-                // OpenAI 专有项（加密思考 / 压缩快照 / 服务端历史引用）xAI 一律 400。
-                "compaction" | "compaction_summary" | "item_reference" => continue,
-                "reasoning" => continue,
+                // OpenAI 专有项（加密思考 / 压缩快照 / 服务端历史引用 / 内置搜索调用）xAI 一律 400。
+                "compaction" | "compaction_summary" | "item_reference" | "reasoning"
+                | "tool_search_call" | "tool_search_output" | "web_search_call" => continue,
+                "agent_message" => {
+                    obj.remove("encrypted_content");
+                    obj.remove("namespace");
+                    obj.insert("type".into(), json!("message"));
+                    obj.insert("role".into(), json!("developer"));
+                    cleaned_items.push(Value::Object(obj));
+                }
                 "additional_tools" => {
                     if let Some(Value::Array(ts)) = obj.get("tools") {
                         extra_tools.extend(ts.iter().flat_map(convert_custom_tool_to_function));

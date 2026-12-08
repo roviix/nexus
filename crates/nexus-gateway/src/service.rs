@@ -28,15 +28,25 @@ use crate::subscriptions::{self, MemberGate};
 use crate::upstream::CursorUpstream;
 use nexus_accounts::AccountsService;
 use nexus_antigravity::AntigravityService;
+use nexus_catpaw::CatpawService;
 use nexus_chatgpt::ChatGptService;
 use nexus_claude::ClaudeService;
+use nexus_copilot::CopilotService;
 use nexus_core::{AppError, ErrorCode, Result, Secret};
+use nexus_doubao::DoubaoService;
 use nexus_gemini_web::GeminiWebService;
 use nexus_grok::GrokService;
+use nexus_kimi_work::KimiWorkService;
 use nexus_kiro::KiroService;
+use nexus_minimax::MinimaxService;
 use nexus_qoder::QoderService;
+use nexus_quick::QuickService;
+use nexus_stepcode::StepcodeService;
 use nexus_store::keys::SecretRef;
 use nexus_store::{settings, Db, SecretStore};
+use nexus_tabbit::TabbitService;
+use nexus_trae::TraeService;
+use nexus_workbuddy::WorkbuddyService;
 use nexus_zcode::ZcodeService;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -136,7 +146,7 @@ impl Default for GatewaySettings {
         Self {
             port: DEFAULT_PORT,
             bind_host: default_bind_host(),
-            autostart: false,
+            autostart: true,
             force_model: None,
             default_channel: channel::CURSOR.to_string(),
             proxy_url: None,
@@ -351,6 +361,16 @@ pub struct SubscriptionServices {
     pub claude: Arc<ClaudeService>,
     pub antigravity: Arc<AntigravityService>,
     pub gemini_web: Arc<GeminiWebService>,
+    pub doubao: Arc<DoubaoService>,
+    pub workbuddy: Arc<WorkbuddyService>,
+    pub copilot: Arc<CopilotService>,
+    pub trae: Arc<TraeService>,
+    pub tabbit: Arc<TabbitService>,
+    pub quick: Arc<QuickService>,
+    pub kimi_work: Arc<KimiWorkService>,
+    pub minimax: Arc<MinimaxService>,
+    pub stepcode: Arc<StepcodeService>,
+    pub catpaw: Arc<CatpawService>,
     pub mesh: Arc<nexus_mesh::MeshService>,
 }
 
@@ -366,6 +386,16 @@ pub struct GatewayService {
     pub(crate) claude: Arc<ClaudeService>,
     pub(crate) antigravity: Arc<AntigravityService>,
     pub(crate) gemini_web: Arc<GeminiWebService>,
+    pub(crate) doubao: Arc<DoubaoService>,
+    pub(crate) workbuddy: Arc<WorkbuddyService>,
+    pub(crate) copilot: Arc<CopilotService>,
+    pub(crate) trae: Arc<TraeService>,
+    pub(crate) tabbit: Arc<TabbitService>,
+    pub(crate) quick: Arc<QuickService>,
+    pub(crate) kimi_work: Arc<KimiWorkService>,
+    pub(crate) minimax: Arc<MinimaxService>,
+    pub(crate) stepcode: Arc<StepcodeService>,
+    pub(crate) catpaw: Arc<CatpawService>,
     mesh: Arc<nexus_mesh::MeshService>,
     mesh_lane: Arc<dyn crate::lane::Lane>,
     /// 哪些号进接力队。跨启停都是同一份，落库。
@@ -412,8 +442,19 @@ impl GatewayService {
         self.kiro.set_proxy(proxy.clone());
         self.antigravity.set_proxy(proxy.clone());
         self.qoder.set_proxy(proxy.clone());
+        self.zcode.set_proxy(proxy.clone());
         self.accounts.set_proxy(proxy.clone());
         self.claude.set_proxy(proxy.clone());
+        self.doubao.set_proxy(proxy.clone());
+        self.workbuddy.set_proxy(proxy.clone());
+        self.copilot.set_proxy(proxy.clone());
+        self.trae.set_proxy(proxy.clone());
+        self.tabbit.set_proxy(proxy.clone());
+        self.quick.set_proxy(proxy.clone());
+        self.kimi_work.set_proxy(proxy.clone());
+        self.minimax.set_proxy(proxy.clone());
+        self.stepcode.set_proxy(proxy.clone());
+        self.catpaw.set_proxy(proxy.clone());
         nexus_gemini_web::set_outbound_proxy(proxy);
     }
 
@@ -435,146 +476,6 @@ impl GatewayService {
         }
     }
 
-    fn parse_mesh_fallback_request(
-        parsed: &serde_json::Value,
-        effective_model: &str,
-    ) -> crate::normalized::ChatRequest {
-        let messages = if let Some(arr) = parsed.get("messages").and_then(|v| v.as_array()) {
-            arr.iter()
-                .map(|m| {
-                    let role_str = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
-                    let role = match role_str {
-                        "system" => crate::normalized::Role::System,
-                        "assistant" => crate::normalized::Role::Assistant,
-                        "tool" => crate::normalized::Role::Tool,
-                        _ => crate::normalized::Role::User,
-                    };
-                    let text = if let Some(s) = m.get("content").and_then(|c| c.as_str()) {
-                        s.to_string()
-                    } else if let Some(blocks) = m.get("content").and_then(|c| c.as_array()) {
-                        blocks
-                            .iter()
-                            .filter_map(|b| {
-                                if b.get("type").and_then(|t| t.as_str()) == Some("text") {
-                                    b.get("text").and_then(|t| t.as_str())
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    } else {
-                        String::new()
-                    };
-
-                    let mut tool_calls = Vec::new();
-                    if let Some(calls) = m.get("tool_calls").and_then(|v| v.as_array()) {
-                        for tc in calls {
-                            let id = tc
-                                .get("id")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("call_0")
-                                .to_string();
-                            let name = tc
-                                .pointer("/function/name")
-                                .and_then(|v| v.as_str())
-                                .or_else(|| tc.get("name").and_then(|v| v.as_str()))
-                                .unwrap_or("")
-                                .to_string();
-                            let arguments = tc
-                                .pointer("/function/arguments")
-                                .and_then(|v| v.as_str())
-                                .or_else(|| tc.get("arguments").and_then(|v| v.as_str()))
-                                .unwrap_or("{}")
-                                .to_string();
-                            if !name.is_empty() {
-                                tool_calls.push(crate::normalized::ToolCall {
-                                    id,
-                                    name,
-                                    arguments,
-                                });
-                            }
-                        }
-                    }
-
-                    let mut tool_results = Vec::new();
-                    if role == crate::normalized::Role::Tool {
-                        let tool_call_id = m
-                            .get("tool_call_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let tool_name = m
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        tool_results.push(crate::normalized::ToolResult {
-                            tool_call_id,
-                            tool_name,
-                            text: text.clone(),
-                            is_error: false,
-                            images: Vec::new(),
-                        });
-                    }
-
-                    crate::normalized::Message {
-                        role,
-                        text: if role == crate::normalized::Role::Tool {
-                            String::new()
-                        } else {
-                            text
-                        },
-                        images: Vec::new(),
-                        tool_calls,
-                        tool_results,
-                        reasoning: Vec::new(),
-                    }
-                })
-                .collect()
-        } else {
-            vec![]
-        };
-
-        let tools = if let Some(arr) = parsed.get("tools").and_then(|v| v.as_array()) {
-            arr.iter()
-                .filter_map(|t| {
-                    let name = t
-                        .pointer("/function/name")
-                        .and_then(|v| v.as_str())
-                        .or_else(|| t.get("name").and_then(|v| v.as_str()))?;
-                    let description = t
-                        .pointer("/function/description")
-                        .and_then(|v| v.as_str())
-                        .or_else(|| t.get("description").and_then(|v| v.as_str()))
-                        .unwrap_or("")
-                        .to_string();
-                    let parameters = t
-                        .pointer("/function/parameters")
-                        .cloned()
-                        .or_else(|| t.get("parameters").cloned())
-                        .unwrap_or(serde_json::json!({}));
-                    Some(crate::normalized::ToolDef {
-                        name: name.to_string(),
-                        description,
-                        parameters,
-                        grammar: false,
-                        namespace: None,
-                    })
-                })
-                .collect()
-        } else {
-            vec![]
-        };
-
-        crate::normalized::ChatRequest {
-            model: effective_model.to_string(),
-            messages,
-            tools,
-            ..Default::default()
-        }
-    }
-
     pub fn new(
         db: Arc<Db>,
         secrets: Arc<dyn SecretStore>,
@@ -589,6 +490,16 @@ impl GatewayService {
         let claude = Arc::new(ClaudeService::new(db.clone(), secrets.clone()));
         let antigravity = Arc::new(AntigravityService::new(db.clone(), secrets.clone()));
         let gemini_web = Arc::new(GeminiWebService::new(db.clone(), secrets.clone()));
+        let doubao = Arc::new(DoubaoService::new(db.clone(), secrets.clone()));
+        let workbuddy = Arc::new(WorkbuddyService::new(db.clone(), secrets.clone()));
+        let copilot = Arc::new(CopilotService::new(db.clone(), secrets.clone()));
+        let trae = Arc::new(TraeService::new(db.clone(), secrets.clone()));
+        let tabbit = Arc::new(TabbitService::new(db.clone(), secrets.clone()));
+        let quick = Arc::new(QuickService::new(db.clone(), secrets.clone()));
+        let kimi_work = Arc::new(KimiWorkService::new(db.clone(), secrets.clone()));
+        let minimax = Arc::new(MinimaxService::new(db.clone(), secrets.clone()));
+        let stepcode = Arc::new(StepcodeService::new(db.clone(), secrets.clone()));
+        let catpaw = Arc::new(CatpawService::new(db.clone(), secrets.clone()));
         let mesh_cfg =
             nexus_store::settings::get_or(&db, "mesh.config", nexus_mesh::MeshConfig::default());
         let db_mesh = db.clone();
@@ -615,6 +526,16 @@ impl GatewayService {
                 claude,
                 antigravity,
                 gemini_web,
+                doubao,
+                workbuddy,
+                copilot,
+                trae,
+                tabbit,
+                quick,
+                kimi_work,
+                minimax,
+                stepcode,
+                catpaw,
                 mesh,
             },
         )
@@ -637,6 +558,16 @@ impl GatewayService {
             claude,
             antigravity,
             gemini_web,
+            doubao,
+            workbuddy,
+            copilot,
+            trae,
+            tabbit,
+            quick,
+            kimi_work,
+            minimax,
+            stepcode,
+            catpaw,
             mesh,
         } = subs;
         let mesh_lane: Arc<dyn crate::lane::Lane> =
@@ -673,241 +604,31 @@ impl GatewayService {
         // 通道表在第一次要时才装（见 `channels` 字段）；Mesh 钩子和服务层拿的是同一个槽。
         let channels: Arc<OnceLock<Channels>> = Arc::new(OnceLock::new());
 
-        // 注册 Mesh 真实调用执行钩子（外部对等节点经隧道调本机通道时触发真实推理）。
-        // 出借的是用户建的通道：按通道 id 在当前通道表里找号队和后端，平台不用一个个列。
-        let mesh_for_hook = mesh.clone();
-        let channels_hook = channels.clone();
-        let ledger_hook = ledger.clone();
+        // 旧版单包 `Invoke` 接口已退役（会丢失缓存断点、思考签名与采样参数）：
+        // 若仍有未升级的旧版借用方打过来，直接回传明确的升级提示。
         let mesh_invoke_hook: nexus_mesh::tunnel::client::MeshInvokeHook = Arc::new(
-            move |channel_id, model, payload_json, outbound_tx, stream_id| {
-                let mesh_inst = mesh_for_hook.clone();
-                let channels = channels_hook.clone();
-                let ledger = ledger_hook.clone();
-
+            move |_channel_id, _model, _payload_json, outbound_tx, stream_id| {
                 Box::pin(async move {
-                    let run_impl = async {
-                        // 1. 严格检查本地 Host 开放配置与模型共享白名单
-                        mesh_inst
-                            .is_channel_and_model_allowed(&channel_id, &model)
-                            .await
-                            .map_err(|e| format!("Mesh 外部调用鉴权拒绝: {e}"))?;
-
-                        // 2. 清洗模型前缀：只剥掉**通道自己的** `channel_id/`。
-                        // 以前无条件去掉第一段，供应商的模型 id 本身带斜杠（`openai/gpt-oss-120b`
-                        // 这类）就被误剥成 `gpt-oss-120b`，上游报模型不存在。
-                        let effective_model = match model.split_once('/') {
-                            Some((head, rest)) if head.eq_ignore_ascii_case(&channel_id) => {
-                                rest.to_string()
-                            }
-                            _ => model.clone(),
-                        };
-
-                        let parsed: serde_json::Value = serde_json::from_str(&payload_json)
-                            .map_err(|e| format!("解析请求体失败: {e}"))?;
-
-                        // 优先识别方言并恢复完整的 ChatRequest (包含 messages、tools 等高级调用)
-                        let is_anthropic_flavor = parsed.get("anthropic_version").is_some()
-                            || parsed.pointer("/tools/0/input_schema").is_some()
-                            || parsed.get("system").is_some();
-
-                        let mut chat_req = if is_anthropic_flavor {
-                            if let Ok(pr) = crate::inbound::parse::parse_request(
-                                crate::inbound::Dialect::AnthropicMessages,
-                                &parsed,
-                                None,
-                            ) {
-                                pr.request
-                            } else if let Ok(pr) = crate::inbound::parse::parse_request(
-                                crate::inbound::Dialect::OpenAiChat,
-                                &parsed,
-                                None,
-                            ) {
-                                pr.request
-                            } else {
-                                Self::parse_mesh_fallback_request(&parsed, &effective_model)
-                            }
-                        } else if let Ok(pr) = crate::inbound::parse::parse_request(
-                            crate::inbound::Dialect::OpenAiChat,
-                            &parsed,
-                            None,
-                        ) {
-                            pr.request
-                        } else if let Ok(pr) = crate::inbound::parse::parse_request(
-                            crate::inbound::Dialect::AnthropicMessages,
-                            &parsed,
-                            None,
-                        ) {
-                            pr.request
-                        } else {
-                            Self::parse_mesh_fallback_request(&parsed, &effective_model)
-                        };
-                        chat_req.model = effective_model.clone();
-
-                        // 出借的是用户建的一条通道：在当前通道表里按 id 找它的号队和后端。
-                        // 通道被删了（或这台机器从没建过这条）就明确拒绝，不拿别的通道顶上。
-                        let (lane, upstream): (Arc<dyn Lane>, Arc<dyn crate::upstream::Upstream>) = {
-                            let reg = channels
-                                .get()
-                                .map(Channels::load)
-                                .ok_or_else(|| "本机网关的通道表还没装好，稍后再试".to_string())?;
-                            let ch = reg
-                                .get(&channel_id.trim().to_ascii_lowercase())
-                                .filter(|ch| ch.id != channel::CURSOR && ch.id != channel::MESH)
-                                .ok_or_else(|| format!("本机没有这条通道：{channel_id}"))?;
-                            if let Some(reason) = ch.gate.unavailable_reason() {
-                                return Err(reason.to_string());
-                            }
-                            (ch.lane.clone(), ch.upstream.clone())
-                        };
-
-                        let mut last_err: Option<String> = None;
-                        let switch_on_upstream = lane.switch_helps_on_upstream_error();
-
-                        for attempt in 1..=3 {
-                            let cred = match lane.acquire(&effective_model).await {
-                                Ok(c) => c,
-                                Err(e) => {
-                                    let err_msg = format!("获取本地通道凭据失败: {e}");
-                                    return Err(last_err.unwrap_or(err_msg));
-                                }
-                            };
-
-                            let tx = outbound_tx.clone();
-                            let emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                            let emitted_clone = emitted.clone();
-                            let mut sink = move |d: crate::normalized::Delta| {
-                                if !matches!(
-                                    d,
-                                    crate::normalized::Delta::Headers(_)
-                                        | crate::normalized::Delta::ThinkingSignature(_)
-                                ) {
-                                    emitted_clone.store(true, std::sync::atomic::Ordering::Relaxed);
-                                }
-                                match d {
-                                    crate::normalized::Delta::Text(t) => {
-                                        let _ =
-                                            tx.try_send(nexus_mesh::protocol::TunnelFrame::Delta {
-                                                stream_id,
-                                                text: t,
-                                                is_thinking: false,
-                                            });
-                                    }
-                                    crate::normalized::Delta::Thinking(t) => {
-                                        let _ =
-                                            tx.try_send(nexus_mesh::protocol::TunnelFrame::Delta {
-                                                stream_id,
-                                                text: t,
-                                                is_thinking: true,
-                                            });
-                                    }
-                                    _ => {}
-                                }
-                            };
-
-                            let started = std::time::Instant::now();
-                            let result = upstream.stream(&cred, &chat_req, &mut sink).await;
-                            // 借出去的请求花的是这台机器自己的号的额度：照实记进账本，出借方才看得到别人用了多少。
-                            ledger.record_lent(
-                                &channel_id,
-                                &cred.label,
-                                &effective_model,
-                                match &result {
-                                    Ok(done) => crate::ledger::LentOutcome::Served(done),
-                                    Err(e) => crate::ledger::LentOutcome::Failed(e),
-                                },
-                                started.elapsed().as_millis() as u64,
-                            );
-                            match &result {
-                                Ok(res) => {
-                                    lane.report(
-                                        &cred,
-                                        &effective_model,
-                                        crate::lane::Outcome::Ok(&res.usage),
-                                    );
-                                    let tool_calls_wire = if res.tool_calls.is_empty() {
-                                        None
-                                    } else {
-                                        Some(
-                                            res.tool_calls
-                                                .iter()
-                                                .map(|tc| nexus_mesh::protocol::ToolCallWire {
-                                                    id: tc.id.clone(),
-                                                    name: tc.name.clone(),
-                                                    arguments: tc.arguments.clone(),
-                                                })
-                                                .collect(),
-                                        )
-                                    };
-                                    let finish_reason_str = if !res.tool_calls.is_empty() {
-                                        "tool_use".to_string()
-                                    } else {
-                                        res.finish_reason.as_str().to_string()
-                                    };
-                                    let _ = outbound_tx
-                                        .send(nexus_mesh::protocol::TunnelFrame::Finish {
-                                            stream_id,
-                                            total_tokens: Some(res.usage.output_tokens),
-                                            finish_reason: Some(finish_reason_str),
-                                            tool_calls: tool_calls_wire,
-                                            thinking_signature: res.thinking_signature.clone(),
-                                        })
-                                        .await;
-                                    return Ok(());
-                                }
-                                Err(e) => {
-                                    lane.report(
-                                        &cred,
-                                        &effective_model,
-                                        crate::lane::Outcome::Err(e),
-                                    );
-                                    if !emitted.load(std::sync::atomic::Ordering::Relaxed)
-                                        && attempt < 3
-                                        && (e.kind.blames_account()
-                                            || (switch_on_upstream
-                                                && matches!(
-                                                    e.kind,
-                                                    crate::error::UpstreamKind::Upstream
-                                                        | crate::error::UpstreamKind::Timeout
-                                                )))
-                                    {
-                                        tracing::info!(
-                                            account = %cred.label,
-                                            model = %effective_model,
-                                            status = e.status,
-                                            attempt,
-                                            "Mesh 本地回环调用的通道账号报错，换号重试 (第 {attempt} 次)"
-                                        );
-                                        last_err =
-                                            Some(format!("本地通道上游执行错误: {}", e.message));
-                                        continue;
-                                    }
-                                    return Err(format!("本地通道上游执行错误: {}", e.message));
-                                }
-                            }
-                        }
-
-                        Err(last_err.unwrap_or_else(|| "所有账号重试均失败".to_string()))
-                    };
-
-                    let res: std::result::Result<(), String> = run_impl.await;
-                    if let Err(ref err_msg) = res {
-                        tracing::error!(%err_msg, "Mesh 本地调用执行失败");
-                        let _ = outbound_tx
-                            .send(nexus_mesh::protocol::TunnelFrame::Error {
-                                stream_id,
-                                code: "500".to_string(),
-                                message: err_msg.clone(),
-                            })
-                            .await;
-                    }
-                    res
+                    let msg = "你的 Nexus 版本过低，请将本机 Nexus 升级到最新版后再使用共享通道。"
+                        .to_string();
+                    let _ = outbound_tx
+                        .send(nexus_mesh::protocol::TunnelFrame::Error {
+                            stream_id,
+                            code: "VERSION_TOO_OLD".to_string(),
+                            message: msg.clone(),
+                        })
+                        .await;
+                    Err(msg)
                 })
             },
         );
 
         let lane = Arc::new(lane);
 
-        // 注册 Mesh 全双工原生 RPC 钩子（支持 `cursor` 原生 Connect-RPC 以及 `chatgpt` 原生 Codex Responses / Compact）。
+        // 注册全平台统一的 Mesh 全双工加密钩子：
+        // - `/v1/mesh/*`（全平台聊天、`count_tokens`、生图，含 Cursor 生图与标准调用）
+        // - `cursor` 非 `/v1/mesh/*` 路径（Cursor IDE 原生 Connect-RPC 双向流）
+        // - `/v1/responses` 与 `/v1/responses/compact`（ChatGPT 原生 Responses SSE 透传与远程压缩）
         type FallbackChatGptPair = (Arc<dyn Lane>, Arc<dyn crate::upstream::Upstream>);
         let cursor_lane_for_bidi: Arc<dyn Lane> = lane.clone();
         let channels_for_bidi = channels.clone();
@@ -922,7 +643,37 @@ impl GatewayService {
                 let fallback_chatgpt = fallback_chatgpt_bidi.clone();
                 let ledger = ledger_for_bidi.clone();
                 Box::pin(async move {
-                    if channel_id.eq_ignore_ascii_case(channel::CURSOR) {
+                    let cid = channel_id.trim().to_ascii_lowercase();
+                    let effective_model = match model.split_once('/') {
+                        Some((head, rest)) if head.eq_ignore_ascii_case(&cid) => rest.to_string(),
+                        _ => model.clone(),
+                    };
+
+                    if crate::mesh::gateway_bidi::is_gateway_mesh_path(&path) {
+                        let reg = channels
+                            .get()
+                            .map(Channels::load)
+                            .ok_or_else(|| "本机网关的通道表还没装好，稍后再试".to_string())?;
+                        let ch = reg
+                            .get(&cid)
+                            .filter(|ch| ch.id != channel::MESH)
+                            .ok_or_else(|| format!("本机没有这条通道：{channel_id}"))?;
+                        return crate::mesh::gateway_bidi::serve_lender_gateway_bidi(
+                            ch.id.to_string(),
+                            effective_model,
+                            ch.gate.unavailable_reason(),
+                            ch.gate.media_ready(),
+                            ch.lane.clone(),
+                            ch.upstream.clone(),
+                            Some(ledger),
+                            path,
+                            headers,
+                            req_rx,
+                        )
+                        .await;
+                    }
+
+                    if cid == channel::CURSOR {
                         return crate::cursor::native_relay::serve_lender_cursor_bidi(
                             cursor_lane,
                             ledger,
@@ -933,15 +684,8 @@ impl GatewayService {
                         .await;
                     }
 
-                    let cid = channel_id.trim().to_ascii_lowercase();
-                    let effective_model = match model.split_once('/') {
-                        Some((head, rest)) if head.eq_ignore_ascii_case(&cid) => rest.to_string(),
-                        _ => model.clone(),
-                    };
-
                     if let Some(reg) = channels.get().map(Channels::load) {
-                        if let Some(ch) = reg.get(&cid).filter(|ch| ch.platform == channel::CHATGPT)
-                        {
+                        if let Some(ch) = reg.get(&cid).filter(|ch| ch.id != channel::MESH) {
                             if ch.gate.unavailable_reason().is_none() {
                                 return crate::mesh::codex_bidi::serve_lender_codex_bidi(
                                     ch.id.to_string(),
@@ -1000,7 +744,7 @@ impl GatewayService {
                         .await;
                     }
 
-                    Err(format!("通道 [{channel_id}] 不支持原生二进制全双工 RPC"))
+                    Err(format!("本机没有这条通道：{channel_id}"))
                 })
             });
 
@@ -1010,14 +754,28 @@ impl GatewayService {
             let cid = channel_id.trim().to_ascii_lowercase();
             if let Some(reg) = channels_for_catalog.get().map(Channels::load) {
                 if let Some(ch) = reg.get(&cid) {
-                    let models = ch.gate.models(channel::Capability::Chat);
+                    let mut models = ch.gate.models(channel::Capability::Chat);
+                    if ch.gate.media_ready() {
+                        for img_model in ch.gate.models(channel::Capability::Image) {
+                            if !models.contains(&img_model) {
+                                models.push(img_model);
+                            }
+                        }
+                    }
                     if !models.is_empty() {
                         return models;
                     }
                 }
             }
             if cid == channel::CHATGPT {
-                return subscriptions::chatgpt_chat_models(&chatgpt_for_catalog);
+                let mut models = subscriptions::chatgpt_chat_models(&chatgpt_for_catalog);
+                for &img in crate::codex::protocol::CODEX_IMAGE_MODELS {
+                    let s = img.to_string();
+                    if !models.contains(&s) {
+                        models.push(s);
+                    }
+                }
+                return models;
             }
             Vec::new()
         });
@@ -1037,6 +795,16 @@ impl GatewayService {
             claude,
             antigravity,
             gemini_web,
+            doubao,
+            workbuddy,
+            copilot,
+            trae,
+            tabbit,
+            quick,
+            kimi_work,
+            minimax,
+            stepcode,
+            catpaw,
             mesh: mesh.clone(),
             mesh_lane: mesh_lane.clone(),
             roster,
@@ -1075,6 +843,16 @@ impl GatewayService {
             channel::CLAUDE => self.claude.clone(),
             channel::ANTIGRAVITY => self.antigravity.clone(),
             channel::GEMINI_WEB => self.gemini_web.clone(),
+            channel::DOUBAO => self.doubao.clone(),
+            channel::WORKBUDDY => self.workbuddy.clone(),
+            channel::COPILOT => self.copilot.clone(),
+            channel::TRAE => self.trae.clone(),
+            channel::TABBIT => self.tabbit.clone(),
+            channel::QUICK => self.quick.clone(),
+            channel::KIMI_WORK => self.kimi_work.clone(),
+            channel::MINIMAX_CODE => self.minimax.clone(),
+            channel::STEPCODE => self.stepcode.clone(),
+            channel::CATPAW => self.catpaw.clone(),
             _ => return None,
         };
         Some(svc)
@@ -1096,6 +874,24 @@ impl GatewayService {
             (channel::GEMINI_WEB, _) => {
                 subscriptions::gemini_web_channel(dyn_lane, self.gemini_web.clone())
             }
+            (channel::DOUBAO, _) => subscriptions::doubao_channel(dyn_lane, self.doubao.clone()),
+            (channel::WORKBUDDY, _) => {
+                subscriptions::workbuddy_channel(dyn_lane, self.workbuddy.clone())
+            }
+            (channel::COPILOT, _) => subscriptions::copilot_channel(dyn_lane, self.copilot.clone()),
+            (channel::TRAE, _) => subscriptions::trae_channel(dyn_lane, self.trae.clone()),
+            (channel::TABBIT, _) => subscriptions::tabbit_channel(dyn_lane, self.tabbit.clone()),
+            (channel::QUICK, _) => subscriptions::quick_channel(dyn_lane, self.quick.clone()),
+            (channel::KIMI_WORK, _) => {
+                subscriptions::kimi_work_channel(dyn_lane, self.kimi_work.clone())
+            }
+            (channel::MINIMAX_CODE, _) => {
+                subscriptions::minimax_channel(dyn_lane, self.minimax.clone())
+            }
+            (channel::STEPCODE, _) => {
+                subscriptions::stepcode_channel(dyn_lane, self.stepcode.clone())
+            }
+            (channel::CATPAW, _) => subscriptions::catpaw_channel(dyn_lane, self.catpaw.clone()),
             (channel::PROVIDER, ChannelLane::Provider(l)) => {
                 provider::provider_channel(l.clone(), self.db.clone())
             }
@@ -1647,6 +1443,16 @@ impl GatewayService {
                 channel::CLAUDE => "Anthropic",
                 channel::ANTIGRAVITY => "Google",
                 channel::GEMINI_WEB => "Google",
+                channel::DOUBAO => "豆包工作",
+                channel::WORKBUDDY => "WorkBuddy",
+                channel::COPILOT => "GitHub",
+                channel::TRAE => "Trae",
+                channel::TABBIT => "Tabbit",
+                channel::QUICK => "Amazon",
+                channel::KIMI_WORK => "Kimi Work",
+                channel::MINIMAX_CODE => "MiniMax",
+                channel::STEPCODE => "阶跃星辰",
+                channel::CATPAW => "美团妙手",
                 channel::PROVIDER => "供应商",
                 _ => ch.label,
             };
@@ -2405,6 +2211,14 @@ mod tests {
     fn settings_default_and_persist() {
         let svc = service();
         assert_eq!(svc.settings(), GatewaySettings::default());
+        assert!(svc.settings().autostart, "新安装默认随应用启动本地网关");
+        let paused = svc
+            .update_settings(SettingsPatch {
+                autostart: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!paused.autostart);
         let s = svc
             .update_settings(SettingsPatch {
                 port: Some(9000),

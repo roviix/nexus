@@ -63,7 +63,11 @@ pub async fn ping_provider(state: &ServerState, query: PingQuery) -> Result<Prov
         .or_else(|| provider.models.first().cloned())
         .ok_or_else(|| AppError::invalid("这家还没有模型。"))?;
     let secret = key_providers::load_key(state.secrets.as_ref(), &provider.id)?;
-    let url = key_providers::endpoint(&provider.base_url, provider.api_format, Endpoint::Chat);
+    let url = if provider.api_format == ApiFormat::Gemini {
+        key_providers::gemini_model_endpoint(&provider.base_url, &model, false)
+    } else {
+        key_providers::endpoint(&provider.base_url, provider.api_format, Endpoint::Chat)
+    };
     let body = ping_body(provider.api_format, &model);
     let started = Instant::now();
     let resp = send(
@@ -122,7 +126,8 @@ async fn send(
         ApiFormat::Anthropic => req
             .header("authorization", format!("Bearer {key}"))
             .header("anthropic-version", "2023-06-01"),
-        ApiFormat::OpenaiChat | ApiFormat::OpenaiResponses => {
+        ApiFormat::Gemini if auth == AuthField::ApiKey => req.header("x-goog-api-key", key),
+        ApiFormat::OpenaiChat | ApiFormat::OpenaiResponses | ApiFormat::Gemini => {
             req.header("authorization", format!("Bearer {key}"))
         }
     };
@@ -144,6 +149,14 @@ async fn read_ok(resp: reqwest::Response) -> Result<String> {
     if !status.is_success() {
         return Err(upstream_error(status.as_u16(), &text));
     }
+    if let Ok(v) = serde_json::from_str::<Value>(&text) {
+        if v.get("error")
+            .is_some_and(|e| !e.is_null() && e != &Value::Bool(false))
+            || v.get("success") == Some(&Value::Bool(false))
+        {
+            return Err(upstream_error(200, &text));
+        }
+    }
     Ok(text)
 }
 
@@ -156,7 +169,11 @@ fn upstream_error(status: u16, body: &str) -> AppError {
                     .and_then(Value::as_str)
                     .or_else(|| e.as_str())
             })
-            .or_else(|| v.get("message").and_then(Value::as_str))
+            .or_else(|| {
+                v.get("message")
+                    .or_else(|| v.get("msg"))
+                    .and_then(Value::as_str)
+            })
             .map(str::to_string)
     } else {
         None
@@ -195,9 +212,25 @@ fn parse_model_ids(body: &str) -> Vec<String> {
     };
     let mut out = Vec::new();
     for item in arr {
+        if let Some(methods) = item
+            .get("supportedGenerationMethods")
+            .and_then(Value::as_array)
+        {
+            if !methods
+                .iter()
+                .any(|m| m.as_str() == Some("generateContent"))
+            {
+                continue;
+            }
+        }
         let id = item
             .get("id")
             .and_then(Value::as_str)
+            .or_else(|| {
+                item.get("name")
+                    .and_then(Value::as_str)
+                    .map(|n| n.strip_prefix("models/").unwrap_or(n))
+            })
             .or_else(|| item.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty());
@@ -231,6 +264,10 @@ fn ping_body(format: ApiFormat, model: &str) -> Value {
             "input": prompt,
             "max_output_tokens": 32,
         }),
+        ApiFormat::Gemini => serde_json::json!({
+            "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
+            "generationConfig": { "maxOutputTokens": 32 },
+        }),
     }
 }
 
@@ -253,6 +290,17 @@ fn extract_text(format: ApiFormat, body: &str) -> Option<String> {
                             .and_then(Value::as_str)
                             .map(str::to_string)
                     })
+                })
+            }),
+        ApiFormat::Gemini => v
+            .pointer("/candidates/0/content/parts")
+            .and_then(Value::as_array)
+            .and_then(|parts| {
+                parts.iter().find_map(|p| {
+                    if p.get("thought").and_then(Value::as_bool) == Some(true) {
+                        return None;
+                    }
+                    p.get("text").and_then(Value::as_str).map(str::to_string)
                 })
             }),
     }

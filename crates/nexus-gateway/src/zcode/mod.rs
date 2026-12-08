@@ -48,6 +48,7 @@ impl Default for ZcodeRoute {
 /// 用一个窄接口回头问账号层，比把路由塞进共享的 `Credential` 干净。
 pub trait ZcodeRouting: Send + Sync {
     fn route(&self, label: &str) -> Option<ZcodeRoute>;
+    fn invalidate(&self, _label: &str) {}
 }
 
 /// 路由永远给同一个答案。测试和单账号场景用。
@@ -60,7 +61,6 @@ impl ZcodeRouting for FixedRoute {
 }
 
 pub struct ZcodeUpstream {
-    client: reqwest::Client,
     routing: Arc<dyn ZcodeRouting>,
     /// 测试用：盖掉真实端点。
     endpoint_override: Option<String>,
@@ -71,7 +71,6 @@ pub struct ZcodeUpstream {
 impl ZcodeUpstream {
     pub fn new(routing: Arc<dyn ZcodeRouting>) -> Self {
         Self {
-            client: crate::inference::http_client(),
             routing,
             endpoint_override: None,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
@@ -108,7 +107,29 @@ impl ZcodeUpstream {
         }
 
         let resolved = request.resolve_remote_media().await;
-        let body = build_body(&resolved, &model, route.plan);
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let trace_id = uuid::Uuid::new_v4().to_string();
+        let raw_session = request
+            .conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let session = match raw_session {
+            Some(s) if uuid::Uuid::parse_str(s).is_ok() => s.to_ascii_lowercase(),
+            Some(s) => deterministic_zcode_uuid("zcode-session", s),
+            None => deterministic_zcode_uuid("zcode-session-device", &credential.label),
+        };
+        let device_id = deterministic_zcode_uuid("zcode-device", &credential.label);
+        let mut body = build_body(&resolved, &model, route.plan);
+        if let Some(obj) = body.as_object_mut() {
+            let meta_uid = json!({
+                "device_id": device_id,
+                "account_uuid": "",
+                "session_id": session,
+            })
+            .to_string();
+            obj.insert("metadata".into(), json!({ "user_id": meta_uid }));
+        }
         let payload = serde_json::to_vec(&body).map_err(|e| {
             UpstreamError::new(
                 UpstreamKind::BadRequest,
@@ -121,16 +142,8 @@ impl ZcodeUpstream {
             .endpoint_override
             .clone()
             .unwrap_or_else(|| chat_url(route.provider, route.plan));
-        let request_id = uuid::Uuid::new_v4().to_string();
-        let trace_id = uuid::Uuid::new_v4().to_string();
-        let session = request
-            .conversation_id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
-        let mut req = self
-            .client
+        let mut req = crate::outbound::http_client()
             .post(&url)
             .timeout(self.max_turn)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -167,10 +180,20 @@ impl ZcodeUpstream {
         let status = res.status().as_u16();
         if !(200..300).contains(&status) {
             let text = res.text().await.unwrap_or_default();
-            return Err(map_status(status, &text));
+            let err = map_status(status, &text);
+            if err.kind == UpstreamKind::Auth {
+                self.routing.invalidate(&credential.label);
+            }
+            return Err(err);
         }
         on_delta(Delta::Headers(Vec::new()));
-        read_sse(res, Instant::now(), self.idle_timeout, &model, on_delta).await
+        let out = read_sse(res, Instant::now(), self.idle_timeout, &model, on_delta).await;
+        if let Err(ref err) = out {
+            if err.kind == UpstreamKind::Auth {
+                self.routing.invalidate(&credential.label);
+            }
+        }
+        out
     }
 }
 
@@ -187,6 +210,20 @@ impl Upstream for ZcodeUpstream {
 
 pub fn accepts(base_model: &str) -> bool {
     nexus_zcode::is_zcode_model(base_model)
+}
+
+fn deterministic_zcode_uuid(tag: &str, seed: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(tag.as_bytes());
+    h.update([0u8]);
+    h.update(seed.as_bytes());
+    let digest = h.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes).to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -412,6 +449,16 @@ pub fn build_body(request: &ChatRequest, model: &str, plan: ZcodePlan) -> Value 
             let budget = budget
                 .max(GLM53_MIN_BUDGET)
                 .min(max_tokens.max(GLM53_MIN_BUDGET));
+            if max_tokens < budget {
+                body.insert("max_tokens".into(), json!(budget + 1024));
+            }
+            if body
+                .get("temperature")
+                .and_then(Value::as_f64)
+                .is_some_and(|t| (t - 1.0).abs() > 1e-4)
+            {
+                body.remove("temperature");
+            }
             body.insert("output_config".into(), json!({ "effort": effort }));
             body.insert(
                 "thinking".into(),
@@ -741,6 +788,23 @@ fn handle_event(ev: &SseEvent, c: &mut Collected, started: Instant, on_delta: De
                 if let Some(n) = u32_at(u, "output_tokens") {
                     c.usage.output_tokens = n;
                     c.usage_measured = true;
+                }
+                if c.usage.input_tokens == 0 {
+                    if let Some(inp) = u32_at(u, "input_tokens").filter(|&n| n > 0) {
+                        c.usage.input_basis = InputBasis::ExcludesCache;
+                        c.usage.input_tokens = inp;
+                        c.usage_measured = true;
+                    }
+                }
+                if c.usage.cache_read_tokens == 0 {
+                    if let Some(cr) = u32_at(u, "cache_read_input_tokens").filter(|&n| n > 0) {
+                        c.usage.cache_read_tokens = cr;
+                    }
+                }
+                if c.usage.cache_write_tokens == 0 {
+                    if let Some(cw) = u32_at(u, "cache_creation_input_tokens").filter(|&n| n > 0) {
+                        c.usage.cache_write_tokens = cw;
+                    }
                 }
             }
         }

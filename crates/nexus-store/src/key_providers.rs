@@ -27,6 +27,8 @@ pub enum ApiFormat {
     OpenaiChat,
     /// OpenAI Responses。
     OpenaiResponses,
+    /// Google Gemini (`generateContent` / `streamGenerateContent`)。
+    Gemini,
 }
 
 impl ApiFormat {
@@ -35,6 +37,7 @@ impl ApiFormat {
             ApiFormat::Anthropic => "anthropic",
             ApiFormat::OpenaiChat => "openai_chat",
             ApiFormat::OpenaiResponses => "openai_responses",
+            ApiFormat::Gemini => "gemini",
         }
     }
 
@@ -43,6 +46,7 @@ impl ApiFormat {
             "anthropic" => Ok(ApiFormat::Anthropic),
             "openai_chat" => Ok(ApiFormat::OpenaiChat),
             "openai_responses" => Ok(ApiFormat::OpenaiResponses),
+            "gemini" => Ok(ApiFormat::Gemini),
             other => Err(AppError::internal(format!("未知的 API 格式：{other}"))),
         }
     }
@@ -159,20 +163,71 @@ fn has_version_segment(base: &str) -> bool {
     })
 }
 
+/// Gemini 格式的基地址：地址里带了版本段（如 `/v1beta`、`/v1`）就原样接；没带则默认补 `/v1beta`。
+pub fn gemini_base(base_url: &str) -> String {
+    let root = base_url.trim().trim_end_matches('/');
+    if has_version_segment(root) {
+        root.to_string()
+    } else {
+        format!("{root}/v1beta")
+    }
+}
+
+/// Gemini 模型推理地址：`{gemini_base}/models/{model}:{generateContent|streamGenerateContent?alt=sse}`。
+pub fn gemini_model_endpoint(base_url: &str, model: &str, stream: bool) -> String {
+    let base = gemini_base(base_url);
+    let clean = bare_model(model);
+    let clean = clean.strip_prefix("models/").unwrap_or(clean);
+    let action = if stream {
+        "streamGenerateContent?alt=sse"
+    } else {
+        "generateContent"
+    };
+    format!("{base}/models/{clean}:{action}")
+}
+
 /// 这家供应商某一类请求的完整地址。
 ///
 /// Anthropic 的根地址后面固定是 `/v1/messages`（`normalize_base_url` 已经去掉了多余的 `/v1`）；
 /// OpenAI 两种格式的地址是 SDK 里的 base URL：带了版本段就原样接，没带补 `/v1`——智谱的
 /// `/api/paas/v4`、Gemini 的 `/v1beta/openai` 这种不是 `/v1` 的都照写。
 pub fn endpoint(base_url: &str, format: ApiFormat, kind: Endpoint) -> String {
-    let root = base_url.trim().trim_end_matches('/');
+    let trimmed = base_url.trim();
+    let (exact_root, raw_root) = match trimmed.strip_suffix('#') {
+        Some(stripped) => (true, stripped),
+        None => (false, trimmed),
+    };
+    let root = raw_root.trim_end_matches('/');
     match format {
         ApiFormat::Anthropic => match kind {
-            Endpoint::Chat => format!("{root}/v1/messages"),
-            Endpoint::Models => format!("{root}/v1/models"),
+            Endpoint::Chat => {
+                if exact_root {
+                    format!("{root}/messages")
+                } else {
+                    format!("{root}/v1/messages")
+                }
+            }
+            Endpoint::Models => {
+                if exact_root {
+                    format!("{root}/models")
+                } else {
+                    format!("{root}/v1/models")
+                }
+            }
         },
+        ApiFormat::Gemini => {
+            let base = if exact_root {
+                root.to_string()
+            } else {
+                gemini_base(root)
+            };
+            match kind {
+                Endpoint::Models => format!("{base}/models"),
+                Endpoint::Chat => format!("{base}/models/gemini-2.5-flash:generateContent"),
+            }
+        }
         ApiFormat::OpenaiChat | ApiFormat::OpenaiResponses => {
-            let base = if has_version_segment(root) {
+            let base = if exact_root || has_version_segment(root) {
                 root.to_string()
             } else {
                 format!("{root}/v1")
@@ -410,6 +465,12 @@ pub fn normalize_base_url(raw: &str, format: ApiFormat) -> Result<String> {
             s.truncate(s.len() - tail.len());
             s = s.trim_end_matches('/').to_string();
             break;
+        }
+    }
+    if format == ApiFormat::Gemini {
+        if let Some(pos) = s.to_ascii_lowercase().find("/models/") {
+            s.truncate(pos);
+            s = s.trim_end_matches('/').to_string();
         }
     }
     if format == ApiFormat::Anthropic && s.to_ascii_lowercase().ends_with("/v1") {

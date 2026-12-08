@@ -47,6 +47,16 @@ export function ChannelLogo({ id, size = 13 }: { id: string; size?: number }) {
     qoder: "qoder",
     claude: "anthropic",
     antigravity: "google",
+    doubao: "bytedance",
+    workbuddy: "tencent",
+    copilot: "github",
+    trae: "trae",
+    tabbit: "tabbit",
+    quick: "aws",
+    "kimi-work": "moonshot",
+    "minimax-code": "minimax",
+    stepcode: "stepfun",
+    catpaw: "meituan",
     "gemini-web": "google",
   };
   const v = vendor[id];

@@ -140,21 +140,37 @@ export function BundleModal({
     }
   }
 
-  function downloadExportJson() {
-    if (!exported || exported.total === 0) return;
-    const stamp = new Date().toISOString().slice(0, 10);
-    const prefix = format === "sub2api" ? "sub2api-data" : "nexus-accounts";
-    const suffix = scope === "current" ? `-${currentPlatform}` : "";
-    const filename = `${prefix}${suffix}-${stamp}.json`;
-    const blob = new Blob([exported.json], { type: "application/json;charset=utf-8" });
+  function triggerBlobDownload(filename: string, content: string) {
+    const safeName = filename.replace(/[\\/]/g, "_");
+    const blob = new Blob([content], { type: "application/json;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = filename;
+    a.download = safeName;
     document.body.appendChild(a);
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
+  }
+
+  function downloadExportJson() {
+    if (!exported || exported.total === 0) return;
+    if (format === "cpa" && exported.files && exported.files.length > 0) {
+      for (const f of exported.files) {
+        triggerBlobDownload(f.filename, f.json);
+      }
+      if (exported.files.length === 1) {
+        toast.ok(`已下载 ${exported.files[0]?.filename}`);
+      } else {
+        toast.ok(`已下载 ${exported.files.length} 个凭证文件，可直接放入 CPA auth-dir 目录`);
+      }
+      return;
+    }
+    const stamp = new Date().toISOString().slice(0, 10);
+    const prefix = format === "sub2api" ? "sub2api-data" : "nexus-accounts";
+    const suffix = scope === "current" ? `-${currentPlatform}` : "";
+    const filename = `${prefix}${suffix}-${stamp}.json`;
+    triggerBlobDownload(filename, exported.json);
     toast.ok(`已下载 ${filename}`);
   }
 
@@ -203,7 +219,11 @@ export function BundleModal({
               onClick={downloadExportJson}
             >
               <Icon name="export" size={13} />
-              <span>下载 .json 文件</span>
+              <span>
+                {format === "cpa" && (exported?.files?.length ?? 0) > 1
+                  ? `下载 ${exported?.files?.length} 个 .json 文件`
+                  : "下载 .json 文件"}
+              </span>
             </button>
           </>
         )
@@ -317,6 +337,7 @@ export function BundleModal({
                   items={[
                     { value: "nexus", label: "Nexus 标准包" },
                     { value: "sub2api", label: "sub2api 兼容包" },
+                    { value: "cpa", label: "CPA 凭证文件" },
                   ]}
                   onChange={setFormat}
                 />
@@ -349,6 +370,9 @@ export function BundleModal({
                 <div className="bdl-summary">
                   <span>
                     共 <strong>{exported.total}</strong> 个可导出账号
+                    {(exported.skipped ?? 0) > 0
+                      ? `（已跳过当前格式不支持的 ${exported.skipped} 个）`
+                      : ""}
                   </span>
                   <span className="bdl-chips">
                     {Object.entries(exported.byPlatform).map(([p, n]) => (
@@ -365,7 +389,11 @@ export function BundleModal({
                   value={exported.json}
                 />
                 <div className="bdl-cli-tip mono">
-                  服务端极简同步：nexusd import ./nexus-accounts.json
+                  {format === "cpa"
+                    ? "批量导出到目录：nexusd export --format cpa -o ./auth-dir/"
+                    : format === "sub2api"
+                      ? "导出到文件：nexusd export --format sub2api -o ./sub2api-data.json"
+                      : "服务端同步：nexusd import ./nexus-accounts.json"}
                 </div>
               </>
             ) : null}

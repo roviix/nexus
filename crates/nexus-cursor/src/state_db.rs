@@ -59,13 +59,15 @@ pub const IDENTITY_KEYS: [&str; 2] = ["cursorAuth/cachedEmail", "cursorAuth/cach
 /// 库里所有登录态键的公共前缀。用来找出已知键表**之外**的 `cursorAuth/*` 键。
 pub const AUTH_PREFIX: &str = "cursorAuth/";
 
-/// Cursor 3.21.13 的 `workbench.desktop.main.js` 里出现过的全部 `cursorAuth/*` 键，
-/// 加上 `cachedUserId`（这个版本已经不读写它，但旧版本会把它留在盘上）。
+/// Grok Build 桌面端未来可能迁出的登录态键前缀。只用于键名漂移监测，不主动写入。
+pub const EXTRA_AUTH_PREFIXES: [&str; 3] = ["grokAuth/", "grokBuildAuth/", "buildAuth/"];
+
+/// Cursor 3.21.13 ～ Grok Build 3.33.23 的 `workbench.desktop.main.js` 与实机 `state.vscdb` 里
+/// 出现过的全部 `cursorAuth/*` 键，加上旧版残留键（`cachedUserId` / `authId` / `userId`）。
 ///
 /// 这不是写入白名单。[`AUTH_KEYS`] 才是切号会写、会清的那几把。BYOK 钥匙、团队 id、
-/// 引导日期留在这里，是为了让一台登出后还留着它们的机器**不要**被当成「键名改了」。
-/// 对照来源是本机 Cursor 3.21.13（`e44a49c17e33`）的 bundle 字符串，不是猜测。
-pub const KNOWN_AUTH_KEYS: [&str; 21] = [
+/// 引导日期、Grok Build 3.33 的会话与隔离部署键留在这里，是为了让它们**不要**被误判成「键名改了」。
+pub const KNOWN_AUTH_KEYS: [&str; 30] = [
     "cursorAuth/accessToken",
     "cursorAuth/refreshToken",
     "cursorAuth/cachedEmail",
@@ -87,6 +89,32 @@ pub const KNOWN_AUTH_KEYS: [&str; 21] = [
     "cursorAuth/azureApiKey",
     "cursorAuth/bedrockAccessKey",
     "cursorAuth/bedrockSecretKey",
+    // Grok Build 3.33+ 新增及旧版切号常见残留键
+    "cursorAuth/authId",
+    "cursorAuth/userId",
+    "cursorAuth/activeDeploymentId",
+    "cursorAuth/dpopJkt",
+    "cursorAuth/xaiBrowserSession",
+    "cursorAuth/xaiBrowserRefreshLease",
+    "cursorAuth/hasInvalidatedMembershipForUnifiedSemanticsV2",
+    "cursorAuth/unifiedV2MembershipRefreshPending",
+    "cursorAuth/storedServerBackendUrl",
+];
+
+/// 切号（`clear_first = true`）或清登录态时必须一并清理的旧账号会话残留键。
+///
+/// 这些键与具体登录会话强绑定（DPoP 密钥指纹、xAI 浏览器会话租约、部署隔离 ID、旧版 authId/userId）。
+/// 不清干净会导致切到新号后 Grok Build 3.33 仍带着上一个号的会话上下文或展示错乱。
+pub const STALE_AUTH_KEYS: [&str; 9] = [
+    "cursorAuth/authId",
+    "cursorAuth/userId",
+    "cursorAuth/activeDeploymentId",
+    "cursorAuth/dpopJkt",
+    "cursorAuth/xaiBrowserSession",
+    "cursorAuth/xaiBrowserRefreshLease",
+    "cursorAuth/unifiedV2MembershipRefreshPending",
+    "secret://cursorAuth/xaiBrowserSession",
+    "secret://cursorAuth/dpopKey",
 ];
 
 /// 热切之后要**补写**的那几个键：账号在界面上「叫什么、什么档」的缓存。
@@ -365,10 +393,15 @@ impl SchemaCheck {
             return None;
         }
         if !self.db_present {
-            return Some("没找到 Cursor 的登录态库，切号功能不可用。".to_string());
+            return Some(
+                "没找到 Grok Build 桌面端（Cursor）的登录态库，切号功能不可用。".to_string(),
+            );
         }
         if !self.table_present {
-            return Some("Cursor 的登录态库里没有 ItemTable，结构与预期不符。".to_string());
+            return Some(
+                "Grok Build 桌面端（Cursor）的登录态库里没有 ItemTable，结构与预期不符。"
+                    .to_string(),
+            );
         }
         let missing: Vec<&str> = REQUIRED_KEYS
             .iter()
@@ -376,9 +409,9 @@ impl SchemaCheck {
             .filter(|k| !self.present_keys.iter().any(|p| p == k))
             .collect();
         Some(format!(
-            "Cursor 读不到 {}，库里却有{}这样没见过的键 —— 它升级后改了键名。\
-             照旧写老键名的话，Cursor 会仍然登着原来的号，而这边报「切换成功」，\
-             所以切号先降级为只读。把这句话连同 Cursor 版本（{}）报给我们即可适配。",
+            "读不到 {}，库里却有{}这样没见过的键 —— 编辑器升级后改了键名。\
+             照旧写老键名的话，Grok Build 桌面端（Cursor）会仍然登着原来的号，而这边报「切换成功」，\
+             所以切号先降级为只读。把这句话连同客户端版本（{}）报给我们即可适配。",
             missing.join("、"),
             preview(&self.drift_auth_keys),
             self.cursor_version.as_deref().unwrap_or("未知")
@@ -426,9 +459,12 @@ impl StateDb {
         if !self.exists() {
             return Err(AppError::new(
                 ErrorCode::CursorNotFound,
-                format!("没找到 Cursor 状态库：{}", self.path.display()),
+                format!(
+                    "没找到 Grok Build 桌面端（Cursor）状态库：{}",
+                    self.path.display()
+                ),
             )
-            .with_hint("确认 Cursor 已安装并至少登录过一次。"));
+            .with_hint("确认 Grok Build 桌面端（或 Cursor）已安装并至少登录过一次。"));
         }
         // 读也用读写方式打开，再立刻钉上 `query_only`。
         //
@@ -457,9 +493,9 @@ impl StateDb {
         let conn = Connection::open_with_flags(&self.path, flags).map_err(|err| {
             AppError::new(
                 ErrorCode::Database,
-                format!("打开 Cursor 状态库失败：{err}"),
+                format!("打开 Grok Build 桌面端（Cursor）状态库失败：{err}"),
             )
-            .with_hint("如果 Cursor 正在运行，先退出它再试。")
+            .with_hint("如果编辑器正在运行，先退出它再试。")
         })?;
         // Cursor 的 helper 进程退出后还会攥着 WAL 锁一小会儿。默认行为是立刻返回
         // SQLITE_BUSY，那会让切号在最后一步毫无必要地失败；等两秒足够它放手。
@@ -467,8 +503,11 @@ impl StateDb {
         Ok(conn)
     }
 
-    /// 读整套 auth 键（**含明文 token**）。备份、以及「收录当前登录的号」用它。
-    pub fn read_auth(&self) -> Result<AuthBundle> {
+    /// 读整套 auth 键的原始盘面值（不触发系统钥匙串解密）。
+    ///
+    /// 供 `current_account()` 与 `check()` 使用：这两处只需邮箱、档位和「键在不在」，
+    /// 不需要解开 Grok Build 3.33+ 的 `cursor-safe-storage:v1:` 密文，避免启动或打开页面时弹钥匙串授权框。
+    pub fn read_auth_raw(&self) -> Result<AuthBundle> {
         let conn = self.open(true)?;
         let mut stmt = conn
             .prepare("SELECT value FROM ItemTable WHERE key = ?1")
@@ -489,9 +528,36 @@ impl StateDb {
         Ok(bundle)
     }
 
+    /// 读整套 auth 键（**含明文 token**）。备份、收录、网关复用以及热切确认用它。
+    ///
+    /// Grok Build / Cursor 3.33+ 会把 `accessToken` / `refreshToken` 用 Electron `safeStorage`
+    /// 加密成 `cursor-safe-storage:v1:<base64>` 落盘；这里在遇到该前缀时透明解密回 JWT 明文。
+    /// 若系统钥匙串暂时不可用，保留原始密文不报错（写回库时桌面端同样能原生读懂该密文）。
+    pub fn read_auth(&self) -> Result<AuthBundle> {
+        let raw = self.read_auth_raw()?;
+        let mut decoded = AuthBundle::new();
+        for key in AUTH_KEYS {
+            let Some(val) = raw.get(key) else {
+                continue;
+            };
+            if REQUIRED_KEYS.contains(&key) && crate::safe_storage::is_safe_storage_value(val) {
+                if let Some(plain) = crate::safe_storage::decode_if_encrypted(val) {
+                    decoded.insert(key, plain);
+                    continue;
+                }
+                tracing::warn!(
+                    key,
+                    "读到 Electron safeStorage 密文但未能解密，保留原密文（写回时新版桌面端仍可识别）"
+                );
+            }
+            decoded.insert(key, val);
+        }
+        Ok(decoded)
+    }
+
     /// 当前登录的号，只要能公开的部分。没登录返回 `None`。
     pub fn current_account(&self) -> Result<Option<AuthSummary>> {
-        let bundle = self.read_auth()?;
+        let bundle = self.read_auth_raw()?;
         Ok(bundle.email().map(|_| bundle.summary()))
     }
 
@@ -522,7 +588,7 @@ impl StateDb {
         if !check.table_present {
             return check;
         }
-        if let Ok(bundle) = self.read_auth() {
+        if let Ok(bundle) = self.read_auth_raw() {
             check.present_keys = bundle.keys().map(str::to_string).collect();
             check.missing_keys = AUTH_KEYS
                 .iter()
@@ -538,9 +604,9 @@ impl StateDb {
 
     /// 把一套 auth 键写进去。**调用方必须先确保 Cursor 已退出。**
     ///
-    /// `clear_first`：先删掉白名单里的全部键再写。切号必须开 —— 目标号没有的字段
-    /// 不该残留上一个号的值。清和写在**同一事务**里：中途进程被杀，库要么是切换前、
-    /// 要么是切换后，不存在未登录的中间态（§5.1）。
+    /// `clear_first`：先删掉白名单里的全部键与旧会话残留键（[`STALE_AUTH_KEYS`]）再写。
+    /// 切号必须开 —— 目标号没有的字段与上一个号的 DPoP / xAI 浏览器会话不该残留。
+    /// 清和写在**同一事务**里：中途进程被杀，库要么是切换前、要么是切换后，不存在未登录的中间态（§5.1）。
     pub fn write_auth(&self, bundle: &AuthBundle, clear_first: bool) -> Result<usize> {
         if bundle.is_empty() {
             return Err(AppError::new(
@@ -557,7 +623,7 @@ impl StateDb {
                 let mut del = tx
                     .prepare("DELETE FROM ItemTable WHERE key = ?1")
                     .map_err(|err| schema_error(err, &self.path))?;
-                for key in AUTH_KEYS {
+                for key in AUTH_KEYS.iter().chain(STALE_AUTH_KEYS.iter()) {
                     del.execute([key])
                         .map_err(|err| schema_error(err, &self.path))?;
                 }
@@ -616,7 +682,7 @@ impl StateDb {
         Ok((written, removed))
     }
 
-    /// 清掉 auth 键 = 回到未登录态。
+    /// 清掉 auth 键与旧会话残留键 = 回到未登录态。
     pub fn clear_auth(&self) -> Result<()> {
         let mut conn = self.open(false)?;
         let tx = conn
@@ -626,7 +692,7 @@ impl StateDb {
             let mut del = tx
                 .prepare("DELETE FROM ItemTable WHERE key = ?1")
                 .map_err(|err| schema_error(err, &self.path))?;
-            for key in AUTH_KEYS {
+            for key in AUTH_KEYS.iter().chain(STALE_AUTH_KEYS.iter()) {
                 del.execute([key])
                     .map_err(|err| schema_error(err, &self.path))?;
             }
@@ -870,18 +936,24 @@ impl StateDb {
 pub const STORAGE_KEY_APPLICATION_USER: &str =
     "src.vs.platform.reactivestorage.browser.reactiveStorageServiceImpl.persistentStorage.applicationUser";
 
-/// 已知键表之外的 `cursorAuth/*` 键，以及其中像是「token 被改了名」的子集。
+/// 已知键表之外的 `cursorAuth/*`（以及未来可能的 `grokAuth/*` / `grokBuildAuth/*` / `buildAuth/*`）键，
+/// 以及其中像是「token 被改了名」的子集。
 ///
 /// 查不动时两边都是空的：**拿不到实证就不拦**。
 fn classify_auth_keys(conn: &Connection) -> (Vec<String>, Vec<String>) {
-    let Ok(mut stmt) =
-        conn.prepare("SELECT key, value FROM ItemTable WHERE key LIKE ?1 ORDER BY key")
-    else {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT key, value FROM ItemTable \
+         WHERE key LIKE ?1 OR key LIKE ?2 OR key LIKE ?3 OR key LIKE ?4 \
+         ORDER BY key",
+    ) else {
         return (Vec::new(), Vec::new());
     };
     // `/` 在 LIKE 里没有特殊含义，前缀里也没有 `%` / `_`，不需要 ESCAPE。
-    let pattern = format!("{AUTH_PREFIX}%");
-    let Ok(rows) = stmt.query_map([pattern], |row| {
+    let p0 = format!("{AUTH_PREFIX}%");
+    let p1 = format!("{}%", EXTRA_AUTH_PREFIXES[0]);
+    let p2 = format!("{}%", EXTRA_AUTH_PREFIXES[1]);
+    let p3 = format!("{}%", EXTRA_AUTH_PREFIXES[2]);
+    let Ok(rows) = stmt.query_map([&p0, &p1, &p2, &p3], |row| {
         let key: String = row.get(0)?;
         let value = row.get_ref(1).map(text_of)?;
         Ok((key, value))
@@ -911,7 +983,7 @@ fn is_renamed_token_key(key: &str, value: Option<&str>) -> bool {
     if key.to_ascii_lowercase().contains("token") {
         return true;
     }
-    value.is_some_and(looks_like_jwt)
+    value.is_some_and(|v| looks_like_jwt(v) || crate::safe_storage::is_safe_storage_value(v))
 }
 
 /// 三段、头一段以 `eyJ` 开头。不验签名，只用来认出「这格里躺着一把 JWT」。
@@ -947,17 +1019,23 @@ fn schema_error(err: rusqlite::Error, path: &Path) -> AppError {
     if text.contains("no such table") || text.contains("no such column") {
         return AppError::new(
             ErrorCode::CursorSchemaDrift,
-            format!("Cursor 状态库的结构与预期不符：{text}"),
+            format!("Grok Build 桌面端（Cursor）状态库的结构与预期不符：{text}"),
         )
-        .with_hint("Cursor 可能升级后改了存储结构。切号功能已停用，等待适配。");
+        .with_hint("编辑器可能升级后改了存储结构。切号功能已停用，等待适配。");
     }
     if text.contains("locked") || text.contains("busy") {
-        return AppError::new(ErrorCode::CursorRunning, "Cursor 状态库被占用。")
-            .with_hint("先完全退出 Cursor 再重试。");
+        return AppError::new(
+            ErrorCode::CursorRunning,
+            "Grok Build 桌面端（Cursor）状态库被占用。",
+        )
+        .with_hint("先完全退出编辑器再重试。");
     }
     AppError::new(
         ErrorCode::Database,
-        format!("读写 Cursor 状态库失败（{}）：{text}", path.display()),
+        format!(
+            "读写 Grok Build 桌面端（Cursor）状态库失败（{}）：{text}",
+            path.display()
+        ),
     )
 }
 
@@ -1488,5 +1566,83 @@ mod tests {
         db.add_custom_model("deepseek-r1").unwrap();
         let models = db.read_custom_models().unwrap();
         assert_eq!(models, vec!["gpt-5.6-luna", "deepseek-r1"]);
+    }
+
+    #[test]
+    fn grok_auth_prefix_drift_is_detected_only_when_cursor_tokens_are_absent() {
+        let (_dir, db) = fixture();
+        let conn = Connection::open(db.path()).unwrap();
+        conn.execute(
+            "INSERT INTO ItemTable (key, value) VALUES ('grokAuth/accessToken', 'eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1In0.sig')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        // cursorAuth token 缺失且出现 grokAuth/accessToken 时应拦截，防误判切换成功。
+        let check = db.check(Some("3.35.0".into()));
+        assert!(!check.writable());
+        assert_eq!(check.drift_auth_keys, vec!["grokAuth/accessToken"]);
+
+        // 若 cursorAuth/* 必需 token 仍在，不误拦正常切号。
+        db.write_auth(&full_bundle("a@example.com"), false).unwrap();
+        let check_with_tokens = db.check(Some("3.35.0".into()));
+        assert!(check_with_tokens.writable());
+    }
+
+    #[test]
+    fn grok_build_333_known_keys_do_not_trigger_drift_and_stale_keys_are_cleared_on_switch() {
+        let (_dir, db) = fixture();
+        db.write_auth(&full_bundle("old@example.com"), true)
+            .unwrap();
+        for key in [
+            "cursorAuth/authId",
+            "cursorAuth/userId",
+            "cursorAuth/activeDeploymentId",
+            "cursorAuth/dpopJkt",
+            "cursorAuth/xaiBrowserSession",
+            "cursorAuth/xaiBrowserRefreshLease",
+            "cursorAuth/hasInvalidatedMembershipForUnifiedSemanticsV2",
+            "cursorAuth/unifiedV2MembershipRefreshPending",
+            "cursorAuth/storedServerBackendUrl",
+            "secret://cursorAuth/xaiBrowserSession",
+        ] {
+            put_raw(&db, key, "old-session-value");
+        }
+
+        let check = db.check(Some("3.33.23".into()));
+        assert!(check.writable());
+        assert!(
+            check.unknown_auth_keys.is_empty(),
+            "Grok Build 3.33 已知键不应被报为陌生键：{:?}",
+            check.unknown_auth_keys
+        );
+
+        let mut next = AuthBundle::new();
+        next.insert("cursorAuth/accessToken", "new-access");
+        next.insert("cursorAuth/refreshToken", "new-refresh");
+        next.insert("cursorAuth/cachedEmail", "new@example.com");
+        db.write_auth(&next, true).unwrap();
+
+        let conn = Connection::open(db.path()).unwrap();
+        for stale in STALE_AUTH_KEYS {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM ItemTable WHERE key = ?1",
+                    [stale],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0, "切号时旧会话残留键 {stale} 必须被清干净");
+        }
+        // 后端地址与非会话标记仍保留不动。
+        let kept_backend: String = conn
+            .query_row(
+                "SELECT value FROM ItemTable WHERE key = 'cursorAuth/storedServerBackendUrl'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept_backend, "old-session-value");
     }
 }
