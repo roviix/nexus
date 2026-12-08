@@ -186,6 +186,38 @@ try {
   assert.notEqual(missingBase.status, 0);
   assert.match(missingBase.stderr, /--base-url/);
 
+  // 仅 macOS 已公证、Windows 尚未签名时，清单如实记录平台各自的签名/公证状态。
+  const macOnlyOut = path.join(temporaryRoot, "mac-notarized-only");
+  const macOnlyRes = spawnSync(
+    process.execPath,
+    [
+      path.join(scriptDirectory, "package-release.mjs"),
+      "--input",
+      inputDirectory,
+      "--output",
+      macOnlyOut,
+      "--version",
+      "0.1.0",
+      "--base-url",
+      "https://github.com/example/nexus/releases/download/v0.1.0",
+      "--preview",
+      "--macos-notarized",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(macOnlyRes.status, 0, macOnlyRes.stderr || macOnlyRes.stdout);
+  const macOnlyManifest = JSON.parse(
+    await fs.readFile(path.join(macOnlyOut, "release.json"), "utf8"),
+  );
+  assert.equal(
+    macOnlyManifest.artifacts.find((a) => a.platform === "macos").notarized,
+    true,
+  );
+  assert.equal(
+    macOnlyManifest.artifacts.find((a) => a.platform === "windows").codeSigned,
+    false,
+  );
+
   console.log("release packaging regression passed");
 } finally {
   await fs.rm(temporaryRoot, { recursive: true, force: true });

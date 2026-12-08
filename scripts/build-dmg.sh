@@ -1,21 +1,17 @@
 #!/usr/bin/env bash
-# 打一份 macOS DMG（本机签名，自用）。
+# 打一份 macOS DMG（本机签名 / 可选苹果公证）。
 #
-#   scripts/build-dmg.sh              # 构建 + 签名 + 校验，打印产物路径
-#   scripts/build-dmg.sh --install    # 再把 Nexus.app 装进 /Applications（会先退出正在跑的 Nexus）
-#   scripts/build-dmg.sh --open       # 构建完在访达里选中 dmg
-#   NEXUS_NO_SIGN=1 scripts/build-dmg.sh   # 不签名（只为排障；不签的包拿不到「App 管理」权限）
+#   scripts/build-dmg.sh                       # 本机架构构建 + 签名 + 校验
+#   scripts/build-dmg.sh --install             # 构建完装进 /Applications（先优雅退出旧进程）
+#   scripts/build-dmg.sh --notarize            # Developer ID 签名 + 苹果公证 + 装订票据 + Gatekeeper 校验
+#   scripts/build-dmg.sh --universal --notarize # 打 Apple Silicon + Intel 通用公证分发包
+#   scripts/build-dmg.sh --open                # 构建完在访达里选中 dmg
+#   NEXUS_NO_SIGN=1 scripts/build-dmg.sh       # 不签名（只为排障）
 #
-# 做的事：前端 typecheck + vite build（tauri 的 beforeBuildCommand）→ cargo release 编译 →
-# 用本机签名身份（scripts/macos-signing-identity.sh 挑：Developer ID > Apple Development > 自签）
-# 给 .app 签名 → 出 app + dmg（不出 nsis/msi，省时间）→ 校验签名并打印 designated requirement。
-# 产物在 target/release/bundle/dmg/。首次或清过 target 后要编全量 Rust，十来分钟；
-# 之后是增量，一两分钟。
-#
-# 「签名」在这里解决的是一件具体的事：macOS「App 管理」权限（Sand 补丁改 Cursor.app 要用）
-# 绑在申请方的 designated requirement 上，没签名的包算不出它，弹窗点了允许也存不住。用证书签
-# 之后 requirement 跨版本稳定，授权一次以后更新照旧有效。不做公证：Gatekeeper 对本机构建、
-# 本机安装的包不设卡；拷去别的机器仍会被拦，对外发布走 .github/workflows/release.yml 那条路。
+# 公证凭据（--notarize 时按以下优先级三选一）：
+#   1. APPLE_NOTARY_PROFILE（推荐：用 `xcrun notarytool store-credentials` 存进本机钥匙串的名字）
+#   2. APPLE_API_KEY + APPLE_API_ISSUER + (APPLE_API_KEY_PATH 或 APPLE_API_KEY_P8_BASE64)
+#   3. APPLE_ID + APPLE_PASSWORD（App 专用密码）+ APPLE_TEAM_ID
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,11 +19,15 @@ desktop="$(cd "$here/.." && pwd)"
 app="$desktop/apps/desktop"
 install=0
 open_after=0
+notarize=0
+universal=0
 for arg in "$@"; do
   case "$arg" in
     --install) install=1 ;;
     --open) open_after=1 ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    --notarize) notarize=1 ;;
+    --universal) universal=1 ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
     *) echo "不认识的参数：$arg" >&2; exit 2 ;;
   esac
 done
@@ -36,6 +36,11 @@ need() { command -v "$1" >/dev/null 2>&1 || { echo "缺 $1" >&2; exit 2; }; }
 need node
 need npm
 need cargo
+if [ "$notarize" = 1 ]; then
+  need xcrun
+  need codesign
+  need spctl
+fi
 
 # 磁盘：看 cargo 真正写的那卷（CARGO_TARGET_DIR 或 desktop/target，含 symlink），
 # 不是仓库所在盘。release 增量一般要 2–3 GB 余量，低于 4 GB 先提醒。
@@ -50,15 +55,67 @@ fi
 
 [ -d "$app/node_modules" ] || (cd "$app" && npm install)
 
-# 签名身份。Tauri 的 bundler 读 APPLE_SIGNING_IDENTITY 决定要不要 codesign；没有 APPLE_ID /
-# APPLE_API_KEY 这些就不会去公证，这正是我们要的。
+# 清理临时解码的 App Store Connect .p8 密钥文件。
+tmp_notary_key=""
+cleanup() {
+  if [ -n "$tmp_notary_key" ] && [ -f "$tmp_notary_key" ]; then
+    rm -f "$tmp_notary_key"
+  fi
+}
+trap cleanup EXIT
+
+# 签名身份。Tauri 的 bundler 读 APPLE_SIGNING_IDENTITY 决定要不要 codesign。
 identity=""
-if [ "${NEXUS_NO_SIGN:-}" != "1" ]; then
+if [ "${NEXUS_NO_SIGN:-}" = "1" ]; then
+  if [ "$notarize" = 1 ]; then
+    echo "错误：--notarize 不能与 NEXUS_NO_SIGN=1 同时使用。" >&2
+    exit 2
+  fi
+  echo "· NEXUS_NO_SIGN=1：不签名（这份包拿不到「App 管理」权限）"
+else
   identity="$("$here/macos-signing-identity.sh")"
   export APPLE_SIGNING_IDENTITY="$identity"
   echo "· 签名身份：$identity"
-else
-  echo "· NEXUS_NO_SIGN=1：不签名（这份包拿不到「App 管理」权限）"
+fi
+
+# 公证前预检：确认证书是 Developer ID Application，且至少提供了一组 notarytool 凭据。
+notary_args=()
+if [ "$notarize" = 1 ]; then
+  case "$identity" in
+    "Developer ID Application:"*) ;;
+    *)
+      echo "错误：苹果公证必须使用「Developer ID Application」证书，当前身份是：$identity" >&2
+      echo "请在钥匙串导入 Developer ID Application 证书，或设置 NEXUS_SIGNING_IDENTITY。" >&2
+      exit 2
+      ;;
+  esac
+  if [ -n "${APPLE_NOTARY_PROFILE:-}" ]; then
+    notary_args=(--keychain-profile "$APPLE_NOTARY_PROFILE")
+    echo "· 公证凭据：钥匙串配置 $APPLE_NOTARY_PROFILE"
+  elif [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ] && { [ -n "${APPLE_API_KEY_PATH:-}" ] || [ -n "${APPLE_API_KEY_P8_BASE64:-}" ]; }; then
+    key_path="${APPLE_API_KEY_PATH:-}"
+    if [ -z "$key_path" ]; then
+      tmp_notary_key="$(mktemp "${TMPDIR:-/tmp}/nexus-notary-key.XXXXXX.p8")"
+      chmod 600 "$tmp_notary_key"
+      printf '%s' "$APPLE_API_KEY_P8_BASE64" | base64 --decode > "$tmp_notary_key"
+      key_path="$tmp_notary_key"
+    fi
+    if [ ! -f "$key_path" ]; then
+      echo "错误：找不到 App Store Connect API 密钥文件：$key_path" >&2
+      exit 2
+    fi
+    notary_args=(--key "$key_path" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER")
+    echo "· 公证凭据：App Store Connect API Key ($APPLE_API_KEY)"
+  elif [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+    notary_args=(--apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID")
+    echo "· 公证凭据：Apple ID ($APPLE_ID / Team $APPLE_TEAM_ID)"
+  else
+    echo "错误：开启了 --notarize，但没有找到公证凭据。" >&2
+    echo "推荐执行一次以下命令把凭据存进本机钥匙串：" >&2
+    echo "  xcrun notarytool store-credentials \"nexus-notary\" --apple-id <邮箱> --team-id C745B5N97F --password <App专用密码>" >&2
+    echo "然后运行：APPLE_NOTARY_PROFILE=nexus-notary scripts/build-dmg.sh --notarize" >&2
+    exit 2
+  fi
 fi
 
 # 上一版 DMG 还挂着（双击打开过）会让 bundle_dmg.sh 撞同名卷而失败，先卸掉；
@@ -68,14 +125,27 @@ if [ -d /Volumes/Nexus ]; then
   hdiutil detach /Volumes/Nexus -force >/dev/null 2>&1 || true
 fi
 rm -f "$desktop"/target/release/bundle/macos/rw.*.dmg
+rm -f "$desktop"/target/universal-apple-darwin/release/bundle/macos/rw.*.dmg
 
 # 要 app 和 dmg 两种：只要 dmg 的话 Tauri 打完会把中间的 Nexus.app 清掉，
-# 后面的签名校验和 --install 都要用它。
-echo "▶ tauri build --bundles app dmg（$(date '+%H:%M:%S')）"
-(cd "$app" && npm run build -- --bundles app dmg)
+# 后面的签名校验、公证装订和 --install 都要用它。
+# 若由本脚本负责最后统一对 DMG 做公证并装订票据，先屏蔽 Tauri 内置的旧式自动公证，避免重复提交两次。
+build_cmd=(npm run build -- --bundles app dmg)
+bundle_base="$desktop/target/release/bundle"
+if [ "$universal" = 1 ]; then
+  build_cmd=(npm run build -- --target universal-apple-darwin --bundles app dmg)
+  bundle_base="$desktop/target/universal-apple-darwin/release/bundle"
+fi
 
-dmg=$(ls -t "$desktop"/target/release/bundle/dmg/*.dmg 2>/dev/null | head -1 || true)
-bundle="$desktop/target/release/bundle/macos/Nexus.app"
+echo "▶ tauri build ${build_cmd[*]}（$(date '+%H:%M:%S')）"
+(
+  cd "$app"
+  unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH
+  "${build_cmd[@]}"
+)
+
+dmg=$(ls -t "$bundle_base"/dmg/*.dmg 2>/dev/null | head -1 || true)
+bundle="$bundle_base/macos/Nexus.app"
 if [ -z "$dmg" ] || [ ! -d "$bundle" ]; then
   echo "没找到 dmg / app 产物，看上面的构建输出。" >&2
   exit 1
@@ -96,6 +166,21 @@ if [ -n "$identity" ]; then
   echo "  （requirement 不带 cdhash、绑到证书 / Team ID，才是跨版本稳定的）"
 else
   echo "  未签名：首次打开若被 Gatekeeper 拦，右键 → 打开，或 xattr -dr com.apple.quarantine /Applications/Nexus.app"
+fi
+
+if [ "$notarize" = 1 ]; then
+  echo "▶ 签名 DMG 并提交苹果公证（notarytool）"
+  codesign --force --sign "$identity" --timestamp "$dmg"
+  xcrun notarytool submit "$dmg" "${notary_args[@]}" --wait
+  echo "▶ 装订公证票据（stapler）"
+  xcrun stapler staple "$dmg"
+  xcrun stapler staple "$bundle"
+  echo "▶ Gatekeeper 校验"
+  xcrun stapler validate "$dmg"
+  xcrun stapler validate "$bundle"
+  spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
+  spctl --assess --type execute --verbose=2 "$bundle"
+  echo "✔ 公证与票据装订全部通过（可安全对外分发，零 Gatekeeper 拦截）"
 fi
 
 if [ "$install" = 1 ]; then

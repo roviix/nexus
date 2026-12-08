@@ -12,7 +12,12 @@ function parseArguments(argv) {
   for (let index = 0; index < argv.length; index += 1) {
     const item = argv[index];
     if (!item.startsWith("--")) throw new Error(`无法识别的参数：${item}`);
-    if (item === "--verified-signed" || item === "--preview") {
+    if (
+      item === "--verified-signed" ||
+      item === "--preview" ||
+      item === "--macos-notarized" ||
+      item === "--windows-signed"
+    ) {
       flags.add(item);
       continue;
     }
@@ -68,6 +73,8 @@ const baseUrl = String(values.get("--base-url") || "").replace(/\/+$/, "");
 const notesFile = values.get("--notes-file");
 const verifiedSigned = flags.has("--verified-signed");
 const preview = flags.has("--preview");
+const macosNotarized = verifiedSigned || flags.has("--macos-notarized");
+const windowsSigned = verifiedSigned || flags.has("--windows-signed");
 const publishedAt = String(process.env.RELEASE_PUBLISHED_AT || new Date().toISOString());
 
 if (!values.get("--input") || !values.get("--output")) {
@@ -206,8 +213,8 @@ const releaseManifest = {
       size: macMetadata.size,
       sha256: macMetadata.sha256,
       md5: macMetadata.md5,
-      codeSigned: verifiedSigned,
-      notarized: verifiedSigned,
+      codeSigned: macosNotarized,
+      notarized: macosNotarized,
       minimumSystemVersion: "macOS 10.15+",
     },
     {
@@ -218,7 +225,7 @@ const releaseManifest = {
       size: windowsMetadata.size,
       sha256: windowsMetadata.sha256,
       md5: windowsMetadata.md5,
-      codeSigned: verifiedSigned,
+      codeSigned: windowsSigned,
       minimumSystemVersion: "Windows 10+ (64-bit)",
     },
   ],

@@ -79,10 +79,14 @@ jobs:
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
       # updater 清单默认指向本仓库的 latest Release；fork 时改这个变量即可。
       TAURI_UPDATER_ENDPOINT: ${{ vars.TAURI_UPDATER_ENDPOINT || format('https://github.com/{0}/releases/latest/download/latest.json', github.repository) }}
-      # 代码签名 / 公证证书是可选的：没配就出未签名包（用户首次打开需要手动放行）。
+      # 代码签名 / 公证证书是可选的：没配就出 ad-hoc 签名包（用户首次打开需要手动放行）。
+      # macOS 公证支持两种官方方式（优先 App Store Connect API Key，其次 Apple ID + 专用密码）：
       APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
       APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
       APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+      APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+      APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
       APPLE_ID: ${{ secrets.APPLE_ID }}
       APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -168,13 +172,67 @@ jobs:
             echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
             echo "没有 Apple 证书，ad-hoc 签名（App 管理能跨重启记住；换版本要再允许一次）。"
           fi
-          if [[ -z "${APPLE_ID:-}" ]]; then
+          if [[ -n "${APPLE_API_KEY:-}" && -n "${APPLE_API_ISSUER:-}" && -n "${APPLE_API_KEY_P8_BASE64:-}" ]]; then
+            key_path="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY}.p8"
+            printf '%s' "$APPLE_API_KEY_P8_BASE64" | base64 --decode > "$key_path"
+            chmod 600 "$key_path"
+            export APPLE_API_KEY_PATH="$key_path"
+            echo "APPLE_API_KEY_PATH=$key_path" >> "$GITHUB_ENV"
+            # 有 App Store Connect API Key 时走新式公证，清掉旧式 Apple ID 变量避免冲突。
             unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+          else
+            unset APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH
+            if [[ -z "${APPLE_ID:-}" ]]; then
+              unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+            fi
           fi
           npx tauri build \
             --target universal-apple-darwin \
             --bundles app,dmg \
             --config "$RUNNER_TEMP/tauri.release.conf.json"
+
+      - name: 签名、公证并装订 macOS DMG（有公证凭据时）
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          if [[ -z "${APPLE_CERTIFICATE:-}" ]]; then
+            echo "未配置 Apple 签名证书，跳过 DMG 公证。"
+            exit 0
+          fi
+          notary_args=()
+          if [[ -n "${APPLE_API_KEY:-}" && -n "${APPLE_API_ISSUER:-}" && -n "${APPLE_API_KEY_PATH:-}" ]]; then
+            notary_args=(--key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER")
+          elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
+            notary_args=(--apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID")
+          else
+            echo "已配置 Apple 证书但未配置公证凭据，跳过 DMG 公证。"
+            exit 0
+          fi
+          shopt -s nullglob
+          dmgs=(target/universal-apple-darwin/release/bundle/dmg/*.dmg)
+          test ${#dmgs[@]} -eq 1
+          dmg="${dmgs[0]}"
+          # Tauri 会在打包 .app.tar.gz 时顺手公证并装订 .app；这里把外层 .dmg 也签名、公证并装订，
+          # 确保用户从 GitHub 下载 DMG 双击打开时完全不被 macOS Gatekeeper 拦截。
+          # Tauri 在签名步骤会把导入的临时钥匙串删掉，若当前登录钥匙串里还没有证书，先临时导入一次。
+          if ! security find-identity -v -p codesigning | grep -Fq "$APPLE_SIGNING_IDENTITY"; then
+            keychain="$RUNNER_TEMP/nexus-dmg-sign.keychain-db"
+            kc_pass="$(openssl rand -hex 24)"
+            cert_p12="$RUNNER_TEMP/apple-cert.p12"
+            printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$cert_p12"
+            security create-keychain -p "$kc_pass" "$keychain"
+            security set-keychain-settings -lut 21600 "$keychain"
+            security unlock-keychain -p "$kc_pass" "$keychain"
+            security import "$cert_p12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$keychain"
+            security list-keychain -d user -s "$keychain"
+            rm -f "$cert_p12"
+          fi
+          codesign --force --sign "$APPLE_SIGNING_IDENTITY" --timestamp "$dmg"
+          xcrun notarytool submit "$dmg" "${notary_args[@]}" --wait
+          xcrun stapler staple "$dmg"
+          xcrun stapler validate "$dmg"
+          spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
 
       - name: 构建 Windows（有证书时签名）
         if: matrix.platform == 'windows'
@@ -243,9 +301,17 @@ jobs:
           req="$(codesign -d -r- "$app" 2>&1 | sed -n 's/.*designated => //p')"
           echo "designated requirement: $req"
           test -n "$req"
-          if [[ -n "${APPLE_CERTIFICATE:-}" && -n "${APPLE_ID:-}" ]]; then
+          has_apple_notary=0
+          if [[ -n "${APPLE_API_KEY:-}" && -n "${APPLE_API_ISSUER:-}" && -n "${APPLE_API_KEY_P8_BASE64:-}" ]]; then
+            has_apple_notary=1
+          elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
+            has_apple_notary=1
+          fi
+          if [[ -n "${APPLE_CERTIFICATE:-}" && "$has_apple_notary" == "1" ]]; then
             spctl --assess --type execute --verbose=2 "$app"
             xcrun stapler validate "$app"
+            xcrun stapler validate "${dmgs[0]}"
+            spctl --assess --type open --context context:primary-signature --verbose=2 "${dmgs[0]}"
           elif [[ -n "${APPLE_CERTIFICATE:-}" ]]; then
             echo "::warning::有 Apple 代码签名证书但公证凭据不全：保留为 Preview，不声明 notarized。"
           else
@@ -284,8 +350,8 @@ jobs:
       RELEASE_VERSION: ${{ needs.validate.outputs.version }}
       RELEASE_TAG: ${{ needs.validate.outputs.tag }}
       INPUT_RELEASE_NOTES: ${{ inputs.release_notes }}
-      # 只有两端代码签名、以及 macOS 公证所需凭据全部齐全，清单才敢声明 stable / notarized。
-      SIGNED: ${{ secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_CERTIFICATE_PASSWORD != '' && secrets.APPLE_SIGNING_IDENTITY != '' && secrets.APPLE_ID != '' && secrets.APPLE_PASSWORD != '' && secrets.APPLE_TEAM_ID != '' && secrets.WINDOWS_CERTIFICATE_BASE64 != '' && secrets.WINDOWS_CERTIFICATE_PASSWORD != '' }}
+      MACOS_NOTARIZED: ${{ secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_CERTIFICATE_PASSWORD != '' && secrets.APPLE_SIGNING_IDENTITY != '' && ((secrets.APPLE_API_KEY != '' && secrets.APPLE_API_ISSUER != '' && secrets.APPLE_API_KEY_P8_BASE64 != '') || (secrets.APPLE_ID != '' && secrets.APPLE_PASSWORD != '' && secrets.APPLE_TEAM_ID != '')) }}
+      WINDOWS_SIGNED: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 != '' && secrets.WINDOWS_CERTIFICATE_PASSWORD != '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -307,15 +373,21 @@ jobs:
       - name: 标准化产物并生成清单与校验和
         shell: bash
         run: |
-          mode=--preview
-          if [[ "$SIGNED" == "true" ]]; then mode=--verified-signed; fi
+          extra_flags=()
+          if [[ "$MACOS_NOTARIZED" == "true" && "$WINDOWS_SIGNED" == "true" ]]; then
+            extra_flags+=(--verified-signed)
+          else
+            extra_flags+=(--preview)
+            if [[ "$MACOS_NOTARIZED" == "true" ]]; then extra_flags+=(--macos-notarized); fi
+            if [[ "$WINDOWS_SIGNED" == "true" ]]; then extra_flags+=(--windows-signed); fi
+          fi
           node scripts/package-release.mjs \
             --input release-input \
             --output release-output \
             --version "$RELEASE_VERSION" \
             --notes-file release-notes.md \
             --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}" \
-            "$mode"
+            "${extra_flags[@]}"
           (
             cd release-output
             sha256sum --check SHA256SUMS

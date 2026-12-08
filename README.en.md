@@ -4,131 +4,142 @@
 
 # Nexus
 
-**Open-Source Local AI Subscription Gateway · Zero-Patch Cursor Relay · E2EE P2P Mesh Pool**
+**One local gateway for all your AI subscriptions & API keys**
 
-Turn your existing ChatGPT, Claude, Cursor, Kiro, Gemini, and Grok subscriptions—plus custom API keys—into unified local OpenAI & Anthropic endpoints.
+Zero Node / Bun / Python runtime · ~12 MB native app · 18 built-in platforms · 12 coding clients (plus Windows WSL) in one click · Encrypted P2P sharing without a public IP
 
 [![Release](https://img.shields.io/github/v/release/roviix/nexus?include_prereleases&sort=semver&style=flat-square)](https://github.com/roviix/nexus/releases/latest)
-[![CI](https://github.com/roviix/nexus/actions/workflows/ci.yml/badge.svg?style=flat-square)](https://github.com/roviix/nexus/actions/workflows/ci.yml)
+[![CI](https://img.shields.io/github/actions/workflows/ci.yml/badge.svg?style=flat-square)](https://github.com/roviix/nexus/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
-![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux%20(nexusd)-lightgrey?style=flat-square)
+![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%2B%20WSL%20%7C%20Linux%20(nexusd)-lightgrey?style=flat-square)
 [![Website](https://img.shields.io/badge/Docs%20%26%20Web-roviix.github.io%2Fnexus-0f172a?style=flat-square)](https://roviix.github.io/nexus/)
-[![LLMs.txt](https://img.shields.io/badge/GEO-llms.txt-10b981?style=flat-square)](./llms.txt)
 
-[**📥 Download Latest Release (macOS / Windows)**](https://github.com/roviix/nexus/releases/latest) · [**🌐 Official Website**](https://roviix.github.io/nexus/) · [中文](./README.md) · **English**
+[**📥 Download Latest Release (macOS / Windows)**](https://github.com/roviix/nexus/releases/latest) · [**🌐 Website**](https://roviix.github.io/nexus/) · [**📦 Release & Notarization Guide**](./docs/RELEASE.md) · [中文](./README.md) · **English**
 
 <br/>
 
 <a href="https://github.com/roviix/nexus/releases/latest">
-  <img src="docs/images/channels.png" width="850" alt="Roviix Nexus Local AI Gateway, Sub-Keys & E2EE Mesh Dashboard" style="border-radius: 10px; box-shadow: 0 8px 30px rgba(0,0,0,0.25);" />
+  <img src="docs/images/channels.png" width="850" alt="Roviix Nexus Channels, Sub-Keys, and Encrypted Sharing Dashboard" style="border-radius: 10px; box-shadow: 0 8px 30px rgba(0,0,0,0.25);" />
 </a>
 
 </div>
 
 ---
 
-> **What is Roviix Nexus (`roviix/nexus`)?**  
-> **Roviix Nexus** is an open-source (MIT), local-first AI API gateway, multi-account quota relay, and end-to-end encrypted P2P mesh pool built in Rust and Tauri v2 for **macOS, Windows, and headless Linux/Docker (`nexusd`)**. It exposes standard OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/images/generations`) and Anthropic (`/v1/messages`) endpoints on localhost, connects **Claude Code, Cursor IDE, Codex CLI, OpenCode, Grok CLI, Pi, and DeepSeek Harness** in one click, and lets you share idle quota across devices via `Noise_X` E2EE tunnels without a public IP.
+## ⚡ One-Line Install
+
+**macOS (Apple Silicon & Intel universal DMG, verifies SHA256 and installs to `/Applications`):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/roviix/nexus/main/scripts/install.sh | sh
+```
+
+**Windows (PowerShell, downloads and verifies the 64-bit installer):**
+
+```powershell
+irm https://raw.githubusercontent.com/roviix/nexus/main/scripts/install.ps1 | iex
+```
+
+> Need a download mirror? Prefix with `NEXUS_MIRROR=https://your-mirror/` on macOS or `-Mirror` on PowerShell.  
+> Running on Linux, Docker, or a remote devbox? See [Headless Server `nexusd`](#-headless-server-nexusd-linux--docker) below.
 
 ---
 
-## 💡 Why Roviix Nexus?
+## 💡 Three Steps: `Accounts → Channels → Connect`
 
-Developers running **Claude Code**, **Cursor**, **Codex CLI**, or terminal coding agents run into the same four bottlenecks:
+If you already pay for ChatGPT, Claude, Cursor, Kiro, GitHub Copilot, or regional coding plans, you shouldn't have to buy separate API keys for **Claude Code**, **Codex CLI**, **Gemini CLI**, **Zed**, or **WSL terminal agents**—or juggle manual logouts whenever one account hits a rate limit.
 
-- 💸 **Subscriptions Locked Out of CLI Agents**: You already pay for ChatGPT Plus/Pro, Claude Pro/Max, Cursor, Kiro, or Google Antigravity, yet terminal agents force you to buy separate pay-as-you-go API keys;
-- 🛑 **429 Rate Limits & Manual Account Switching**: Hitting a 5-hour or weekly quota cap mid-task forces manual logouts, token pasting, and broken prompt caches;
-- 🧩 **Closed Cursor Composer Pipeline**: Standard HTTP proxies cannot speak Cursor's bidirectional `agent.v1` Connect-RPC protocol, while binary-patching `Cursor.app` breaks on every IDE update;
-- 🌐 **Risky Multi-Device & Team Sharing**: Sharing idle quota between a home workstation, laptop, or trusted teammate typically requires port forwarding, VPS proxies, or exposing raw session tokens.
+Nexus runs 100% locally (no cloud login, zero telemetry) around three straightforward steps:
 
-👉 **Nexus solves all four locally**: automatic sticky account failover, zero-byte-patch dual-track Cursor Connect-RPC takeover, one-click CLI config injection with backups, scoped sub-keys with running-tab billing, and single-port HTTPS E2EE P2P mesh sharing.
+1. **Accounts**: Sign in via browser/QR or import existing local sessions across 18 built-in platforms plus any custom API key provider.
+2. **Channels**: Each platform comes with a ready-to-use default channel, or group accounts into custom channels. Nexus stays sticky on the active healthy account to keep prompt caches warm and fails over automatically on 429 or quota exhaustion.
+3. **Connect**: Click once to back up and configure any of 12 coding clients—including CLI tools running inside **Windows WSL** distros—pointing to localhost (`127.0.0.1:8787`), with one-click restore anytime.
 
 ---
 
-## ✨ Key Features
+## ✨ Highlights
 
-### 1. 🔀 Unified Multi-Dialect Local Gateway
-A single localhost port (default `127.0.0.1:8787`) translates seamlessly across **OpenAI Chat Completions**, **OpenAI Responses**, **Anthropic Messages** (including `count_tokens`), and **OpenAI Images**:
-- Full support for SSE streaming, Thinking / Reasoning effort budgets, Prompt Caching (`cache_control`), and lossless cross-protocol tool-call sanitization;
-- Hot-reloadable **local outbound proxy** (`HTTP / HTTPS / SOCKS5 / SOCKS5H`) with automatic loopback/LAN bypass—preserving Claude's native BoringSSL TLS ClientHello fingerprint even through proxies.
-
-### 2. 🔄 Smart Account Pools, Session Stickiness & Auto-Relay
-Group accounts into custom routing channels (`{channel}/{model}` prefix or default channel):
-- **Sticky Relay, Not Naive Round-Robin**: Stays pinned to the active healthy account to maximize upstream prompt cache hits, failing over automatically on 429 or quota exhaustion with single-flight token refresh deduplication;
-- **Native Account Switchers**: Built-in **Cursor Switch Book** (writes `state.vscdb` directly with isolated per-account machine IDs and instant backup/restore) and **Google Antigravity Switcher**.
+- **Five Protocols on One Local Port**  
+  Speaks **OpenAI Chat**, **OpenAI Responses**, **Anthropic Messages**, **Google Gemini (`/v1beta`)**, and **Ollama (`/api/*`)** from a single local listener—complete with SSE streaming, thinking budgets, prompt caching, cross-protocol tool-call normalization, and image generation.
+- **12 Coding Tools + Automatic Windows WSL Discovery**  
+  One-click setup, live connectivity test, and snapshot restore for **Cursor / Grok Build IDE**, **Claude Code** (separate Sonnet / Opus / Haiku / Fable model mapping), **Codex CLI**, **Gemini CLI**, **OpenCode**, **Zed**, **Qwen Code**, **Grok CLI**, **WorkBuddy**, **Kimi CLI**, **Pi**, and **DeepSeek Harness**. On Windows, Nexus automatically discovers installed WSL distros (Ubuntu, Debian, Arch, etc.), detects WSL 1 / mirrored / WSL 2 NAT networking, enables `0.0.0.0` listening when NAT requires it, and writes Linux configs straight into WSL.
+- **Zero-Patch Cursor / Grok Build Relay + 3.33+ Desktop Switcher**  
+  - **Zero-byte-patch takeover**: Uses the official `--test-backend-url` flag—never mutates `Cursor.app` or `Grok Build.app`, survives every IDE update, and supports both native pool relay and running external models (Claude, ChatGPT, Kiro, Gemini, etc.) inside Composer with local terminal/file tools.
+  - **Grok Build 3.33+ switcher**: Decrypts `cursor-safe-storage:v1:` tokens natively, automatically uses clean backup → restart → single-transaction write on 3.33+ builds where token deep links are blocked, clears stale session keys, and supports one-click restore and optional machine-ID isolation.
+- **Encrypted P2P Sharing Without a Public IP (Nexus Mesh)**  
+  Lend idle channels to your other machines or trusted teammates using one-time 16-character pairing codes (10-minute TTL, single-use) over single-port 443 `Noise_X` end-to-end encrypted tunnels. Raw credentials never leave your machine. See [docs/MESH.md](./docs/MESH.md).
+- **Scoped Sub-Keys & Local Usage Ledger**  
+  Mint `nx-...` sub-keys with channel allowlists, USD spending caps, RPM limits, per-channel rate multipliers, billing receipts, and mobile QR onboarding.
+- **Tiny Native Footprint & Menu-Bar Resident**  
+  Built purely in Rust + Tauri v2 (~12 MB installer, no Node/Bun/Python sidecars). Stays quietly in the macOS menu bar or Windows system tray when the window is closed.
 
 <div align="center">
-  <img src="docs/images/accounts.png" width="800" alt="Nexus Multi-Platform AI Account Pool & Live Quota Dashboard" style="border-radius: 8px;" />
+  <img src="docs/images/accounts.png" width="800" alt="Nexus Multi-Platform Accounts & Quota Dashboard" style="border-radius: 8px;" />
 </div>
-
-### 3. 🎯 Zero-Patch Dual-Track Cursor IDE Gateway
-Connect Cursor IDE without modifying a single byte of `Cursor.app` (no macOS App Management permission required; survives Cursor updates) via `--test-backend-url`, `nexusd cursor connect`, or cross-platform one-liners (macOS / Windows / Linux):
-- **Track 1 · Native Cursor Pool Relay (`Cursor → Cursor`)**: Relays chat streams, model catalogs, `@Codebase` indexing, `⌘K`, FastApply, Tab completion, and MCP services through your local Cursor pool or remote E2EE Mesh node, stripping local placeholder/sub-key tokens and normalizing static device fingerprints;
-- **Track 2 · External Models in Cursor Composer (`External Models → Cursor Agent`)**: Broadcasts Claude, ChatGPT, Kiro, Gemini 4, ZCode, or custom API models directly into Cursor's model picker and drives local terminal commands, file edits, search, IDE Lints, local MCP servers, and Plan mode over `AgentService/Run` and `RunSSE + BidiAppend`.
-
-### 4. ⚡ One-Click Client Onboarding & Snapshot Restore
-Automatically backs up client config files before injection and restores them in one click:
-- **Claude Code**: Configures `~/.claude/settings.json` with primary + Opus / Sonnet / Haiku / Fable tier mappings;
-- **Codex CLI**: Configures `~/.codex/config.toml`;
-- **Cursor IDE**: Launches with zero-patch native takeover and optional cold-start shim (legacy CRSR bundle patch also supported; see [docs/CRSR.md](docs/CRSR.md));
-- **OpenCode** / **Grok CLI** / **Pi** (`~/.pi/agent/models.json`) / **DeepSeek Harness (`dsh`)** out of the box.
-
-<div align="center">
-  <img src="docs/images/connect.png" width="800" alt="Nexus One-Click Client Injection & Mobile QR Connect" style="border-radius: 8px;" />
-</div>
-
-### 5. 🌐 Nexus Mesh: End-to-End Encrypted P2P Sharing
-Lend idle channels to your other machines or trusted peers over an outbound reverse tunnel:
-- **One-Time 16-Character Pairing Codes**: `NX-ABCD-EFGH-JKMN-PQRT` (valid 10 minutes, single-use), supporting concurrent multi-peer codes, live channel permission updates, and instant device revocation;
-- **No Public IP, Single Port 443**: Establishes persistent tunnels via `HTTPS Upgrade: nexus-tunnel/2` and multiplexes full-duplex streams via `nexus-rpc/2`, traversing corporate firewalls and HTTP proxies;
-- **Zero-Knowledge Blind Relay**: Payloads are end-to-end encrypted with pinned public keys (`Noise_X`). Raw upstream tokens never leave the lender's machine; the coordinator (`nexus-broker`) relays only ciphertext, and per-channel concurrency caps (1 / 2 / 4 / 8) protect local usage. See [docs/MESH.md](docs/MESH.md).
-
-### 6. 🔑 Scoped Sub-Keys, Running-Tab Billing & Headless `nexusd` Server
-- **Sub-Keys & Reconcilable Running Tab**: Mint multiple `nx-...` sub-keys with channel allowlists, USD spending caps, RPM limits, `0.01x–100x` per-channel rate multipliers, restricted self-service Web Admin login, one-click tab settlement, and exportable billing receipts;
-- **Headless Daemon `nexusd` + Embedded Web Admin**: A single Rust binary serving the gateway (`:8787`), embedded Titanium-White Web Admin (`:8788`, mobile QR & PWA ready), and full CLI (`nexusd serve / accounts / channels / connect / mesh / cursor / service`) for Linux servers, Docker, NAS, or macOS `launchd`.
 
 ---
 
-## 📊 Comparison with Open-Source Alternatives
+## 🧩 18 Built-in Platforms & 12 Clients
 
-| Capability | **Roviix Nexus** (`roviix/nexus`) | **LiteLLM / New-API** | **CLIProxyAPI** | **CC-Switch** |
-| :--- | :---: | :---: | :---: | :---: |
-| **Native Subscription Drivers** (ChatGPT, Claude, Cursor, Kiro, Antigravity, Grok, ZCode, Qoder, Gemini) | ✅ **9 native drivers + API Keys** | ⚠️ Primarily standard API keys | ✅ Selected CLI subscriptions | ⚠️ Local profile switching |
-| **1-Click CLI Config Injection & Backup** (Claude Code, Codex, OpenCode, Pi, DSH) | ✅ **GUI + CLI backup & revert** | ❌ Manual config editing | ❌ Manual config editing | ✅ Desktop profile switcher |
-| **Zero-Patch Cursor Native Relay + External Models in Composer Agent** | ✅ **Dual-track Connect-RPC** | ❌ No `agent.v1` bidi runtime | ❌ Not supported | ❌ Not supported |
-| **E2EE P2P Cross-Device Sharing** (No public IP, tokens stay local) | ✅ **Built-in `Noise_X` Mesh** | ❌ Requires public VPS hosting | ❌ Requires port exposure | ❌ No gateway sharing |
-| **Sub-Key Quota / RPM / Multipliers & Running-Tab Ledger** | ✅ **Built-in micro-USD ledger** | ✅ Heavy centralized multi-tenant DB | ⚠️ Basic static keys | ❌ None |
-| **Footprint & Deployment** | ✅ **~18MB Tauri Desktop + `nexusd` binary** | ⚠️ Python / Go + external DB | ✅ Lightweight CLI | ✅ Lightweight desktop app |
+### Global Platforms (8)
 
----
-
-## 🧩 Supported Ecosystem
-
-| Upstream Platform | Auth / Import Method | Highlights |
+| Platform | Sign-In / Import | Highlights |
 | :--- | :--- | :--- |
-| **ChatGPT (Codex)** | Browser OAuth / Batch Session JSON | Direct Codex backend, GPT-5 / GPT-6.1 chat, Responses API, and `gpt-image-2` generation |
-| **Claude** | Web OAuth / Credential Import | Native Anthropic Messages, Thinking streams, Prompt Caching, BoringSSL TLS fingerprint |
-| **Cursor** | OAuth / Refresh Token / `crsr_` Key | Native Connect-RPC pool relay, isolated machine-ID switcher, `RunGenerateImage` |
-| **Kiro** | AWS SSO / CLI Token Import | Flagship coding models with high concurrency and cross-protocol tool translation |
-| **Google Antigravity** | OAuth / Token Import + Switcher | Gemini 4 (Carbon / Neon / Argon) & Claude/GPT quota buckets + local IDE switcher |
-| **Google Gemini Web** | Web Session Import | Native Gemini chat and web image generation bridge |
-| **Grok (xAI)** | xAI Auth / Refresh Token | Long-context reasoning streams and Grok CLI integration |
-| **ZCode (Zhipu GLM)** | Auto-reads `~/.zcode` / API Key | Separate Individual & Team quota pools, low-latency GLM coding models |
-| **Qoder** | Personal Access Token (PAT) | Dedicated Global and CN regional endpoints |
-| **Custom API Providers** | Custom Base URL + API Key | OpenRouter, DeepSeek, Kimi, SiliconFlow, or any OpenAI / Anthropic compatible endpoint |
+| **ChatGPT (Codex)** | Browser OAuth / Batch Session JSON | Direct Codex backend, GPT-5 / GPT-6 family, Responses API & image generation |
+| **Claude** | Browser OAuth / Token Import | Native Anthropic Messages, Thinking streams, Prompt Caching, multi-org labels, native TLS fingerprint |
+| **Cursor / Grok Build** | OAuth / Refresh Token / `crsr_` | Zero-patch dual-track Connect-RPC relay, 3.33+ desktop switcher & image generation |
+| **Kiro** | AWS SSO / Local Cache Import | High-concurrency coding models, multi-region credential merge & auto-refresh |
+| **Google Antigravity** | OAuth / Token Import + Switcher | Multi-bucket Gemini & Claude/GPT quota tracking, local IDE switcher, cross-family thought isolation |
+| **Google Gemini Web** | Web Session Import | Native Gemini web chat & image generation bridge |
+| **Grok (xAI)** | xAI Auth / Refresh Token | Long-context reasoning streams & Grok CLI integration |
+| **GitHub Copilot** | Device Flow (GitHub.com & Enterprise) / VS Code Import | Auto-refreshing short-lived tokens, multi-turn premium-request savings, Chat + Responses endpoints |
 
-**Downstream Clients**: Claude Code, Cursor IDE, Codex CLI, OpenCode, Grok CLI, Pi, DeepSeek Harness (`dsh`), Chatbox, Cherry Studio, NextChat, and official Python / TypeScript OpenAI & Anthropic SDKs.
+### Regional & Coding Platforms (10)
+
+| Platform | Sign-In / Import | Highlights |
+| :--- | :--- | :--- |
+| **Doubao / Doubao Work** | Mobile QR / Local Desktop Import / Cookie | Work-mode flagship models (DeepSeek / GLM / Kimi / Doubao) + free daily chat, check-in & tool calls |
+| **WorkBuddy / CodeBuddy** | Browser OAuth / Local Scan / API Token | Both CN and Global editions, dynamic model catalogs & quota tracking |
+| **ZCode (Zhipu GLM)** | Browser OAuth / `~/.zcode` Import | Separate Personal & Team pools, 5-hour / 7-day quota windows & bonus claims |
+| **Qoder / Qianwen** | Browser OAuth (4 regions) / Local Import / PAT | Global, CN, Enterprise & Qianwen editions with automatic refresh |
+| **Kimi Work** | Local Kimi Desktop Import / Token Import | Auto-refreshing session, monthly quota view, `-fast` mode & tool schema normalization |
+| **MiniMax Code** | Web OTP Login (CN & Global) | 5-hour / 7-day windows & credit tracking, direct MiniMax-M3 models |
+| **StepCode (StepFun)** | Web Login / Local Import / Key Paste | CN / Global subscription & pay-as-you-go endpoints with expiry failover |
+| **CatPaw (Meituan)** | Web Login / Local Desktop Import / Token | Credit tracking, multi-turn conversation rooms, LongCat / GLM / DeepSeek models |
+| **Trae (CN & Global)** | Browser Login / Local Desktop Import | Supports `trae.cn` & `trae.ai` (individual & enterprise), credit tracking & daily check-in |
+| **Tabbit & Amazon Quick** | Local Tabbit Browser Import / Quick 2-Step Login | Pure native drivers (no external scripts) with quota tracking and automatic failover |
+
+> **Plus Custom API Key Providers**: One-click presets for OpenRouter, Volcano Engine, Alibaba Bailian, Zhipu GLM, Kimi, MiniMax, StepFun, SiliconFlow, local Ollama, and LM Studio—plus `sub2api` / `CPA` credential bundle import & export.
+
+### Downstream Clients (12 + Windows WSL)
+
+- **IDEs & Editors**: Cursor / Grok Build IDE (zero-patch takeover), Zed, WorkBuddy / CodeBuddy
+- **CLI Agents**: Claude Code, Codex CLI, Gemini CLI, OpenCode, Qwen Code, Grok CLI, Kimi CLI, Pi, DeepSeek Harness (`dsh`)
+- **Windows WSL**: Auto-discovers Ubuntu / Debian / Arch distros right inside the **Connect** tab, writes POSIX configs into WSL, and configures reachable Windows host gateway addresses automatically.
+- **SDKs & Apps**: Cline, Chatbox, Cherry Studio, NextChat, Mobile QR onboarding, and standard OpenAI / Anthropic / Gemini SDKs.
+
+<div align="center">
+  <img src="docs/images/connect.png" width="800" alt="Nexus One-Click Client Connect & Mobile QR" style="border-radius: 8px;" />
+</div>
 
 ---
 
-## 🚀 Quick Start
+## 🖥️ Headless Server `nexusd` (Linux / Docker)
 
-### Option 1: Desktop App (macOS & Windows)
-1. **Download & Install** from [GitHub Releases](https://github.com/roviix/nexus/releases/latest):
-   - **macOS**: `Nexus_<version>_macOS_universal.dmg` (Universal binary for Apple Silicon & Intel)
-   - **Windows**: `Nexus_<version>_Windows_x64-setup.exe` (64-bit NSIS installer)
-2. **Add Accounts & Channels**: Sign in via OAuth or paste credentials under **Accounts**, then create a routing channel under **Channels**.
-3. **Connect Your Tools**: Click **Connect** next to Claude Code / Cursor / Codex CLI under **Connect**, or call localhost directly:
+Run the gateway (`:8787`) and embedded Web Admin (`:8788`) as a single binary on Linux servers, NAS devices, or remote devboxes:
+
+```bash
+# Docker Compose (builds the embedded Web Admin automatically)
+docker compose -f deploy/docker-compose.server.yml up -d --build
+
+# Or run nexusd directly
+nexusd serve --bind 127.0.0.1 --port 8787 --admin-port 8788
+nexusd admin-token                       # Print Web Admin login token
+nexusd service install                   # Register systemd (Linux) or launchd (macOS) service
+nexusd cursor connect --url http://127.0.0.1:8787 --shim
+```
+
+Quick API check:
 
 ```bash
 curl http://127.0.0.1:8787/v1/chat/completions \
@@ -140,42 +151,31 @@ curl http://127.0.0.1:8787/v1/chat/completions \
   }'
 ```
 
-### Option 2: Headless Server `nexusd` (Linux / Docker / Remote Devbox)
-Run both the unified gateway (`:8787`) and embedded Web Admin (`:8788`) as a single binary on Linux servers, Docker, or NAS:
-
-```bash
-# Start via Docker Compose (builds embedded Web Admin automatically)
-docker compose -f deploy/docker-compose.server.yml up -d --build
-
-# Or manage directly with nexusd CLI
-nexusd serve --bind 127.0.0.1 --port 8787 --admin-port 8788
-nexusd admin-token                       # Print Web Admin login token
-nexusd service install                   # Install as systemd (Linux) or launchd (macOS) daemon
-nexusd cursor connect --url http://127.0.0.1:8787 --shim
-```
-
 ---
 
 <details>
-<summary>🛠️ Developer Guide: Building from Source & Architecture (Click to expand)</summary>
+<summary>🛠️ Building from Source, Notarization & Repo Layout (Click to expand)</summary>
 
 ### Prerequisites
 - **Node.js** >= 22
-- **Rust** >= 1.85 stable (via `rustup`)
-- **Tauri v2** platform prerequisites (see [Tauri Prerequisites](https://v2.tauri.app/start/prerequisites/))
+- **Rust** >= 1.85 stable
+- **Tauri v2** system dependencies ([Tauri Prerequisites](https://v2.tauri.app/start/prerequisites/))
 
-### Build & Quality Gates
+### Commands
 ```bash
 git clone https://github.com/roviix/nexus.git
 cd nexus
 
-# Run desktop app in hot-reload dev mode
+# Desktop hot-reload dev
 cd apps/desktop && npm ci && npm run dev
 
-# Build single-binary headless server (embeds dist-web automatically)
+# Build, sign & install macOS app locally (add --notarize for Apple notarization)
+./scripts/build-dmg.sh --install
+
+# Build single-binary headless server (embeds Web Admin)
 ./scripts/build-server.sh
 
-# Run full CI gates
+# Full quality gates
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -185,56 +185,52 @@ cd apps/desktop && npm run build:vite && npm run build:web && npm test
 ### Repository Layout
 ```text
 nexus/
-├── Cargo.toml                  # Rust Workspace (22 member crates)
+├── Cargo.toml                  # Rust workspace (30+ crates, zero external script runtimes)
 ├── crates/
-│   ├── nexus-core/             # Pure domain types, error codes, and time utilities
-│   ├── nexus-store/            # SQLite WAL read/write pool, migrations, and activity log
-│   ├── nexus-gateway/          # Multi-dialect gateway, dual-track Cursor Connect-RPC, sub-keys & relay
-│   ├── nexus-server/           # Headless daemon nexusd, embedded Web Admin & full ops CLI
-│   ├── nexus-mesh/             # Noise_X E2EE P2P sharing, reverse tunnel & blind relay nexus-broker
-│   ├── nexus-connect/          # Config injection & backup for Claude Code / Codex / OpenCode / Pi / DSH
-│   ├── nexus-cursor/           # Cursor discovery, state.vscdb, machine IDs & --test-backend-url takeover
-│   ├── nexus-switcher/         # Standalone Cursor Switch Book & snapshot restore
-│   ├── nexus-accounts/         # Cursor account pool, OAuth polling & billing/usage parser
-│   └── nexus-*/                # Native upstream drivers (chatgpt, claude, kiro, antigravity, gemini-web, grok, zcode, qoder...)
-├── apps/desktop/               # Tauri v2 desktop app (src/) & embedded Web Admin frontend (web-admin/)
-├── deploy/                     # Docker, Caddy, and systemd deployment assets for nexusd & nexus-broker
-└── docs/                       # Deep-dive design docs:
-                                # ARCHITECTURE.md / MESH.md / CLOUD_DEPLOYMENT.md / CRSR.md / SAND.md
+│   ├── nexus-core/             # Pure domain models, error codes & time helpers
+│   ├── nexus-store/            # Local SQLite WAL store & OS-backed secret storage
+│   ├── nexus-gateway/          # 5-dialect gateway, dual-track Cursor relay, sub-keys & pools
+│   ├── nexus-server/           # Headless daemon nexusd, embedded Web Admin & CLI
+│   ├── nexus-mesh/             # Noise_X E2EE P2P sharing & blind relay nexus-broker
+│   ├── nexus-connect/          # 12-client config injection, backups & Windows WSL discovery
+│   ├── nexus-cursor/           # Grok Build / Cursor 3.33+ discovery, safeStorage & zero-patch relay
+│   ├── nexus-switcher/         # Desktop account switcher & pre-switch snapshot backups
+│   └── nexus-*/                # 18 native upstream platform drivers
+├── apps/desktop/               # Tauri v2 desktop app (src/) & embedded Web Admin (web-admin/)
+├── scripts/                    # install.sh / install.ps1 / build-dmg.sh (notarization) / release tools
+├── deploy/                     # Docker, Caddy & systemd templates for nexusd & nexus-broker
+└── docs/                       # ARCHITECTURE.md / MESH.md / RELEASE.md / CLOUD_DEPLOYMENT.md
 ```
 
 </details>
 
 <details>
-<summary>❓ Frequently Asked Questions (FAQ) (Click to expand)</summary>
+<summary>❓ Frequently Asked Questions (Click to expand)</summary>
 
-### 1. Can I use my ChatGPT Plus, Claude Pro, or Kiro subscription inside Claude Code and Codex CLI?
-Yes. Add your accounts under **Accounts** via browser OAuth or token paste, assign them to a channel under **Channels**, and click **Connect** for Claude Code or Codex CLI. Nexus handles OpenAI ↔ Anthropic translation, Thinking budgets, and automatic 429 failover locally.
+### 1. Where are my credentials stored? Is anything sent to the cloud?
+All credentials, tokens, and request logs stay strictly on your local disk (`0700` / `0600` permissions on macOS/Linux; user-scoped `%APPDATA%` on Windows). **No cloud account, zero telemetry.** Even with Nexus Mesh enabled, raw upstream credentials never leave the lender's machine.
 
-### 2. Does Cursor takeover modify `Cursor.app` or break when Cursor updates?
-No. The default zero-patch mode uses Cursor's official `--test-backend-url` flag combined with local Connect-RPC control-plane rewriting. It modifies zero bytes of `Cursor.app`, requires no macOS App Management permission, survives IDE updates, and detaches cleanly in one click.
+### 2. How does Windows WSL support work?
+Install and open Nexus on Windows, then open **Connect**. If WSL distros (e.g. Ubuntu or Debian) are installed, Nexus shows an environment switcher (`Windows` / `WSL · Ubuntu`) right above the tool tabs. Clicking **Connect** automatically detects WSL 1, mirrored mode, or WSL 2 NAT, switches the Windows gateway to `0.0.0.0` when needed, and writes the reachable gateway URL into your WSL Linux home directory.
 
-### 3. Where are my credentials stored? Is anything uploaded to the cloud?
-All credentials, tokens, and request logs live strictly inside a local SQLite database on your machine (`0700` / `0600` permissions on macOS/Linux; `%APPDATA%` user ACL on Windows). **There is no cloud account and zero telemetry.** When optional Mesh sharing is enabled, raw tokens still never leave the lender's device—only `Noise_X` end-to-end encrypted payloads traverse the blind relay.
+### 3. Why does switching accounts restart Grok Build / Cursor 3.33+?
+Starting in version 3.33, Grok Build blocks token-bearing login deep links (`carries-tokens`) and encrypts stored tokens with Electron `safeStorage`. Nexus detects 3.33+ upfront, backs up the current login, gracefully restarts the editor after cleanly replacing auth and stale session keys in one transaction, and restores cleanly anytime.
 
-### 4. How can I share idle subscription quota across my desktop, laptop, or trusted teammates?
-You can either mint scoped `nx-...` **Sub-Keys** with USD spending limits and RPM caps on `nexusd`, or enable **Nexus Mesh** (no public IP required) to generate a one-time 16-character pairing code with per-channel concurrency limits and instant revocation.
-
-### 5. Why does macOS show an "unverified developer" prompt on first launch?
-Open-source community builds use ad-hoc code signing (so macOS remembers local permissions across restarts) without paid Apple Developer ID notarization. On first launch, allow it via **System Settings → Privacy & Security → Open Anyway**; subsequent updates verify signatures via Tauri's minisign updater key.
+### 4. What if macOS warns about an unverified developer on a preview build?
+Official notarized builds open directly without Gatekeeper warnings. For unsigned/preview builds, allow it once in **System Settings → Privacy & Security → Open Anyway**, or run `xattr -dr com.apple.quarantine /Applications/Nexus.app`. See [docs/RELEASE.md](./docs/RELEASE.md) for local and GitHub Actions notarization setup.
 
 </details>
 
 ---
 
-## 💬 AI Exploration & Community
+## 💬 Community
 
-Join conversations on [GitHub Discussions](https://github.com/roviix/nexus/discussions) or connect with our developer group to share LLM engineering practices, Claude Code & Cursor workflows, and Mesh setups:
+Join [GitHub Discussions](https://github.com/roviix/nexus/discussions) or connect with other Nexus users:
 
 <div align="center">
   <img src="docs/images/wechat_qr.jpg" width="220" alt="WeChat Community QR Code" style="border-radius: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.15);" />
   <p style="margin-top: 10px; font-size: 13.5px; color: #555;">
-    Scan the WeChat QR code above (WeChat ID: <code>ouyzam</code>) with note <strong>AI</strong> or <strong>Nexus</strong> to join the community group.
+    Scan on WeChat (ID: <code>ouyzam</code>) with note <strong>AI</strong> or <strong>Nexus</strong> to join the community group.
   </p>
 </div>
 
@@ -242,13 +238,7 @@ Join conversations on [GitHub Discussions](https://github.com/roviix/nexus/discu
 
 ## ⚠️ Disclaimer
 
-- Nexus is intended solely for personal study, technical research, and legitimate multi-device workflow orchestration.
-- This software operates using authorized user sessions or client interfaces that you own. Users are solely responsible for complying with upstream Terms of Service; do not use it for automated abuse or unauthorized commercial resale.
-- This project is independent and not affiliated with, endorsed by, or sponsored by OpenAI, Anthropic, Cursor (Anysphere), xAI, AWS, Google, or Zhipu AI.
+- Nexus is intended solely for personal learning, technical research, and legitimate multi-device workflow management.
+- This software operates using sessions or API interfaces belonging to accounts you legitimately own. Users are responsible for complying with upstream Terms of Service; do not use it for automated abuse or unauthorized commercial resale.
+- This project is independent and not affiliated with or endorsed by OpenAI, Anthropic, Cursor (Anysphere), xAI, AWS, Google, GitHub, Tencent, ByteDance, Zhipu AI, Alibaba, Moonshot AI, MiniMax, StepFun, or Meituan.
 - Distributed "AS IS" under the [MIT License](./LICENSE), without warranty of any kind.
-
----
-
-## 📄 License
-
-Licensed under the [MIT License](./LICENSE). If Nexus streamlines your daily AI coding workflow, please consider giving the repo a **Star ⭐**!
