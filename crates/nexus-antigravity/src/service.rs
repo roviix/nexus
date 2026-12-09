@@ -1200,7 +1200,10 @@ impl AntigravityService {
                     {
                         continue;
                     }
-                    if !live.iter().any(|existing| existing.eq_ignore_ascii_case(mid)) {
+                    if !live
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(mid))
+                    {
                         live.push(mid.to_string());
                     }
                 }
@@ -1225,7 +1228,10 @@ impl AntigravityService {
             .map(|s| (*s).to_string())
             .collect();
         for mid in live {
-            if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&mid)) {
+            if !out
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&mid))
+            {
                 out.push(mid);
             }
         }

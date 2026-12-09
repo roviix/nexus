@@ -339,10 +339,7 @@ static CATALOG: LazyLock<RwLock<Arc<PricingIndex>>> =
     LazyLock::new(|| RwLock::new(Arc::new(build_builtin_index())));
 
 fn active_index() -> Arc<PricingIndex> {
-    CATALOG
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
+    CATALOG.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 fn install_index(next: PricingIndex) {
@@ -424,11 +421,7 @@ pub fn active_snapshot() -> PricingSnapshot {
 /// - `force = false` 时遵守 12 小时 TTL，避免频繁发起请求；
 /// - 携带 `If-None-Match` ETag，未变化时直接收 `304 Not Modified`；
 /// - 任何网络/超时/解析失败都静默保底，绝不清空现有缓存或内置表。
-pub async fn sync_remote(
-    db: &Db,
-    proxy_url: Option<&str>,
-    force: bool,
-) -> PricingSyncOutcome {
+pub async fn sync_remote(db: &Db, proxy_url: Option<&str>, force: bool) -> PricingSyncOutcome {
     let url = std::env::var("NEXUS_PRICING_URL")
         .ok()
         .map(|s| s.trim().to_string())
@@ -1178,7 +1171,10 @@ mod tests {
         let url = format!("http://{addr}/v1/catalog/pricing.json");
         let first = sync_remote_from_url(&db, &url, None, true).await;
         assert_eq!(first.status, "updated");
-        assert_eq!(chat_cost_micros("provider/cloud-test-model", 1_000, 1_000, 0, 0), 37_500);
+        assert_eq!(
+            chat_cost_micros("provider/cloud-test-model", 1_000, 1_000, 0, 0),
+            37_500
+        );
 
         // 12h 内非强制同步跳过网络
         let skipped = sync_remote_from_url(&db, &url, None, false).await;
@@ -1191,13 +1187,19 @@ mod tests {
         // 重置内存为内置后，从本地 DB 缓存重启恢复仍然命中云端新价
         install_index(build_builtin_index());
         init_from_db(&db);
-        assert_eq!(chat_cost_micros("provider/cloud-test-model", 1_000, 1_000, 0, 0), 37_500);
+        assert_eq!(
+            chat_cost_micros("provider/cloud-test-model", 1_000, 1_000, 0, 0),
+            37_500
+        );
 
         // 远端不可达时静默失败且不破坏已有缓存
         handle.abort();
         let failed = sync_remote_from_url(&db, "http://127.0.0.1:1/unreachable", None, true).await;
         assert_eq!(failed.status, "failed");
-        assert_eq!(chat_cost_micros("provider/cloud-test-model", 1_000, 1_000, 0, 0), 37_500);
+        assert_eq!(
+            chat_cost_micros("provider/cloud-test-model", 1_000, 1_000, 0, 0),
+            37_500
+        );
 
         // 清理全局索引回内置，避免污染同进程其余测试
         install_index(build_builtin_index());

@@ -1174,7 +1174,11 @@ impl GatewayService {
             let b_in = !b.channels.is_empty();
             b_in.cmp(&a_in)
                 .then_with(|| b.usable.cmp(&a.usable))
-                .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+                .then_with(|| {
+                    a.label
+                        .to_ascii_lowercase()
+                        .cmp(&b.label.to_ascii_lowercase())
+                })
         });
         Ok(out)
     }

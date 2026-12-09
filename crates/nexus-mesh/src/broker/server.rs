@@ -350,9 +350,9 @@ async fn pricing_catalog_handler(headers: HeaderMap) -> Response {
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|raw| {
-            raw.split(',')
-                .map(str::trim)
-                .any(|candidate| candidate == "*" || candidate == etag || candidate == format!("W/{etag}"))
+            raw.split(',').map(str::trim).any(|candidate| {
+                candidate == "*" || candidate == etag || candidate == format!("W/{etag}")
+            })
         });
     if matches_etag {
         return (

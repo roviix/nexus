@@ -312,7 +312,10 @@ mod tests {
             .replace(&["B@x.com".into(), "c@x.com".into(), " ".into()])
             .unwrap();
         assert!(removed.is_empty());
-        assert_eq!(again.list(), vec!["b@x.com".to_string(), "c@x.com".to_string()]);
+        assert_eq!(
+            again.list(),
+            vec!["b@x.com".to_string(), "c@x.com".to_string()]
+        );
         let removed = again.replace(&["c@x.com".into()]).unwrap();
         assert_eq!(removed, vec!["b@x.com".to_string()]);
         assert_eq!(again.list(), vec!["c@x.com".to_string()]);

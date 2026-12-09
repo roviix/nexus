@@ -8,6 +8,31 @@
 
 ## [未发布]
 
+## [0.10.3] — 2026-12-09
+
+### 新增
+
+- **新增 10 个订阅平台接入与系统托盘支持。**
+  - 完整接入豆包工作、WorkBuddy / CodeBuddy、GitHub Copilot、Trae、Tabbit 浏览器、Amazon Quick、Kimi Work、MiniMax Code、阶跃 StepCode 与美团妙手 CatPaw，并扩展 Gemini CLI、Zed、Qwen Code、WorkBuddy、Kimi CLI 等一键接入与客户端直连能力。
+  - 桌面端新增系统托盘驻留与快捷菜单；新增跨平台一行安装脚本（[install.sh](scripts/install.sh) / [install.ps1](scripts/install.ps1)）与 macOS 公证发布流水线。
+- **Grok Build 桌面通道支持直接查看与编辑成员账号。**
+  - 「通道」页为内置 Grok Build 桌面通道开放编辑入口，点「账号」或「编辑」即可直接查看、搜索并勾选号池成员（底层同步更新 `gateway.members`），无需再跳转总账号页手动筛选。
+- **全站页签自动记忆上次停留位置。**
+  - 账号、通道、接入、模型与设置页统一记住最近一次选择的页签或平台（含从「更多」下拉打开的平台与客户端），切页返回或重开应用直接回到原地。
+
+### 变更
+
+- **统一全站「Cursor → Grok Build」命名与界面顶栏收拢。**
+  - 账号页、通道页、接入页、子密钥弹窗与模型目录统一对齐为「Grok Build 桌面」与「Grok Build CLI」（同时保留 `cursor/` 路由前缀向后兼容）。
+  - 优化单栏顶栏布局、平台/客户端「更多」搜索浮层与通用账号抽屉，并同步最新模型价目目录。
+
+### 修复
+
+- **修复 Grok Build CLI 生图与生视频 415 报错。**
+  - 修正发往 `api.x.ai` 的生图 / 生视频请求重复附带两条 `Content-Type: application/json` 导致的 415 拒收问题，轮询请求移除冗余 `Content-Type`，并改为按请求动态取带当前代理设置的出站客户端。
+- **多项网关协议边界修复。**
+  - 修复 Responses 输出截断状态上报、Anthropic 工具调用流式转换、Google Antigravity 完整请求 token 计数回退与 `Retry-After` 限流截止时间透传，以及 `client_type` 大小写归一化。
+
 ## [0.10.2] — 2026-12-02
 
 ### 新增

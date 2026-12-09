@@ -1741,21 +1741,19 @@ mod tests {
             .route(
                 "/v1/images/generations",
                 post(|headers: HeaderMap, body: axum::body::Bytes| async move {
-                    if let Err(err) = ensure_single_json_ct(&headers) {
-                        return Err(err);
-                    }
+                    ensure_single_json_ct(&headers)?;
                     let _: Value = serde_json::from_slice(&body).expect("valid json");
-                    Ok(Json(json!({ "data": [{ "b64_json": "AAAA" }] })))
+                    Ok::<_, (StatusCode, &'static str)>(Json(
+                        json!({ "data": [{ "b64_json": "AAAA" }] }),
+                    ))
                 }),
             )
             .route(
                 "/v1/videos/generations",
                 post(|headers: HeaderMap, body: axum::body::Bytes| async move {
-                    if let Err(err) = ensure_single_json_ct(&headers) {
-                        return Err(err);
-                    }
+                    ensure_single_json_ct(&headers)?;
                     let _: Value = serde_json::from_slice(&body).expect("valid json");
-                    Ok(Json(json!({ "request_id": "vid-123" })))
+                    Ok::<_, (StatusCode, &'static str)>(Json(json!({ "request_id": "vid-123" })))
                 }),
             )
             .route(
