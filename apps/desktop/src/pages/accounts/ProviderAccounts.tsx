@@ -18,7 +18,7 @@ import { toast } from "../../ui/toast";
 import { fmtMs } from "../../ui/traffic";
 import { AccountsToolbar, FilterRow, type MenuItem, type StatusPillItem } from "./AccountsToolbar";
 import { ChannelChips, type ChannelPick } from "./ChannelChips";
-import { placeAndToast } from "./channelPlacement";
+import { channelsOfAccount, placeAndToast } from "./channelPlacement";
 import { eachLimit, SkeletonCards } from "./ChatGptProviderParts";
 import { GatewayCard } from "./GatewayCard";
 import { KeyProviderModal } from "./KeyProviderModal";
@@ -446,15 +446,17 @@ function ProviderCard({
       refreshing={pinging}
       refreshLabel="测连通"
       chips={
-        <ChannelChips
-          status={status}
-          platform="provider"
-          platformLabel="供应商"
-          accountId={p.id}
-          addable={p.enabled}
-          unit="家"
-          onChanged={onChanged}
-        />
+        channelsOfAccount(status, "provider", p.id).length > 0 ? (
+          <ChannelChips
+            status={status}
+            platform="provider"
+            platformLabel="供应商"
+            accountId={p.id}
+            addable={p.enabled}
+            unit="家"
+            onChanged={onChanged}
+          />
+        ) : undefined
       }
       onOpen={onOpen}
       onRefresh={onPing}

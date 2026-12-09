@@ -240,12 +240,26 @@ export function localChannels(
   const cursorModels = (local ?? []).filter((m) => splitModelId(m.id).channel === CURSOR);
   const cursorLane = status?.lane ?? EMPTY_LANE;
   const cursorUnavailable = status?.cursorInferenceUnavailableReason ?? null;
+  const cursorMembers: ChannelMember[] = [];
+  const seenCursorMembers = new Set<string>();
+  for (const c of cursorLane.candidates) {
+    const id = c.label.trim().toLowerCase();
+    if (!id || seenCursorMembers.has(id)) continue;
+    seenCursorMembers.add(id);
+    cursorMembers.push({ id, label: c.label });
+  }
+  for (const m of cursorLane.missing) {
+    const id = m.trim().toLowerCase();
+    if (!id || seenCursorMembers.has(id)) continue;
+    seenCursorMembers.add(id);
+    cursorMembers.push({ id, label: m });
+  }
   const cursor: LocalChannel = {
     id: CURSOR,
-    label: "Cursor",
+    label: "Grok Build 桌面",
     vendor: "cursor",
     platform: "cursor",
-    members: [],
+    members: cursorMembers,
     isDefault: defaultId === CURSOR,
     unavailableReason: cursorUnavailable,
     ready: !cursorUnavailable && cursorLane.candidates.some(usableCandidate),

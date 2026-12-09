@@ -259,6 +259,26 @@ impl Roster {
         Ok(removed)
     }
 
+    /// 整份替换名单，返回被移出的邮箱列表（供调用方清理接力队的当前号与冷却状态）。
+    pub fn replace(&self, emails: &[String]) -> Result<Vec<String>> {
+        if self.open || self.bound.is_some() {
+            return Ok(Vec::new());
+        }
+        let next: BTreeSet<String> = emails
+            .iter()
+            .map(|e| key(e))
+            .filter(|e| !e.is_empty())
+            .collect();
+        let mut m = self.members.write().expect("roster");
+        if *m == next {
+            return Ok(Vec::new());
+        }
+        let removed: Vec<String> = m.difference(&next).cloned().collect();
+        self.persist(&next)?;
+        *m = next;
+        Ok(removed)
+    }
+
     fn persist(&self, members: &BTreeSet<String>) -> Result<()> {
         if let Some(db) = &self.db {
             let list: Vec<&String> = members.iter().collect();
@@ -287,6 +307,15 @@ mod tests {
         assert!(again.remove("a@x.com").unwrap());
         assert!(!again.remove("a@x.com").unwrap());
         assert!(again.is_empty());
+
+        let removed = again
+            .replace(&["B@x.com".into(), "c@x.com".into(), " ".into()])
+            .unwrap();
+        assert!(removed.is_empty());
+        assert_eq!(again.list(), vec!["b@x.com".to_string(), "c@x.com".to_string()]);
+        let removed = again.replace(&["c@x.com".into()]).unwrap();
+        assert_eq!(removed, vec!["b@x.com".to_string()]);
+        assert_eq!(again.list(), vec!["c@x.com".to_string()]);
     }
 
     #[test]

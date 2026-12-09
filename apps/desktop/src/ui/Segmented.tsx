@@ -17,6 +17,8 @@ export interface ChoiceItem<T extends string> {
   /** 右边一枚弱计数。 */
   count?: number | string | null;
   icon?: string;
+  /** 自定义节点图标（平台 / 厂商 / 客户端 SVG）。 */
+  logo?: ReactNode;
   disabled?: boolean;
   title?: string;
 }
@@ -72,7 +74,7 @@ export function Tabs<T extends string>({
             className={`ti-tab${on ? " is-active" : ""}`}
             onClick={() => onChange(it.value)}
           >
-            {it.icon ? <Icon name={it.icon} size={13} /> : null}
+            {it.logo ? it.logo : it.icon ? <Icon name={it.icon} size={13} /> : null}
             <span className="truncate">{it.label}</span>
             {it.count != null ? <span className="ti-tab-n">{it.count}</span> : null}
           </button>
@@ -115,7 +117,7 @@ export function Segmented<T extends string>({
             className={`seg-btn${on ? " is-on" : ""}`}
             onClick={() => onChange(it.value)}
           >
-            {it.icon ? <Icon name={it.icon} size={13} /> : null}
+            {it.logo ? it.logo : it.icon ? <Icon name={it.icon} size={13} /> : null}
             <span>{it.label}</span>
             {it.count != null ? <span className="seg-n">{it.count}</span> : null}
           </button>

@@ -24,6 +24,7 @@ import { AccountInspector } from "../accounts/AccountInspector";
 import { createCursorAccountView } from "../accounts/model";
 import { PoolChips } from "../accounts/PoolChips";
 import {
+  inGatewayRoster,
   matchesPoolFilter,
   POOL_FILTER_LABEL,
   POOL_FILTER_ORDER,
@@ -91,8 +92,14 @@ import { Select } from "../ui/Select";
 import { toast } from "../ui/toast";
 import { gatewayChanged } from "../relay/gatewayBus";
 import { ChannelLogo } from "../relay/ChannelPicker";
-import { AccountsToolbar, FilterRow, type MenuItem, type StatusPillItem } from "./accounts/AccountsToolbar";
-import { Popover } from "./accounts/Popover";
+import {
+  AccountsHeaderContext,
+  AccountsToolbar,
+  FilterRow,
+  type MenuItem,
+  type StatusPillItem,
+} from "./accounts/AccountsToolbar";
+import { MenuList, Popover } from "./accounts/Popover";
 import { SkeletonCards } from "./accounts/ChatGptProviderParts";
 import { CursorSaveViewModal } from "./accounts/CursorSaveViewModal";
 import { AddAccountModal } from "./accounts/AddAccountModal";
@@ -118,167 +125,329 @@ import { WorkbuddyAccounts } from "./accounts/WorkbuddyAccounts";
 import { accountsChanged, usePlatformCounts } from "./accounts/platformCounts";
 import { Tabs } from "../ui/Segmented";
 import { shownEmail, useEmailMask } from "../ui/privacy";
+import { readRemembered, writeRemembered } from "../ui/rememberTab";
 import "./accounts/accounts.css";
 import "./accounts/acct-cursor.css";
 
 const SORTS: AccountSort[] = ["added", "reset", "botReset", "checked"];
+const CORE_PLATFORMS: AccountPlatform[] = ["cursor", "claude", "chatgpt", "antigravity", "provider"];
+const MAX_INLINE_PLATFORMS = 5;
+const ACCOUNTS_PLATFORM_KEY = "accounts.platform";
+const VALID_PLATFORMS = new Set<string>([...ACCOUNT_PLATFORMS.map((p) => p.id), "gemini-web"]);
+
+function isAccountPlatform(v: string): v is AccountPlatform {
+  return VALID_PLATFORMS.has(v);
+}
 
 /**
- * 页头只有一行：平台页签站在标题的位置，每枚只在该平台有号时显示计数（消除满排 0 的视觉噪音）；
- * 一旦用户已在至少一个平台绑了号，主栏只摆「已有号的平台 + 当前选中的平台」，其余空平台收拢进
- * 「其他平台」轻菜单，一眼聚焦常用号源，同时任意平台一键可达。
+ * 账号页单栏顶栏：左边固定最多 5 枚带品牌图标的常用 / 已有号平台页签 + 带搜索的「更多」平台浮层；
+ * 右边由当前平台的 `AccountsToolbar` 原位接入搜索、状态与条件筛选、刷新、更多（含隐藏邮箱与 JSON 导入导出）及添加账号。
  */
 export function AccountsPage({ route, onGo }: { route: Route; onGo: (r: Route) => void }) {
-  const platform: AccountPlatform = route.platform ?? "cursor";
+  const platform: AccountPlatform = route.platform ?? readRemembered(ACCOUNTS_PLATFORM_KEY, isAccountPlatform) ?? "cursor";
+
+  useEffect(() => {
+    if (route.platform) writeRemembered(ACCOUNTS_PLATFORM_KEY, route.platform);
+  }, [route.platform]);
+
+  const selectPlatform = useCallback(
+    (id: AccountPlatform) => {
+      writeRemembered(ACCOUNTS_PLATFORM_KEY, id);
+      onGo(go("accounts", { platform: id }));
+    },
+    [onGo],
+  );
   const counts = usePlatformCounts();
   const [masked, setMasked] = useEmailMask();
   const [moreOpen, setMoreOpen] = useState(false);
+  const [platformQuery, setPlatformQuery] = useState("");
+  const [fallbackMoreOpen, setFallbackMoreOpen] = useState(false);
   const [bundleOpen, setBundleOpen] = useState(false);
   const [bundleSeq, setBundleSeq] = useState(0);
+  const [toolbarHost, setToolbarHost] = useState<HTMLDivElement | null>(null);
+  const [toolbarClaimed, setToolbarClaimed] = useState(false);
   const moreBtn = useRef<HTMLButtonElement | null>(null);
+  const fallbackMoreBtn = useRef<HTMLButtonElement | null>(null);
   const tabs = null;
 
-  const hasAny = ACCOUNT_PLATFORMS.some((p) => (counts[p.id] ?? 0) > 0);
-  const visiblePlatforms = hasAny
-    ? ACCOUNT_PLATFORMS.filter((p) => (counts[p.id] ?? 0) > 0 || p.id === platform)
-    : ACCOUNT_PLATFORMS;
-  const collapsedPlatforms = hasAny
-    ? ACCOUNT_PLATFORMS.filter((p) => (counts[p.id] ?? 0) === 0 && p.id !== platform)
-    : [];
+  const withAccounts = useMemo(
+    () => ACCOUNT_PLATFORMS.filter((p) => (counts[p.id] ?? 0) > 0),
+    [counts],
+  );
+
+  const inlinePlatforms = useMemo(() => {
+    const base =
+      withAccounts.length > 0
+        ? withAccounts
+        : ACCOUNT_PLATFORMS.filter((p) => CORE_PLATFORMS.includes(p.id));
+    const head = base.slice(0, MAX_INLINE_PLATFORMS);
+    if (head.some((p) => p.id === platform)) return head;
+    const activeMeta =
+      ACCOUNT_PLATFORMS.find((p) => p.id === platform) ?? {
+        id: platform,
+        label: platform === "gemini-web" ? "Gemini Web" : platform,
+      };
+    return [...base.slice(0, MAX_INLINE_PLATFORMS - 1), activeMeta];
+  }, [withAccounts, platform]);
+
+  const inlineIds = useMemo(() => new Set(inlinePlatforms.map((p) => p.id)), [inlinePlatforms]);
+  const extraActiveCount = useMemo(
+    () => withAccounts.filter((p) => !inlineIds.has(p.id)).length,
+    [withAccounts, inlineIds],
+  );
+
+  const popPlatforms = useMemo(() => {
+    const kw = platformQuery.trim().toLowerCase();
+    if (kw) {
+      return ACCOUNT_PLATFORMS.filter(
+        (p) =>
+          p.label.toLowerCase().includes(kw) ||
+          (p.shortLabel?.toLowerCase().includes(kw) ?? false) ||
+          p.id.toLowerCase().includes(kw),
+      );
+    }
+    return ACCOUNT_PLATFORMS.filter((p) => !inlineIds.has(p.id));
+  }, [platformQuery, inlineIds]);
+
+  const globalMore = useMemo<MenuItem[]>(
+    () => [
+      {
+        label: masked ? "显示邮箱" : "隐藏邮箱",
+        icon: masked ? "eye" : "eyeOff",
+        onSelect: () => setMasked(!masked),
+      },
+      {
+        label: "JSON 导入 / 导出…",
+        icon: "export",
+        onSelect: () => setBundleOpen(true),
+      },
+    ],
+    [masked, setMasked],
+  );
+
+  const headerSlot = useMemo(
+    () => ({
+      host: toolbarHost,
+      globalMore,
+      setClaimed: setToolbarClaimed,
+    }),
+    [toolbarHost, globalMore],
+  );
+
+  const popWithAccounts = popPlatforms.filter((p) => (counts[p.id] ?? 0) > 0);
+  const popEmpty = popPlatforms.filter((p) => (counts[p.id] ?? 0) === 0);
+  const isSearchingPlatform = platformQuery.trim().length > 0;
+
+  const renderPlatformOption = (p: (typeof ACCOUNT_PLATFORMS)[number]) => {
+    const n = counts[p.id] ?? 0;
+    const on = p.id === platform;
+    return (
+      <button
+        key={p.id}
+        type="button"
+        role="menuitem"
+        className={`rail-pop-opt${on ? " is-on" : ""}`}
+        onClick={() => {
+          setMoreOpen(false);
+          setPlatformQuery("");
+          selectPlatform(p.id);
+        }}
+      >
+        <span className="rail-pop-ico">
+          <ChannelLogo id={p.id} size={15} />
+        </span>
+        <span className="rail-pop-name truncate">{p.label}</span>
+        {n > 0 ? <span className="rail-pop-meta">{n}</span> : null}
+        {on ? <Icon name="check" size={12} className="sel-check" /> : null}
+      </button>
+    );
+  };
 
   return (
-    <div className="acct-page">
-      <div className="page-head acct-head">
-        <div className="acct-tabs-row">
-          <Tabs<AccountPlatform>
-            value={platform}
-            label="账号平台"
-            items={visiblePlatforms.map((p) => {
-              const n = counts[p.id];
-              return { value: p.id, label: p.label, count: n && n > 0 ? n : null };
-            })}
-            onChange={(id) => onGo(go("accounts", { platform: id === "cursor" ? undefined : id }))}
+    <AccountsHeaderContext.Provider value={headerSlot}>
+      <div className="acct-page">
+        <div className="top-rail acct-head" data-tauri-drag-region>
+          <div className="top-rail-nav">
+            <Tabs<AccountPlatform>
+              value={platform}
+              label="账号平台"
+              items={inlinePlatforms.map((p) => {
+                const n = counts[p.id];
+                return {
+                  value: p.id,
+                  label: p.shortLabel ?? p.label,
+                  title: p.label,
+                  logo: <ChannelLogo id={p.id} size={14} />,
+                  count: n && n > 0 ? n : null,
+                };
+              })}
+              onChange={selectPlatform}
+            />
+            {ACCOUNT_PLATFORMS.length > inlinePlatforms.length ? (
+              <>
+                <button
+                  ref={moreBtn}
+                  type="button"
+                  className={`ti-tab top-rail-more${moreOpen ? " is-open" : ""}`}
+                  aria-haspopup="menu"
+                  aria-expanded={moreOpen}
+                  onClick={() => {
+                    setMoreOpen((v) => !v);
+                    if (moreOpen) setPlatformQuery("");
+                  }}
+                >
+                  <span>更多</span>
+                  {extraActiveCount > 0 ? <span className="ti-tab-n">+{extraActiveCount}</span> : null}
+                  <Icon name="chevron" size={11} className="top-rail-chev" />
+                </button>
+                <Popover
+                  anchor={moreBtn}
+                  open={moreOpen}
+                  onClose={() => {
+                    setMoreOpen(false);
+                    setPlatformQuery("");
+                  }}
+                  align="start"
+                  width={236}
+                  label="切换平台"
+                >
+                  <div className="rail-pop">
+                    <label className="ti-search rail-pop-search">
+                      <Icon name="search" size={13} />
+                      <input
+                        autoFocus
+                        value={platformQuery}
+                        placeholder="搜索平台…"
+                        spellCheck={false}
+                        onChange={(e) => setPlatformQuery(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape" && platformQuery) {
+                            e.preventDefault();
+                            setPlatformQuery("");
+                          } else if (e.key === "Enter" && popPlatforms[0]) {
+                            e.preventDefault();
+                            const target = popPlatforms[0].id;
+                            setMoreOpen(false);
+                            setPlatformQuery("");
+                            onGo(go("accounts", { platform: target === "cursor" ? undefined : target }));
+                          }
+                        }}
+                      />
+                      {platformQuery ? (
+                        <button type="button" className="ti-search-x" onClick={() => setPlatformQuery("")} aria-label="清空">
+                          <Icon name="close" size={10} />
+                        </button>
+                      ) : null}
+                    </label>
+                    <div className="rail-pop-list" role="menu">
+                      {popPlatforms.length === 0 ? (
+                        <div className="rail-pop-empty">没有匹配的平台</div>
+                      ) : isSearchingPlatform || popWithAccounts.length === 0 ? (
+                        popPlatforms.map(renderPlatformOption)
+                      ) : (
+                        <>
+                          <div className="rail-pop-group">已有账号</div>
+                          {popWithAccounts.map(renderPlatformOption)}
+                          {popEmpty.length > 0 ? (
+                            <>
+                              <div className="rail-pop-sep" />
+                              <div className="rail-pop-group">其他平台</div>
+                              {popEmpty.map(renderPlatformOption)}
+                            </>
+                          ) : null}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </Popover>
+              </>
+            ) : null}
+          </div>
+
+          <div
+            ref={setToolbarHost}
+            className="top-rail-tools"
+            style={toolbarClaimed ? undefined : { display: "none" }}
           />
-          {collapsedPlatforms.length > 0 ? (
-            <>
-              <span className="ti-tabs-sep" aria-hidden />
+          {!toolbarClaimed ? (
+            <div className="top-rail-tools">
               <button
-                ref={moreBtn}
+                ref={fallbackMoreBtn}
                 type="button"
-                className={`ti-tab acct-more-tab${moreOpen ? " is-open" : ""}`}
+                className="ti-key is-icon tip-end"
                 aria-haspopup="menu"
-                aria-expanded={moreOpen}
-                onClick={() => setMoreOpen((v) => !v)}
+                aria-expanded={fallbackMoreOpen}
+                aria-label="更多操作"
+                data-tip={fallbackMoreOpen ? undefined : "更多"}
+                onClick={() => setFallbackMoreOpen((v) => !v)}
               >
-                <span>其他平台</span>
-                <span className="ti-tab-n">{collapsedPlatforms.length}</span>
-                <Icon name="chevron" size={11} className="acct-more-chev" />
+                <Icon name="more" size={15} />
               </button>
               <Popover
-                anchor={moreBtn}
-                open={moreOpen}
-                onClose={() => setMoreOpen(false)}
-                align="start"
-                width={200}
+                anchor={fallbackMoreBtn}
+                open={fallbackMoreOpen}
+                onClose={() => setFallbackMoreOpen(false)}
+                label="更多操作"
                 role="menu"
-                label="其他平台"
+                width={216}
               >
-                <div className="acct-menu">
-                  {collapsedPlatforms.map((p) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      role="menuitem"
-                      className="acct-menu-item acct-platform-opt"
-                      onClick={() => {
-                        setMoreOpen(false);
-                        onGo(go("accounts", { platform: p.id === "cursor" ? undefined : p.id }));
-                      }}
-                    >
-                      <span className="acct-menu-ico">
-                        <ChannelLogo id={p.id} size={14} />
-                      </span>
-                      <span className="acct-menu-text">
-                        <span className="truncate">{p.label}</span>
-                      </span>
-                    </button>
-                  ))}
-                </div>
+                <MenuList items={globalMore} onClose={() => setFallbackMoreOpen(false)} />
               </Popover>
-            </>
+            </div>
           ) : null}
         </div>
-        <button
-          type="button"
-          className="ti-key is-quiet acct-bundle-btn"
-          title="统一 JSON 导入 / 导出（兼容 sub2api / CLIProxyAPI / auth.json）"
-          onClick={() => setBundleOpen(true)}
-        >
-          <Icon name="export" size={13} />
-          <span>JSON 导入 / 导出</span>
-        </button>
-        <button
-          type="button"
-          className="ti-key is-icon acct-mask tip-end"
-          aria-pressed={masked}
-          data-tip={masked ? "显示邮箱" : "隐藏邮箱"}
-          aria-label={masked ? "显示邮箱" : "隐藏邮箱"}
-          onClick={() => setMasked(!masked)}
-        >
-          <Icon name={masked ? "eyeOff" : "eye"} size={15} />
-        </button>
+        <div key={bundleSeq}>
+          {platform === "chatgpt" ? (
+            <ChatGptAccounts tabs={tabs} />
+          ) : platform === "grok" ? (
+            <GrokAccounts tabs={tabs} onGo={onGo} />
+          ) : platform === "kiro" ? (
+            <KiroAccounts tabs={tabs} onGo={onGo} />
+          ) : platform === "zcode" ? (
+            <ZcodeAccounts tabs={tabs} onGo={onGo} />
+          ) : platform === "qoder" ? (
+            <QoderAccounts tabs={tabs} onGo={onGo} />
+          ) : platform === "claude" ? (
+            <ClaudeAccounts tabs={tabs} onGo={onGo} />
+          ) : platform === "antigravity" ? (
+            <AntigravityAccounts tabs={tabs} onGo={onGo} />
+          ) : platform === "doubao" ? (
+            <DoubaoAccounts tabs={tabs} onGo={onGo} />
+          ) : platform === "workbuddy" ? (
+            <WorkbuddyAccounts tabs={tabs} onGo={onGo} />
+          ) : platform === "copilot" ? (
+            <CopilotAccounts tabs={tabs} onGo={onGo} />
+          ) : platform === "trae" ? (
+            <TraeAccounts tabs={tabs} onGo={onGo} />
+          ) : platform === "tabbit" ? (
+            <TabbitAccounts tabs={tabs} onGo={onGo} />
+          ) : platform === "quick" ? (
+            <QuickAccounts tabs={tabs} onGo={onGo} />
+          ) : platform === "kimi-work" ? (
+            <KimiWorkAccounts tabs={tabs} onGo={onGo} />
+          ) : platform === "minimax-code" ? (
+            <MinimaxAccounts tabs={tabs} onGo={onGo} />
+          ) : platform === "stepcode" ? (
+            <StepcodeAccounts tabs={tabs} onGo={onGo} />
+          ) : platform === "catpaw" ? (
+            <CatpawAccounts tabs={tabs} onGo={onGo} />
+          ) : platform === "gemini-web" ? (
+            <GeminiWebAccounts tabs={tabs} onGo={onGo} />
+          ) : platform === "provider" ? (
+            <ProviderAccounts tabs={tabs} onGo={onGo} />
+          ) : (
+            <CursorAccounts tabs={tabs} onGo={onGo} />
+          )}
+        </div>
+        {bundleOpen ? (
+          <BundleModal
+            currentPlatform={platform}
+            onClose={() => setBundleOpen(false)}
+            onImported={() => setBundleSeq((n) => n + 1)}
+          />
+        ) : null}
       </div>
-      <div key={bundleSeq}>
-      {platform === "chatgpt" ? (
-        <ChatGptAccounts tabs={tabs} />
-      ) : platform === "grok" ? (
-        <GrokAccounts tabs={tabs} onGo={onGo} />
-      ) : platform === "kiro" ? (
-        <KiroAccounts tabs={tabs} onGo={onGo} />
-      ) : platform === "zcode" ? (
-        <ZcodeAccounts tabs={tabs} onGo={onGo} />
-      ) : platform === "qoder" ? (
-        <QoderAccounts tabs={tabs} onGo={onGo} />
-      ) : platform === "claude" ? (
-        <ClaudeAccounts tabs={tabs} onGo={onGo} />
-      ) : platform === "antigravity" ? (
-        <AntigravityAccounts tabs={tabs} onGo={onGo} />
-      ) : platform === "doubao" ? (
-        <DoubaoAccounts tabs={tabs} onGo={onGo} />
-      ) : platform === "workbuddy" ? (
-        <WorkbuddyAccounts tabs={tabs} onGo={onGo} />
-      ) : platform === "copilot" ? (
-        <CopilotAccounts tabs={tabs} onGo={onGo} />
-      ) : platform === "trae" ? (
-        <TraeAccounts tabs={tabs} onGo={onGo} />
-      ) : platform === "tabbit" ? (
-        <TabbitAccounts tabs={tabs} onGo={onGo} />
-      ) : platform === "quick" ? (
-        <QuickAccounts tabs={tabs} onGo={onGo} />
-      ) : platform === "kimi-work" ? (
-        <KimiWorkAccounts tabs={tabs} onGo={onGo} />
-      ) : platform === "minimax-code" ? (
-        <MinimaxAccounts tabs={tabs} onGo={onGo} />
-      ) : platform === "stepcode" ? (
-        <StepcodeAccounts tabs={tabs} onGo={onGo} />
-      ) : platform === "catpaw" ? (
-        <CatpawAccounts tabs={tabs} onGo={onGo} />
-      ) : platform === "gemini-web" ? (
-        <GeminiWebAccounts tabs={tabs} onGo={onGo} />
-      ) : platform === "provider" ? (
-        <ProviderAccounts tabs={tabs} onGo={onGo} />
-      ) : (
-        <CursorAccounts tabs={tabs} onGo={onGo} />
-      )}
-      </div>
-      {bundleOpen ? (
-        <BundleModal
-          currentPlatform={platform}
-          onClose={() => setBundleOpen(false)}
-          onImported={() => setBundleSeq((n) => n + 1)}
-        />
-      ) : null}
-    </div>
+    </AccountsHeaderContext.Provider>
   );
 }
 
@@ -791,38 +960,6 @@ function CursorAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) => void })
   }
 
   /**
-   * 卡上那枚虚线「+ 放进网关号池」。放进去就是改本机网关的一份名单，不碰账号本身，
-   * 所以不先问；5 秒内能撤销。
-   */
-  async function enrollOne(a: Account) {
-    try {
-      await gateway.enroll([a.email]);
-      await pools.reload();
-      gatewayChanged();
-      toast.ok("已放进本地网关的 Cursor 号池", {
-        detail: shownEmail(a.email, masked),
-        duration: 5000,
-        action: {
-          label: "撤销",
-          onClick: () =>
-            void (async () => {
-              try {
-                await gateway.unenroll(a.email);
-                await pools.reload();
-                gatewayChanged();
-                toast.info("已从网关号池拿出来");
-              } catch (err) {
-                toast.error("撤销没成功", { detail: err });
-              }
-            })(),
-        },
-      });
-    } catch (err) {
-      toast.error("没能放进网关号池", { detail: err });
-    }
-  }
-
-  /**
    * 号加进来之后：重读、页签上的数、一句话；勾了「同时放进网关号池」就接着放。
    *
    * 只放此刻出得了流量的那几个（掉登录、已失效的放进去也只会被接力跳过）。放不进去只报错、
@@ -1278,23 +1415,23 @@ function CursorAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) => void })
                 highlighted={selecting ? picked : a.id === openId}
                 current={usingCursor}
                 onOpen={selecting ? () => toggleSelect(a.id) : () => setOpenId(a.id)}
-                chips={
-                  <span className="acct-chips" aria-label="所在池">
-                    {/* 批量查找把两堆混在一列里了，归档的那几个得标出来。 */}
-                    {lookup && a.archivedAt ? (
-                      <span className="use-chip" title="这个号在「已归档」里">
-                        <Icon name="archive" size={10} />
-                        已归档
-                      </span>
-                    ) : null}
-                    <PoolChips
-                      membership={pools.membership(a.email)}
-                      addable={canServeTraffic(a)}
-                      // 网关状态还没读到时不给：读到之前每张卡都会像「没进号池」。多选时也不给，免得点卡时误按。
-                      onEnroll={!selecting && pools.gateway ? () => enrollOne(a) : undefined}
-                    />
-                  </span>
-                }
+                chips={(() => {
+                  const m = pools.membership(a.email);
+                  const showArchive = Boolean(lookup && a.archivedAt);
+                  const showGw = inGatewayRoster(m.gateway);
+                  if (!showArchive && !showGw) return undefined;
+                  return (
+                    <span className="acct-chips" aria-label="所在池">
+                      {showArchive ? (
+                        <span className="use-chip" title="这个号在「已归档」里">
+                          <Icon name="archive" size={10} />
+                          已归档
+                        </span>
+                      ) : null}
+                      <PoolChips membership={m} />
+                    </span>
+                  );
+                })()}
                 actions={
                   selecting ? (
                     <span className={`acct-pick${picked ? " is-on" : ""}`} aria-hidden>

@@ -182,7 +182,7 @@ pub async fn generate(
         return Err(UpstreamError::new(
             UpstreamKind::BadRequest,
             400,
-            "Cursor 这条出图链路只做文生图，不支持图片编辑；用 gpt-image-2（需要 ChatGPT 账号）",
+            "Grok Build 桌面这条出图链路只做文生图，不支持图片编辑；用 gpt-image-2（需要 ChatGPT 账号）",
         ));
     }
     let req = RunGenerateImageRequest {
@@ -307,7 +307,7 @@ fn clarify_permission(err: UpstreamError) -> UpstreamError {
         // 说「Grok Bot」而不是上游那句「Developer / Sand」：sand 是 Cursor 的内部代号，
         // 用户在账号卡和官网上看到的是 Grok Bot，而实测门禁认的就是这个权限。
         format!(
-            "这个 Cursor 号没有 Grok Bot 权限，出不了图。付费号（Premium 档起）大多有，免费号没有——换一个账号卡上 Bot 那一行不是「无权限」的号。上游原话：{}",
+            "这个 Grok Build 桌面账号没有 Grok Bot 权限，出不了图。付费号（Premium 档起）大多有，免费号没有——换一个账号卡上 Bot 那一行不是「无权限」的号。上游原话：{}",
             err.message
         ),
     );

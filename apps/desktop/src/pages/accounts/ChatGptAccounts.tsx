@@ -41,7 +41,7 @@ import { Select } from "../../ui/Select";
 import { toast } from "../../ui/toast";
 import { AccountsToolbar, FilterRow, type MenuItem, type StatusPillItem } from "./AccountsToolbar";
 import { ChannelChips, ChannelPickRow, initialChannelPick, type ChannelPick } from "./ChannelChips";
-import { loadAutoPlace, placeAndToast, saveAutoPlace } from "./channelPlacement";
+import { channelsOfAccount, loadAutoPlace, placeAndToast, saveAutoPlace } from "./channelPlacement";
 import { eachLimit, SkeletonCards } from "./ChatGptProviderParts";
 import { accountsChanged } from "./platformCounts";
 import {
@@ -351,8 +351,7 @@ export function ChatGptAccounts(_props: { tabs: ReactNode }) {
               </button>
             }
           >
-            {/* 不换行空格：「Codex CLI」不该在行尾被拆成两半。 */}
-            Plus / Pro / Team 订阅都行，凭证只存在这台电脑上，Codex{"\u00a0"}CLI 指到本机网关就能用。
+            支持 Plus / Pro / Team 授权登录、读取本机 Codex{"\u00a0"}CLI 或粘贴凭证。
           </Empty>
         )
       ) : shown.length === 0 ? (
@@ -391,14 +390,16 @@ export function ChatGptAccounts(_props: { tabs: ReactNode }) {
                 onOpen={() => setOpenId(a.id)}
                 badges={!a.enabled ? <span className="pill pill-quiet">已暂停</span> : undefined}
                 chips={
-                  <ChannelChips
-                    status={status}
-                    platform="chatgpt"
-                    platformLabel="ChatGPT"
-                    accountId={a.id}
-                    addable={a.enabled && usable}
-                    onChanged={reloadStatus}
-                  />
+                  channelsOfAccount(status, "chatgpt", a.id).length > 0 ? (
+                    <ChannelChips
+                      status={status}
+                      platform="chatgpt"
+                      platformLabel="ChatGPT"
+                      accountId={a.id}
+                      addable={a.enabled && usable}
+                      onChanged={reloadStatus}
+                    />
+                  ) : undefined
                 }
                 // 用不了的号卡上已经有一句「需要重新授权 · 去授权」，末行不再摆第二个。
                 actions={

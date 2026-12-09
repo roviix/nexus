@@ -293,14 +293,11 @@ function ChatGptAccountCard({
   const needsLogin = !chatgptUsable(managed);
   const alertBanner = needsLogin ? (
     <div className="acct-alert danger">
-      <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="2">
-        <circle cx="12" cy="12" r="10" />
-        <path d="M12 8v4M12 16h.01" />
-      </svg>
-      <span>{problem?.label || managed.lastError || "需要重新授权"}</span>
+      <span className="truncate">{problem?.label || managed.lastError || "需要重新授权"}</span>
       <button
         type="button"
-        className="act"
+        className="ti-key is-sm"
+        style={{ marginLeft: "auto" }}
         onClick={(e) => {
           e.stopPropagation();
           onOpen?.();

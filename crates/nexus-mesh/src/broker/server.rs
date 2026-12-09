@@ -31,12 +31,13 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use bytes::{Bytes, BytesMut};
 use hyper_util::rt::TokioIo;
+use ring::digest::{digest, SHA256};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -211,6 +212,7 @@ fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/v1/mesh/health", get(health_handler))
         .route("/v2/mesh/health", get(health_handler))
+        .route("/v1/catalog/pricing.json", get(pricing_catalog_handler))
         .route("/v2/mesh/pair/resolve", post(resolve_handler))
         .route("/v2/mesh/pair/confirm", post(confirm_handler))
         .route(
@@ -240,6 +242,143 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
         "timestamp": now_secs(),
         "online_providers": online
     }))
+}
+
+const EMBEDDED_CURATED_PRICING: &str =
+    include_str!("../../../../apps/desktop/src/gateway/pricing-curated.json");
+const EMBEDDED_CATALOG_PRICING: &str =
+    include_str!("../../../../apps/desktop/src/gateway/pricing-catalog.json");
+
+struct DiskPricingCache {
+    path: String,
+    modified: Option<SystemTime>,
+    len: u64,
+    body: Bytes,
+    etag: String,
+}
+
+fn sha256_etag(bytes: &[u8]) -> String {
+    let sum = digest(&SHA256, bytes);
+    let mut hex = String::with_capacity(64);
+    for b in sum.as_ref() {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    format!("\"sha256-{}\"", &hex[..24])
+}
+
+fn builtin_pricing_payload() -> &'static (Bytes, String) {
+    static BUILTIN: OnceLock<(Bytes, String)> = OnceLock::new();
+    BUILTIN.get_or_init(|| {
+        let curated_val: serde_json::Value =
+            serde_json::from_str(EMBEDDED_CURATED_PRICING).unwrap_or_else(|_| json!({}));
+        let catalog_val: serde_json::Value =
+            serde_json::from_str(EMBEDDED_CATALOG_PRICING).unwrap_or_else(|_| json!({}));
+        let updated = curated_val
+            .get("updatedAt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let generated = catalog_val
+            .get("generatedAt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let generated_at = if !updated.is_empty() && updated >= generated {
+            updated
+        } else {
+            generated
+        };
+        let bundle = json!({
+            "schemaVersion": 1,
+            "generatedAt": generated_at,
+            "source": "nexus-cloud",
+            "curated": curated_val.get("curated").cloned().unwrap_or_else(|| json!([])),
+            "cards": catalog_val.get("cards").cloned().unwrap_or_else(|| json!({})),
+        });
+        let raw = serde_json::to_vec(&bundle).unwrap_or_default();
+        let etag = sha256_etag(&raw);
+        (Bytes::from(raw), etag)
+    })
+}
+
+fn load_pricing_payload() -> (Bytes, String) {
+    static DISK_CACHE: OnceLock<Mutex<Option<DiskPricingCache>>> = OnceLock::new();
+    if let Ok(path) = std::env::var("NEXUS_PRICING_FILE") {
+        let path = path.trim().to_string();
+        if !path.is_empty() {
+            if let Ok(meta) = std::fs::metadata(&path) {
+                let modified = meta.modified().ok();
+                let len = meta.len();
+                let cache = DISK_CACHE.get_or_init(|| Mutex::new(None));
+                if let Ok(guard) = cache.lock() {
+                    if let Some(hit) = guard.as_ref() {
+                        if hit.path == path && hit.modified == modified && hit.len == len {
+                            return (hit.body.clone(), hit.etag.clone());
+                        }
+                    }
+                }
+                if let Ok(raw) = std::fs::read(&path) {
+                    if serde_json::from_slice::<serde_json::Value>(&raw).is_ok() {
+                        let etag = sha256_etag(&raw);
+                        let body = Bytes::from(raw);
+                        if let Ok(mut guard) = cache.lock() {
+                            *guard = Some(DiskPricingCache {
+                                path,
+                                modified,
+                                len,
+                                body: body.clone(),
+                                etag: etag.clone(),
+                            });
+                        }
+                        return (body, etag);
+                    }
+                    warn!(%path, "NEXUS_PRICING_FILE 不是合法 JSON，回退内置价目");
+                }
+            }
+        }
+    }
+    let (body, etag) = builtin_pricing_payload();
+    (body.clone(), etag.clone())
+}
+
+/// 公开只读模型价目接口（`GET /v1/catalog/pricing.json`）。
+///
+/// 支持 `NEXUS_PRICING_FILE` 磁盘热更与 `If-None-Match` 304 省流；
+/// 未配置外部文件时直接返回随服务编译内置的最新全量价目包。
+async fn pricing_catalog_handler(headers: HeaderMap) -> Response {
+    let (body, etag) = load_pricing_payload();
+    let matches_etag = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .any(|candidate| candidate == "*" || candidate == etag || candidate == format!("W/{etag}"))
+        });
+    if matches_etag {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL, "public, max-age=3600".to_string()),
+                (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".to_string()),
+            ],
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/json; charset=utf-8".to_string(),
+            ),
+            (header::ETAG, etag),
+            (header::CACHE_CONTROL, "public, max-age=3600".to_string()),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".to_string()),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 async fn upgrade_pair() -> impl IntoResponse {
@@ -1557,5 +1696,31 @@ mod tests {
         assert!(f.blocked("ip", 150));
         assert!(!f.blocked("ip", 161), "锁定期过了自动解开");
         assert!(!f.blocked("ip", 162));
+    }
+
+    #[tokio::test]
+    async fn pricing_catalog_endpoint_serves_bundle_and_honors_etag() {
+        let resp = pricing_catalog_handler(HeaderMap::new()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let etag = resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("ETag header")
+            .to_string();
+        assert!(etag.starts_with("\"sha256-"));
+
+        let body = axum::body::to_bytes(resp.into_body(), 8 * 1024 * 1024)
+            .await
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val["schemaVersion"], 1);
+        assert!(val["curated"].as_array().is_some_and(|a| !a.is_empty()));
+        assert!(val["cards"].as_object().is_some_and(|m| !m.is_empty()));
+
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
+        let cached = pricing_catalog_handler(req_headers).await;
+        assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
     }
 }

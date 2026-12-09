@@ -1,20 +1,22 @@
 /**
  * 模型：网关此刻能接的所有模型，同一系列的档位并成一张卡。
  *
- * 两行筛选：第一行是来源（全部 / 某条通道 / 某台 Mesh 设备），第二行是类型、厂商和搜索。
- * 两行的计数是同一个单位——合并档位之后的卡片数，点进去看到几张就写几张。
- * 默认只摆已就绪通道的模型；卡片上的「试一下」对话模型开抽屉，出图 / 视频直接去体验页。
+ * 单栏顶栏：左侧收拢为带平台图标的「通道来源」下拉、带品牌图标的「厂商」下拉与按需出现的模态页签；
+ * 右侧是即时搜索与刷新。所有计数均为合并档位后的卡片数。
  */
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { channelOfModel, localChannels, peerPrefix, type LocalChannel } from "../gateway/channels";
+import { applyPricingSnapshot, getPricingMeta } from "../gateway/pricing";
 import { meshGetStatus } from "../ipc/api";
-import type { LocalModel, Modality } from "../ipc/models";
+import { models as modelsApi, type LocalModel, type Modality } from "../ipc/models";
 import type { MeshPeer, MeshStatus } from "../ipc/types";
-import { routeBlockReason } from "../relay/ChannelPicker";
+import { ChannelLogo, routeBlockReason } from "../relay/ChannelPicker";
 import { setGatewayRunning } from "../relay/gatewayBus";
 import { ModelCard } from "../relay/ModelCard";
 import { useRelay } from "../relay/useRelay";
+import { VendorLogo } from "../relay/VendorLogo";
 import { go, type Route } from "../shell/nav";
+import { ShellIcon } from "../shell/ShellIcon";
 import {
   ALL_SOURCES,
   filterCards,
@@ -28,7 +30,8 @@ import {
   type SourceInput,
 } from "../ui/models";
 import { Icon } from "../ui/primitives";
-import { Segmented, type ChoiceItem } from "../ui/Segmented";
+import { readRemembered, writeRemembered } from "../ui/rememberTab";
+import { Tabs, type ChoiceItem } from "../ui/Segmented";
 import { Select, type SelectOption } from "../ui/Select";
 import { TryDrawer, type TryLane } from "./models/TryDrawer";
 import "./models/models.css";
@@ -36,11 +39,17 @@ import "./models/models.css";
 const MODALITY_LABEL: Record<Modality, string> = { chat: "对话", image: "图片", video: "视频" };
 const MODALITIES: Modality[] = ["chat", "image", "video"];
 const NO_FILTER: CardFilter = { query: "", vendor: "all", modality: "all" };
+const MODELS_SOURCE_KEY = "models.source";
+const MODELS_MODALITY_KEY = "models.modality";
 
-/**
- * 进不进第一行：就绪的通道和 Mesh 设备。Cursor 的对话中转被上游关掉时它不算就绪，可号还在、
- * 出图那条链路也还在——有号就照摆，`sourceRail` 会把它挪到分隔线后面、不计入「全部」。
- */
+function isNonEmpty(v: string): v is string {
+  return v.trim().length > 0;
+}
+
+function isModalityFilter(v: string): v is Modality | "all" {
+  return v === "all" || v === "chat" || v === "image" || v === "video";
+}
+
 function listed(c: LocalChannel): boolean {
   if (c.kind === "mesh" || c.ready) return true;
   return c.lane.candidates.length > 0 && (c.chatModels.length > 0 || Boolean(c.unavailableReason));
@@ -53,14 +62,39 @@ export function ModelsPage({ route, onGo }: { route: Route; onGo: (r: Route) => 
   const { reload } = relay;
   const [meshStatus, setMeshStatus] = useState<MeshStatus | null>(() => cachedModelsMesh);
   /** 选中的来源：通道 id、Mesh 设备名或节点 id；"all" = 全部。 */
-  const [sourceFilter, setSourceFilter] = useState<string>(route.channel ?? ALL_SOURCES);
-  const [filter, setFilter] = useState<CardFilter>(NO_FILTER);
+  const [sourceFilter, setSourceFilter] = useState<string>(
+    () => route.channel ?? readRemembered(MODELS_SOURCE_KEY, isNonEmpty) ?? ALL_SOURCES,
+  );
+  const [filter, setFilter] = useState<CardFilter>(() => ({
+    ...NO_FILTER,
+    modality: readRemembered(MODELS_MODALITY_KEY, isModalityFilter) ?? "all",
+  }));
   /** 打开「试一下」时预选的模型；null = 抽屉关着 */
   const [trying, setTrying] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  /** 云端或缓存价目热更到达后触发界面重算展示价格。 */
+  const [, setPricingVersion] = useState(0);
 
   useEffect(() => {
-    if (route.channel) setSourceFilter(route.channel);
+    let alive = true;
+    modelsApi
+      .pricingSnapshot()
+      .then((snap) => {
+        if (!alive || !snap) return;
+        applyPricingSnapshot(snap);
+        setPricingVersion((v) => v + 1);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (route.channel) {
+      setSourceFilter(route.channel);
+      writeRemembered(MODELS_SOURCE_KEY, route.channel);
+    }
   }, [route.channel]);
 
   const loadMesh = useCallback(
@@ -87,20 +121,18 @@ export function ModelsPage({ route, onGo }: { route: Route; onGo: (r: Route) => 
     [relay.gateway, relay.local, peers],
   );
 
-  // 「不可用」和接入页给路由挑通道是同一个判断（routeBlockReason）：网关报了停用原因的，
-  // 以及标准对话中转停着的 Cursor。这里数进「全部」的模型，客户端照着去调就该调得通。
   const sources = useMemo<SourceInput[]>(
     () =>
       channels.filter(listed).map((c) => ({
         id: c.id.toLowerCase(),
         label: c.label,
+        platform: c.platform,
         mesh: c.kind === "mesh",
         unavailable: routeBlockReason(c),
       })),
     [channels],
   );
 
-  // 目录按来源分好（键是小写的来源 id）。
   const bySource = useMemo(() => {
     const map = new Map<string, LocalModel[]>();
     for (const m of relay.local ?? []) {
@@ -109,8 +141,6 @@ export function ModelsPage({ route, onGo }: { route: Route; onGo: (r: Route) => 
       if (list) list.push(m);
       else map.set(key, [m]);
     }
-    // Mesh 设备：目录里还没有它的条目（老网关不把远端模型并进目录），按它报上来的 remote_models 补出来。
-    // 系列名带上设备前缀：两台设备借出同一个模型，是两张卡，不是一张卡的两个档位。
     for (const p of peers) {
       const key = p.device_name.toLowerCase();
       if (map.get(key)?.length) continue;
@@ -133,7 +163,6 @@ export function ModelsPage({ route, onGo }: { route: Route; onGo: (r: Route) => 
 
   const rail = useMemo(() => sourceRail(sources, bySource), [sources, bySource]);
 
-  /** 地址里的 `?channel=` 可能是设备的节点 id，也可能大小写不一：归一成来源 id。 */
   const selected = useMemo(() => {
     const raw = sourceFilter.trim();
     if (!raw || raw.toLowerCase() === ALL_SOURCES) return ALL_SOURCES;
@@ -147,7 +176,68 @@ export function ModelsPage({ route, onGo }: { route: Route; onGo: (r: Route) => 
   const vendors = useMemo(() => vendorRail(groups, filter), [groups, filter]);
   const modalities = useMemo(() => modalityRail(groups, filter), [groups, filter]);
 
-  // 选中的类型 / 厂商在这个来源里一张都没有时也留着它（写 0）：不然没有一格是选中的，看着像坏了。
+  const loading = relay.local == null;
+  const filtering = filter.query !== "" || filter.vendor !== "all" || filter.modality !== "all";
+  const missingSource = selected !== ALL_SOURCES && !rail.tabs.some((t) => t.id === selected);
+  const missingChannel = channels.find((c) => c.id.toLowerCase() === selected);
+  const missingLabel = missingChannel?.label ?? sourceFilter;
+
+  // 若记住的上次通道已被删除且并非地址显式指定，加载完成后自动回落到「全部通道」。
+  useEffect(() => {
+    if (!loading && !route.channel && missingSource) {
+      setSourceFilter(ALL_SOURCES);
+      writeRemembered(MODELS_SOURCE_KEY, ALL_SOURCES);
+    }
+  }, [loading, route.channel, missingSource]);
+
+  const sourceOptions = useMemo<SelectOption[]>(() => {
+    const hasGroups = rail.tabs.some((t) => t.mesh || t.unavailable);
+    const opts: SelectOption[] = [
+      {
+        value: ALL_SOURCES,
+        text: "全部通道",
+        label: (
+          <span className="mdl-opt-row">
+            <ShellIcon name="layers" size={13} />
+            <span className="truncate">全部通道</span>
+          </span>
+        ),
+        meta: loading ? "—" : rail.all,
+      },
+    ];
+    for (const t of rail.tabs) {
+      const group = !hasGroups ? undefined : t.unavailable ? "当前不可用" : t.mesh ? "远端设备" : "本地通道";
+      opts.push({
+        value: t.id,
+        text: t.label,
+        group,
+        hint: t.unavailable ? `不计入全部：${t.unavailable}` : t.label,
+        label: (
+          <span className="mdl-opt-row">
+            {t.mesh ? <Icon name="mesh" size={14} /> : <ChannelLogo id={t.platform ?? t.id} size={14} />}
+            <span className="truncate">{t.label}</span>
+          </span>
+        ),
+        meta: t.n,
+      });
+    }
+    if (missingSource) {
+      opts.push({
+        value: selected,
+        text: missingLabel,
+        group: "当前选择",
+        label: (
+          <span className="mdl-opt-row">
+            <ChannelLogo id={missingChannel?.platform ?? selected} size={14} />
+            <span className="truncate">{missingLabel}</span>
+          </span>
+        ),
+        meta: 0,
+      });
+    }
+    return opts;
+  }, [rail, loading, missingSource, selected, missingLabel, missingChannel]);
+
   const typeItems = useMemo<ChoiceItem<Modality | "all">[]>(() => {
     const list = [...modalities];
     if (filter.modality !== "all" && !list.some((k) => k.id === filter.modality)) list.push({ id: filter.modality, n: 0 });
@@ -159,22 +249,49 @@ export function ModelsPage({ route, onGo }: { route: Route; onGo: (r: Route) => 
   }, [modalities, filter.modality]);
 
   const vendorOptions = useMemo<SelectOption[]>(() => {
-    const list: SelectOption[] = vendors.map((v) => ({ value: v.vendor, label: v.label, meta: v.n }));
+    const list: SelectOption[] = vendors.map((v) => ({
+      value: v.vendor,
+      text: v.label,
+      label: (
+        <span className="mdl-opt-row">
+          <VendorLogo vendor={v.vendor} size={14} />
+          <span className="truncate">{v.label}</span>
+        </span>
+      ),
+      meta: v.n,
+    }));
     if (filter.vendor !== "all" && !vendors.some((v) => v.vendor === filter.vendor)) {
-      list.push({ value: filter.vendor, label: vendorLabel(filter.vendor), meta: 0 });
+      const lbl = vendorLabel(filter.vendor);
+      list.push({
+        value: filter.vendor,
+        text: lbl,
+        label: (
+          <span className="mdl-opt-row">
+            <VendorLogo vendor={filter.vendor} size={14} />
+            <span className="truncate">{lbl}</span>
+          </span>
+        ),
+        meta: 0,
+      });
     }
-    return [{ value: "all", label: "全部厂商", meta: vendors.reduce((n, v) => n + v.n, 0) }, ...list];
+    return [
+      {
+        value: "all",
+        text: "全部厂商",
+        label: "全部厂商",
+        meta: vendors.reduce((n, v) => n + v.n, 0),
+      },
+      ...list,
+    ];
   }, [vendors, filter.vendor]);
 
   const chatIds = useMemo(() => models.filter((m) => (m.modality ?? "chat") === "chat").map((m) => m.id), [models]);
 
   const startGateway = useCallback(async () => {
     await setGatewayRunning(true);
-    // 广播会让每个 useRelay 各自重读；这里再等本页这一次读完，横幅和发送键同一帧翻过来，不闪回「未开启」。
     await reload();
   }, [reload]);
 
-  /** 前缀（小写）→ 来源的显示名：「试一下」的下拉按来源分组时，组名照原样写设备名、通道名。 */
   const sourceLabels = useMemo(() => {
     const m = new Map<string, string>();
     for (const c of channels) m.set(c.id.toLowerCase(), c.label);
@@ -187,22 +304,27 @@ export function ModelsPage({ route, onGo }: { route: Route; onGo: (r: Route) => 
   const groupLabel = useCallback((prefix: string) => sourceLabels.get(prefix.toLowerCase()), [sourceLabels]);
   const lane: TryLane = { ready: Boolean(relay.gateway?.running), start: startGateway, modelIds: chatIds, groupLabel };
 
-  const loading = relay.local == null;
-  const filtering = filter.query !== "" || filter.vendor !== "all" || filter.modality !== "all";
-  /** 选中的来源没有页签（一张卡都没有，或没就绪）：地址直达时会遇到。 */
-  const missingSource = selected !== ALL_SOURCES && !rail.tabs.some((t) => t.id === selected);
-  const missingLabel = channels.find((c) => c.id.toLowerCase() === selected)?.label ?? sourceFilter;
-  const excluded = rail.tabs.filter((t) => t.unavailable);
   const showTypes = typeItems.length > 2 || filter.modality !== "all";
+  const showSources = rail.tabs.length > 0 || selected !== ALL_SOURCES;
 
   async function refresh() {
     setRefreshing(true);
     try {
-      await Promise.all([reload(), loadMesh().catch(() => {})]);
+      const [, , pricingRes] = await Promise.all([
+        reload(),
+        loadMesh().catch(() => {}),
+        modelsApi.refreshPricing().catch(() => null),
+      ]);
+      if (pricingRes?.snapshot) {
+        applyPricingSnapshot(pricingRes.snapshot);
+        setPricingVersion((v) => v + 1);
+      }
     } finally {
       setRefreshing(false);
     }
   }
+  const pricingMeta = getPricingMeta();
+  const refreshTip = pricingMeta.generatedAt ? `刷新目录与价格（价目 ${pricingMeta.generatedAt}）` : "刷新";
 
   return (
     <div className="mdl">
@@ -218,95 +340,106 @@ export function ModelsPage({ route, onGo }: { route: Route; onGo: (r: Route) => 
         />
       ) : null}
 
-      {/* 第一行：来源。Mesh 设备前面一枚网状标，和本机通道分得开；不可用的通道排在分隔线后面。 */}
-      <div className="mdl-bar">
-        <div className="ti-tabs scroll-x mdl-sources" role="tablist" aria-label="来源">
+      {/* 单栏顶栏：通道来源（带平台图标）· 厂商（带品牌图标）· 按需模态切换 | 搜索 · 刷新 */}
+      <div className="top-rail mdl-top" data-tauri-drag-region>
+        <div className="top-rail-nav mdl-filters">
+          {showSources ? (
+            <Select
+              value={selected}
+              options={sourceOptions}
+              onChange={(v) => {
+                setSourceFilter(v);
+                writeRemembered(MODELS_SOURCE_KEY, v);
+              }}
+              label="通道来源"
+              searchable={rail.tabs.length > 6}
+              searchPlaceholder="搜索通道…"
+              popWidth={224}
+              renderValue={(opt) => {
+                if (!opt || selected === ALL_SOURCES) {
+                  return (
+                    <span className="mdl-opt-row">
+                      <ShellIcon name="layers" size={13} />
+                      <span>全部通道</span>
+                      {!loading ? <span className="ti-tab-n">{rail.all}</span> : null}
+                    </span>
+                  );
+                }
+                const tab = rail.tabs.find((t) => t.id === selected);
+                return (
+                  <span className="mdl-opt-row">
+                    {tab?.mesh ? (
+                      <Icon name="mesh" size={13} />
+                    ) : (
+                      <ChannelLogo id={tab?.platform ?? missingChannel?.platform ?? selected} size={14} />
+                    )}
+                    <span className="truncate">{tab?.label ?? missingLabel}</span>
+                    {tab ? <span className="ti-tab-n">{tab.n}</span> : null}
+                  </span>
+                );
+              }}
+            />
+          ) : null}
+
+          {vendors.length > 1 || filter.vendor !== "all" ? (
+            <Select
+              value={filter.vendor}
+              options={vendorOptions}
+              onChange={(vendor) => setFilter({ ...filter, vendor })}
+              label="厂商"
+              popWidth={196}
+            />
+          ) : null}
+
+          {showTypes ? (
+            <>
+              <span className="ti-tabs-sep" aria-hidden />
+              <Tabs
+                value={filter.modality}
+                items={typeItems}
+                onChange={(modality) => {
+                  setFilter({ ...filter, modality });
+                  writeRemembered(MODELS_MODALITY_KEY, modality);
+                }}
+                label="模型类型"
+              />
+            </>
+          ) : null}
+        </div>
+
+        <div className="top-rail-tools">
+          <label className="ti-search top-rail-search">
+            <Icon name="search" size={13} />
+            <input
+              value={filter.query}
+              placeholder="搜索模型"
+              spellCheck={false}
+              aria-label="搜索模型"
+              onChange={(e) => setFilter({ ...filter, query: e.target.value })}
+              onKeyDown={(e) => {
+                if (e.key === "Escape" && filter.query) {
+                  e.preventDefault();
+                  setFilter({ ...filter, query: "" });
+                }
+              }}
+            />
+            {filter.query ? (
+              <button type="button" className="ti-search-x" aria-label="清空" onClick={() => setFilter({ ...filter, query: "" })}>
+                <Icon name="close" size={10} />
+              </button>
+            ) : null}
+          </label>
           <button
             type="button"
-            role="tab"
-            aria-selected={selected === ALL_SOURCES}
-            className={`ti-tab${selected === ALL_SOURCES ? " is-active" : ""}`}
-            title={excluded.length ? `不含 ${excluded.map((t) => t.label).join("、")}：当前不可用` : undefined}
-            onClick={() => setSourceFilter(ALL_SOURCES)}
+            className="ti-key is-icon tip-end"
+            disabled={relay.loading || refreshing}
+            onClick={() => void refresh()}
+            aria-label="刷新"
+            data-tip={refreshTip}
           >
-            全部
-            <span className="ti-tab-n">{loading ? "—" : rail.all}</span>
+            <Icon name="refresh" size={14} className={relay.loading || refreshing ? "is-spinning" : undefined} />
           </button>
-          {rail.tabs.map((t, i) => {
-            const on = selected === t.id;
-            return (
-              <Fragment key={t.id}>
-                {t.unavailable && !rail.tabs[i - 1]?.unavailable ? <span className="ti-tabs-sep" aria-hidden /> : null}
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={on}
-                  className={`ti-tab${on ? " is-active" : ""}${t.unavailable ? " is-down" : ""}`}
-                  title={t.unavailable ? `不计入「全部」：${t.unavailable}` : t.label}
-                  onClick={() => setSourceFilter(t.id)}
-                >
-                  {t.mesh ? <Icon name="mesh" size={13} /> : null}
-                  <span className="mdl-source-name truncate">{t.label}</span>
-                  <span className="ti-tab-n">{t.n}</span>
-                </button>
-              </Fragment>
-            );
-          })}
         </div>
-        <button
-          type="button"
-          className="ti-key is-icon tip-end"
-          disabled={relay.loading || refreshing}
-          onClick={() => void refresh()}
-          aria-label="刷新"
-          data-tip="刷新"
-        >
-          <Icon name="refresh" size={14} className={relay.loading || refreshing ? "is-spinning" : undefined} />
-        </button>
-      </div>
-
-      {/* 第二行：类型、厂商、搜索。只有一种类型时不摆类型、只有一个厂商时不摆厂商——单选项的筛选是噪音。 */}
-      <div className="mdl-bar">
-        {showTypes ? (
-          <Segmented
-            value={filter.modality}
-            items={typeItems}
-            onChange={(modality) => setFilter({ ...filter, modality })}
-            label="类型"
-          />
-        ) : null}
-        <span className="grow" />
-        {vendors.length > 1 || filter.vendor !== "all" ? (
-          <Select
-            value={filter.vendor}
-            options={vendorOptions}
-            onChange={(vendor) => setFilter({ ...filter, vendor })}
-            label="厂商"
-            align="end"
-            popWidth={180}
-          />
-        ) : null}
-        <label className="ti-search mdl-search">
-          <Icon name="search" size={13} />
-          <input
-            value={filter.query}
-            placeholder="搜索模型"
-            spellCheck={false}
-            aria-label="搜索模型"
-            onChange={(e) => setFilter({ ...filter, query: e.target.value })}
-            onKeyDown={(e) => {
-              if (e.key === "Escape" && filter.query) {
-                e.preventDefault();
-                setFilter({ ...filter, query: "" });
-              }
-            }}
-          />
-          {filter.query ? (
-            <button type="button" className="ti-search-x" aria-label="清空" onClick={() => setFilter({ ...filter, query: "" })}>
-              <Icon name="close" size={10} />
-            </button>
-          ) : null}
-        </label>
       </div>
 
       {loading ? (
@@ -318,16 +451,16 @@ export function ModelsPage({ route, onGo }: { route: Route; onGo: (r: Route) => 
       ) : shown.length === 0 ? (
         !filtering && selected === ALL_SOURCES ? (
           <div className="mdl-empty">
-            <p>还没有能接的模型</p>
-            <p className="mdl-empty-hint">建一条通道、把号挑进去，它能接的模型就会出现在这里。</p>
+            <p>暂无可用模型</p>
+            <p className="mdl-empty-hint">配置好通道并挑入账号后，支持的模型会自动列在这里。</p>
             <button type="button" className="ti-key is-sm" onClick={() => onGo(go("channels"))}>
-              去通道
+              前往通道
             </button>
           </div>
         ) : (
           <div className="mdl-empty">
             <p>没有匹配的模型</p>
-            {missingSource ? <p className="mdl-empty-hint">{missingLabel} 此刻没有能接的模型</p> : null}
+            {missingSource ? <p className="mdl-empty-hint">{missingLabel} 当前没有可用模型</p> : null}
             <button
               type="button"
               className="ti-key is-sm"

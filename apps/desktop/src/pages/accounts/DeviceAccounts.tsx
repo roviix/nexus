@@ -124,13 +124,10 @@ interface Spec {
   callbackExample?: string;
 }
 
-/** 空态那一句的后半截，六个平台一字不差。 */
-const EMPTY_TAIL = "凭证只存在这台电脑上，放进通道后接入里的客户端就能用它。";
-
 const GROK: Spec = {
   id: "grok",
   title: "Grok Build CLI",
-  emptyBody: `Grok Build 终端订阅号或一把 xAI API Key 都行，${EMPTY_TAIL}`,
+  emptyBody: "支持 Grok Build 订阅号或 xAI API Key。",
   addSubtitle: "订阅号走 xAI 设备码授权；也可以直接贴一把 xAI API Key。凭证只存在这台电脑上。",
   oauthHint: "浏览器会打开 xAI 的设备码页。把下面那串码输进去，用 X 账号同意即可——没有回调地址可贴。",
   waitingHint: "在打开的页面里输入这串码，用 X 账号登录并同意。",
@@ -155,7 +152,7 @@ const GROK: Spec = {
 const KIRO: Spec = {
   id: "kiro",
   title: "Kiro",
-  emptyBody: `Google、GitHub 或 AWS Builder ID 登录的 Kiro 订阅都行，${EMPTY_TAIL}`,
+  emptyBody: "支持 Google、GitHub、AWS Builder ID 登录或读取本机 Kiro IDE。",
   // 副标题说「能从哪进来」，渠道下面那行说「哪个渠道对应哪种订阅」，这一句只说「点了之后会发生什么」。
   addSubtitle: "用 Google、GitHub 或 AWS Builder ID 登录，也可以导入本机 Kiro IDE 的登录态。凭证只存在这台电脑上。",
   oauthHint:
@@ -182,7 +179,7 @@ const KIRO: Spec = {
 const ZCODE: Spec = {
   id: "zcode",
   title: "ZCode",
-  emptyBody: `打开浏览器登录智谱或 Z.ai 账号，或导入本机 ZCode 客户端就行，${EMPTY_TAIL}`,
+  emptyBody: "支持浏览器登录智谱 / Z.ai、读取本机客户端或粘贴密钥。",
   addSubtitle:
     "可以直接在浏览器里登录智谱或 Z.ai 账号，也可以读取本机 ZCode 客户端凭证或粘贴编码套餐密钥。凭证只存在这台电脑上。",
   oauthHint: "打开浏览器登录并同意授权后会自动回到这里，把账号下的编码套餐与体验套餐一并收进来。",
@@ -227,7 +224,7 @@ const ZCODE: Spec = {
 const QODER: Spec = {
   id: "qoder",
   title: "Qoder",
-  emptyBody: `用浏览器登录 Qoder / 千问办公，或导入本机客户端、粘贴个人令牌都行，${EMPTY_TAIL}`,
+  emptyBody: "支持浏览器登录、读取本机客户端或粘贴个人令牌。",
   addSubtitle: "支持浏览器直接登录（国内版、国际版、团队版、千问办公），也可以读取本机客户端登录态或粘贴个人令牌。",
   oauthHint: "浏览器会打开对应站点的登录页，登录同意后自动回到这里，无需手动复制粘贴。",
   waitingHint: "浏览器已打开。在页面里登录并确认授权后会自动回到这里。",
@@ -272,7 +269,7 @@ const QODER: Spec = {
 const CLAUDE: Spec = {
   id: "claude",
   title: "Claude",
-  emptyBody: `Claude Pro / Max / Team 订阅或一把 Console API Key 都行，${EMPTY_TAIL}`,
+  emptyBody: "支持 Claude 订阅授权、读取本机 Claude Code 或粘贴 API Key。",
   addSubtitle: "Pro / Max 走 Claude 的授权页；也可以导入本机 Claude Code 的凭证、setup-token，或贴一把 Console API Key。",
   oauthHint:
     "和 claude 登录走同一条路：系统浏览器里用 Claude 账号同意，授权码会回到本机 54545。54545 被占时，把跳转后的地址栏整条贴回来。",
@@ -309,7 +306,7 @@ const CLAUDE: Spec = {
 export const ANTIGRAVITY: Spec = {
   id: "antigravity",
   title: "Antigravity",
-  emptyBody: `用 Google 账号授权一次就行，${EMPTY_TAIL}`,
+  emptyBody: "支持 Google 账号授权、读取本机客户端或粘贴凭证。",
   addSubtitle: "在浏览器里用 Google 账号授权；也可以导入本机 Antigravity 的登录，或贴一段凭证。",
   oauthHint:
     "系统浏览器里用 Google 账号同意，授权码会回到本机 51121。51121 被占时，把跳转后的地址栏整条贴回来。",

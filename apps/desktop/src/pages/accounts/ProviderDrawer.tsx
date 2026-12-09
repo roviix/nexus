@@ -134,7 +134,9 @@ export function ProviderDrawer({
   const head = (
     <div className="dr-id">
       <div className="dr-title">
-        <Icon name="key" size={18} />
+        <span className="dr-logo" aria-hidden>
+          <Icon name="key" size={16} />
+        </span>
         <span className="dr-email selectable truncate" title={p.name}>
           {p.name}
         </span>
@@ -190,16 +192,18 @@ export function ProviderDrawer({
   return (
     <Drawer label={`供应商详情 ${p.name}`} onClose={onClose} head={head} footer={foot}>
       <div className="dr-body">
-        <DrawerChannels
-          status={status}
-          platform="provider"
-          platformLabel="供应商"
-          accountId={p.id}
-          enabled={p.enabled}
-          addable={p.enabled}
-          unit="家"
-          onChanged={onStatusChanged}
-        />
+        <div className="dr-well">
+          <DrawerChannels
+            status={status}
+            platform="provider"
+            platformLabel="供应商"
+            accountId={p.id}
+            enabled={p.enabled}
+            addable={p.enabled}
+            unit="家"
+            onChanged={onStatusChanged}
+          />
+        </div>
 
         <Tabs<Tab> size="sm" value={tab} items={TABS} onChange={setTab} label="供应商详情分页" className="cgp-tabs" />
 

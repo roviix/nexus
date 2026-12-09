@@ -1,14 +1,14 @@
 /**
- * 全量官方模型定价库与解析器。
+ * 全量官方模型定价库与解析器（与 Rust `nexus-gateway::pricing` 共用同一份 JSON 真源）。
  *
- * 维护主流及前沿模型的最新官方定价（$/1M tokens，含 Input、Output、Cache Read、Cache Write；生图模型按张计费）。
- * 用于模型广场展示及后续 Mesh 算力出借共享时收益与成本的精细核算。
- *
- * 查不到的模型按兜底费率估算，并在结果上标 `estimated`：以前静默用兜底价，卡片上的
- * 「$1.25 / $10」看着和官方单价一模一样，用户没法知道那是估的。
+ * 三层保底：
+ * 1. 桌面端启动时自动从 Rust 侧接收云端热更（`https://nexus.roviix.com/v1/catalog/pricing.json`）或本地持久化缓存；
+ * 2. 无云端覆盖或离线预览时，直接回退到编译内置的 `pricing-curated.json` + `pricing-catalog.json`；
+ * 3. 仍未收录的模型标 `estimated: true`（界面显示 `≈`），不冒充官方单价。
  */
 import type { Modality } from "../ipc/models";
 import catalogData from "./pricing-catalog.json";
+import curatedData from "./pricing-curated.json";
 
 export type BillingMode = "token" | "per_request" | "image" | "video";
 
@@ -22,11 +22,26 @@ export interface PriceCard {
   usdPerImage?: Record<string, number>;
   usdPerSecond?: Record<string, number>;
   usdPerRequest?: number;
-  /**
-   * 不是查到的官方单价，是按默认费率填的估算（目录没收这个模型，或 `auto` 这种按请求调度、
-   * 本来就没有单价的名字）。界面上要标「≈」，不能冒充官方价。
-   */
   estimated?: boolean;
+}
+
+/** Rust `pricing::PricingSnapshot` 的前端映射。 */
+export interface PricingSnapshot {
+  schemaVersion: number;
+  generatedAt: string;
+  source: "remote" | "cache" | "builtin" | string;
+  etag?: string | null;
+  fetchedAtMs?: number | null;
+  curatedCount: number;
+  catalogCount: number;
+  curated?: PriceCard[] | null;
+  cards?: Record<string, PriceCard> | null;
+}
+
+export interface PricingSyncOutcome {
+  status: "updated" | "not_modified" | "skipped_fresh" | "failed" | string;
+  error?: string | null;
+  snapshot: PricingSnapshot;
 }
 
 export const FALLBACK_PRICE: PriceCard = {
@@ -39,7 +54,7 @@ export const FALLBACK_PRICE: PriceCard = {
   estimated: true,
 };
 
-/** 出图模型查不到单价时的估算（按张）。拿 token 兜底价去标一个出图模型，四格全是答非所问。 */
+/** 出图模型查不到单价时的估算（按张）。 */
 export const FALLBACK_IMAGE_PRICE: PriceCard = {
   id: "*",
   mode: "image",
@@ -50,153 +65,7 @@ export const FALLBACK_IMAGE_PRICE: PriceCard = {
 /** 视频模型查不到单价：没有可信的默认费率，不编一个，界面写「—」。 */
 const UNPRICED_VIDEO: PriceCard = { id: "*", mode: "video" };
 
-/**
- * 官方基准模型核心定价（$/1M tokens）。
- * 优先匹配最长前缀，覆盖常见的主力旗舰、推理模型及特殊通道别名。
- *
- * Anthropic 官方计费规则：
- * - Cache Write = 1.25 × Input (创建缓存费率)
- * - Cache Read  = 0.1 × Input (命中期读缓存费率)
- *
- * OpenAI 官方计费规则：
- * - Cache Write = 1.0 × Input (未命中 / 首次写入无额外加价)
- * - Cache Read  = 0.5 × Input (缓存命中有 50% 折扣)
- *
- * DeepSeek 官方计费规则：
- * - V3: Input $0.14, Output $0.28, Cache Read $0.014, Cache Write $0.14
- * - R1: Input $0.55, Output $2.19, Cache Read $0.14, Cache Write $0.55
- */
-export const CURATED_PRICES: PriceCard[] = [
-  // ── Anthropic Claude ──
-  { id: "claude-opus-5-5", mode: "token", inputUsdPerMtok: 15, outputUsdPerMtok: 75, cacheReadUsdPerMtok: 1.5, cacheWriteUsdPerMtok: 18.75 },
-  { id: "claude-sonnet-5-5", mode: "token", inputUsdPerMtok: 3, outputUsdPerMtok: 15, cacheReadUsdPerMtok: 0.3, cacheWriteUsdPerMtok: 3.75 },
-  { id: "claude-opus-5", mode: "token", inputUsdPerMtok: 15, outputUsdPerMtok: 75, cacheReadUsdPerMtok: 1.5, cacheWriteUsdPerMtok: 18.75 },
-  { id: "claude-fable-5-1", mode: "token", inputUsdPerMtok: 15, outputUsdPerMtok: 75, cacheReadUsdPerMtok: 1.5, cacheWriteUsdPerMtok: 18.75 },
-  { id: "claude-fable-5", mode: "token", inputUsdPerMtok: 15, outputUsdPerMtok: 75, cacheReadUsdPerMtok: 1.5, cacheWriteUsdPerMtok: 18.75 },
-  { id: "claude-sonnet-5", mode: "token", inputUsdPerMtok: 3, outputUsdPerMtok: 15, cacheReadUsdPerMtok: 0.3, cacheWriteUsdPerMtok: 3.75 },
-  { id: "claude-sonnet-4-6", mode: "token", inputUsdPerMtok: 3, outputUsdPerMtok: 15, cacheReadUsdPerMtok: 0.3, cacheWriteUsdPerMtok: 3.75 },
-  { id: "claude-haiku-4-5", mode: "token", inputUsdPerMtok: 0.8, outputUsdPerMtok: 4, cacheReadUsdPerMtok: 0.08, cacheWriteUsdPerMtok: 1.0 },
-  { id: "claude-3-7-sonnet", mode: "token", inputUsdPerMtok: 3, outputUsdPerMtok: 15, cacheReadUsdPerMtok: 0.3, cacheWriteUsdPerMtok: 3.75 },
-  { id: "claude-3.7-sonnet", mode: "token", inputUsdPerMtok: 3, outputUsdPerMtok: 15, cacheReadUsdPerMtok: 0.3, cacheWriteUsdPerMtok: 3.75 },
-  { id: "claude-3-5-sonnet", mode: "token", inputUsdPerMtok: 3, outputUsdPerMtok: 15, cacheReadUsdPerMtok: 0.3, cacheWriteUsdPerMtok: 3.75 },
-  { id: "claude-3.5-sonnet", mode: "token", inputUsdPerMtok: 3, outputUsdPerMtok: 15, cacheReadUsdPerMtok: 0.3, cacheWriteUsdPerMtok: 3.75 },
-  { id: "claude-4.6-sonnet", mode: "token", inputUsdPerMtok: 3, outputUsdPerMtok: 15, cacheReadUsdPerMtok: 0.3, cacheWriteUsdPerMtok: 3.75 },
-  { id: "claude-4.5-sonnet", mode: "token", inputUsdPerMtok: 3, outputUsdPerMtok: 15, cacheReadUsdPerMtok: 0.3, cacheWriteUsdPerMtok: 3.75 },
-  { id: "claude-4-sonnet", mode: "token", inputUsdPerMtok: 3, outputUsdPerMtok: 15, cacheReadUsdPerMtok: 0.3, cacheWriteUsdPerMtok: 3.75 },
-  { id: "claude-3-5-haiku", mode: "token", inputUsdPerMtok: 0.8, outputUsdPerMtok: 4, cacheReadUsdPerMtok: 0.08, cacheWriteUsdPerMtok: 1.0 },
-  { id: "claude-3.5-haiku", mode: "token", inputUsdPerMtok: 0.8, outputUsdPerMtok: 4, cacheReadUsdPerMtok: 0.08, cacheWriteUsdPerMtok: 1.0 },
-  { id: "claude-3-haiku", mode: "token", inputUsdPerMtok: 0.25, outputUsdPerMtok: 1.25, cacheReadUsdPerMtok: 0.025, cacheWriteUsdPerMtok: 0.3125 },
-  { id: "claude-3-opus", mode: "token", inputUsdPerMtok: 15, outputUsdPerMtok: 75, cacheReadUsdPerMtok: 1.5, cacheWriteUsdPerMtok: 18.75 },
-  { id: "claude-4.6-opus", mode: "token", inputUsdPerMtok: 15, outputUsdPerMtok: 75, cacheReadUsdPerMtok: 1.5, cacheWriteUsdPerMtok: 18.75 },
-  { id: "claude-4.5-opus", mode: "token", inputUsdPerMtok: 15, outputUsdPerMtok: 75, cacheReadUsdPerMtok: 1.5, cacheWriteUsdPerMtok: 18.75 },
-
-  // ── OpenAI ──
-  { id: "gpt-6.2-sol", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gpt-6.2-astra", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gpt-6.2", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gpt-6.1-sol", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gpt-6.1-terra", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gpt-6.1", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gpt-6-astra", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gpt-6-sol", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gpt-6-luna", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gpt-6", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gpt-5.6-sol", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gpt-5.6-terra", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gpt-5.6-luna", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gpt-5.6", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gpt-5.4", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gpt-5.4-mini", mode: "token", inputUsdPerMtok: 0.25, outputUsdPerMtok: 1.5, cacheReadUsdPerMtok: 0.125, cacheWriteUsdPerMtok: 0.25 },
-  { id: "gpt-4o-mini", mode: "token", inputUsdPerMtok: 0.15, outputUsdPerMtok: 0.6, cacheReadUsdPerMtok: 0.075, cacheWriteUsdPerMtok: 0.15 },
-  { id: "gpt-4o", mode: "token", inputUsdPerMtok: 2.5, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 1.25, cacheWriteUsdPerMtok: 2.5 },
-  { id: "gpt-4.1-mini", mode: "token", inputUsdPerMtok: 0.15, outputUsdPerMtok: 0.6, cacheReadUsdPerMtok: 0.075, cacheWriteUsdPerMtok: 0.15 },
-  { id: "gpt-4.1", mode: "token", inputUsdPerMtok: 2.5, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 1.25, cacheWriteUsdPerMtok: 2.5 },
-  { id: "gpt-5-codex-mini", mode: "token", inputUsdPerMtok: 0.25, outputUsdPerMtok: 1.5, cacheReadUsdPerMtok: 0.125, cacheWriteUsdPerMtok: 0.25 },
-  { id: "gpt-5-codex", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gpt-5-mini", mode: "token", inputUsdPerMtok: 0.25, outputUsdPerMtok: 1.5, cacheReadUsdPerMtok: 0.125, cacheWriteUsdPerMtok: 0.25 },
-  { id: "gpt-5.5", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gpt-5.3", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gpt-5.2", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gpt-5.1", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gpt-5", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
-  { id: "o1-mini", mode: "token", inputUsdPerMtok: 1.1, outputUsdPerMtok: 4.4, cacheReadUsdPerMtok: 0.55, cacheWriteUsdPerMtok: 1.1 },
-  { id: "o1", mode: "token", inputUsdPerMtok: 15, outputUsdPerMtok: 60, cacheReadUsdPerMtok: 7.5, cacheWriteUsdPerMtok: 15 },
-  { id: "o3-mini", mode: "token", inputUsdPerMtok: 1.1, outputUsdPerMtok: 4.4, cacheReadUsdPerMtok: 0.55, cacheWriteUsdPerMtok: 1.1 },
-  { id: "o3", mode: "token", inputUsdPerMtok: 15, outputUsdPerMtok: 60, cacheReadUsdPerMtok: 7.5, cacheWriteUsdPerMtok: 15 },
-  { id: "gpt-oss-120b-medium", mode: "token", inputUsdPerMtok: 0.3, outputUsdPerMtok: 1.2, cacheReadUsdPerMtok: 0.075, cacheWriteUsdPerMtok: 0.3 },
-  { id: "chatgpt-4o", mode: "token", inputUsdPerMtok: 2.5, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 1.25, cacheWriteUsdPerMtok: 2.5 },
-
-  // ── Google Gemini & Antigravity ──
-  { id: "gemini-4-neon", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.3125, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gemini-4-carbon-thinking", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.3125, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gemini-4-carbon", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.3125, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gemini-4-argon-thinking", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 5, cacheReadUsdPerMtok: 0.3125, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gemini-4-argon", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 5, cacheReadUsdPerMtok: 0.3125, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gemini-4-hydrogen", mode: "token", inputUsdPerMtok: 0.5, outputUsdPerMtok: 3, cacheReadUsdPerMtok: 0.125, cacheWriteUsdPerMtok: 0.5 },
-  { id: "gemini-3.8-flash-high", mode: "token", inputUsdPerMtok: 0.15, outputUsdPerMtok: 0.6, cacheReadUsdPerMtok: 0.0375, cacheWriteUsdPerMtok: 0.15 },
-  { id: "gemini-3.8-flash-medium", mode: "token", inputUsdPerMtok: 0.15, outputUsdPerMtok: 0.6, cacheReadUsdPerMtok: 0.0375, cacheWriteUsdPerMtok: 0.15 },
-  { id: "gemini-3.8-flash-low", mode: "token", inputUsdPerMtok: 0.15, outputUsdPerMtok: 0.6, cacheReadUsdPerMtok: 0.0375, cacheWriteUsdPerMtok: 0.15 },
-  { id: "gemini-3.8-flash-tiered", mode: "token", inputUsdPerMtok: 0.15, outputUsdPerMtok: 0.6, cacheReadUsdPerMtok: 0.0375, cacheWriteUsdPerMtok: 0.15 },
-  { id: "gemini-3.8-flash", mode: "token", inputUsdPerMtok: 0.15, outputUsdPerMtok: 0.6, cacheReadUsdPerMtok: 0.0375, cacheWriteUsdPerMtok: 0.15 },
-  { id: "gemini-3.1-flash-lite", mode: "token", inputUsdPerMtok: 0.075, outputUsdPerMtok: 0.3, cacheReadUsdPerMtok: 0.01875, cacheWriteUsdPerMtok: 0.075 },
-  { id: "gemini-3.1-flash-image", mode: "image", usdPerImage: { default: 0.03 } },
-  { id: "gemini-2.5-flash", mode: "token", inputUsdPerMtok: 0.1, outputUsdPerMtok: 0.4, cacheReadUsdPerMtok: 0.025, cacheWriteUsdPerMtok: 0.1 },
-  { id: "gemini-2.5-pro", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 5, cacheReadUsdPerMtok: 0.3125, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gemini-2.0-flash", mode: "token", inputUsdPerMtok: 0.1, outputUsdPerMtok: 0.4, cacheReadUsdPerMtok: 0.025, cacheWriteUsdPerMtok: 0.1 },
-  { id: "gemini-3.7-flash", mode: "token", inputUsdPerMtok: 0.1, outputUsdPerMtok: 0.4, cacheReadUsdPerMtok: 0.025, cacheWriteUsdPerMtok: 0.1 },
-  { id: "gemini-3", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.3125, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gemini-1.5-pro", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 5, cacheReadUsdPerMtok: 0.3125, cacheWriteUsdPerMtok: 1.25 },
-  { id: "gemini-1.5-flash", mode: "token", inputUsdPerMtok: 0.075, outputUsdPerMtok: 0.3, cacheReadUsdPerMtok: 0.01875, cacheWriteUsdPerMtok: 0.075 },
-
-  // ── xAI Grok ──
-  { id: "grok-4.7", mode: "token", inputUsdPerMtok: 3, outputUsdPerMtok: 15, cacheReadUsdPerMtok: 0.75, cacheWriteUsdPerMtok: 3.0 },
-  { id: "grok-4.6", mode: "token", inputUsdPerMtok: 3, outputUsdPerMtok: 15, cacheReadUsdPerMtok: 0.75, cacheWriteUsdPerMtok: 3.0 },
-  { id: "grok-4.5", mode: "token", inputUsdPerMtok: 3, outputUsdPerMtok: 15, cacheReadUsdPerMtok: 0.75, cacheWriteUsdPerMtok: 3.0 },
-  { id: "grok-4-fast", mode: "token", inputUsdPerMtok: 1, outputUsdPerMtok: 5, cacheReadUsdPerMtok: 0.25, cacheWriteUsdPerMtok: 1.0 },
-  { id: "grok-code", mode: "token", inputUsdPerMtok: 3, outputUsdPerMtok: 15, cacheReadUsdPerMtok: 0.75, cacheWriteUsdPerMtok: 3.0 },
-  { id: "grok-4", mode: "token", inputUsdPerMtok: 3, outputUsdPerMtok: 15, cacheReadUsdPerMtok: 0.75, cacheWriteUsdPerMtok: 3.0 },
-  { id: "grok-3-mini", mode: "token", inputUsdPerMtok: 0.3, outputUsdPerMtok: 1.5, cacheReadUsdPerMtok: 0.075, cacheWriteUsdPerMtok: 0.3 },
-  { id: "grok-3", mode: "token", inputUsdPerMtok: 3, outputUsdPerMtok: 15, cacheReadUsdPerMtok: 0.75, cacheWriteUsdPerMtok: 3.0 },
-  { id: "grok-2", mode: "token", inputUsdPerMtok: 2, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.5, cacheWriteUsdPerMtok: 2.0 },
-
-  // ── DeepSeek ──
-  { id: "deepseek-chat", mode: "token", inputUsdPerMtok: 0.14, outputUsdPerMtok: 0.28, cacheReadUsdPerMtok: 0.014, cacheWriteUsdPerMtok: 0.14 },
-  { id: "deepseek-reasoner", mode: "token", inputUsdPerMtok: 0.55, outputUsdPerMtok: 2.19, cacheReadUsdPerMtok: 0.14, cacheWriteUsdPerMtok: 0.55 },
-  { id: "deepseek-v3", mode: "token", inputUsdPerMtok: 0.14, outputUsdPerMtok: 0.28, cacheReadUsdPerMtok: 0.014, cacheWriteUsdPerMtok: 0.14 },
-  { id: "deepseek-r1", mode: "token", inputUsdPerMtok: 0.55, outputUsdPerMtok: 2.19, cacheReadUsdPerMtok: 0.14, cacheWriteUsdPerMtok: 0.55 },
-
-  // ── Moonshot / Kimi ──
-  { id: "kimi-k3", mode: "token", inputUsdPerMtok: 1, outputUsdPerMtok: 5, cacheReadUsdPerMtok: 0.15, cacheWriteUsdPerMtok: 1.0 },
-  { id: "moonshot-v1", mode: "token", inputUsdPerMtok: 1.6, outputUsdPerMtok: 1.6, cacheReadUsdPerMtok: 0.4, cacheWriteUsdPerMtok: 1.6 },
-
-  // ── Zhipu GLM ──
-  { id: "glm-4-plus", mode: "token", inputUsdPerMtok: 1.4, outputUsdPerMtok: 1.4, cacheReadUsdPerMtok: 0.28, cacheWriteUsdPerMtok: 1.4 },
-  { id: "glm-4-air", mode: "token", inputUsdPerMtok: 0.14, outputUsdPerMtok: 0.14, cacheReadUsdPerMtok: 0.028, cacheWriteUsdPerMtok: 0.14 },
-  { id: "glm-4-flash", mode: "token", inputUsdPerMtok: 0.01, outputUsdPerMtok: 0.01, cacheReadUsdPerMtok: 0.002, cacheWriteUsdPerMtok: 0.01 },
-  { id: "glm-5.2", mode: "token", inputUsdPerMtok: 1, outputUsdPerMtok: 5, cacheReadUsdPerMtok: 0.2, cacheWriteUsdPerMtok: 1.0 },
-  { id: "glm-4", mode: "token", inputUsdPerMtok: 1.4, outputUsdPerMtok: 1.4, cacheReadUsdPerMtok: 0.28, cacheWriteUsdPerMtok: 1.4 },
-
-  // ── Alibaba Qwen ──
-  { id: "qwen-2.5-coder-32b", mode: "token", inputUsdPerMtok: 0.18, outputUsdPerMtok: 0.18, cacheReadUsdPerMtok: 0.045, cacheWriteUsdPerMtok: 0.18 },
-  { id: "qwen-2.5-72b", mode: "token", inputUsdPerMtok: 0.35, outputUsdPerMtok: 0.35, cacheReadUsdPerMtok: 0.088, cacheWriteUsdPerMtok: 0.35 },
-  { id: "qwen-max", mode: "token", inputUsdPerMtok: 2.8, outputUsdPerMtok: 8.4, cacheReadUsdPerMtok: 0.7, cacheWriteUsdPerMtok: 2.8 },
-  { id: "qwen-plus", mode: "token", inputUsdPerMtok: 0.42, outputUsdPerMtok: 1.26, cacheReadUsdPerMtok: 0.105, cacheWriteUsdPerMtok: 0.42 },
-  { id: "qwen-turbo", mode: "token", inputUsdPerMtok: 0.042, outputUsdPerMtok: 0.084, cacheReadUsdPerMtok: 0.01, cacheWriteUsdPerMtok: 0.042 },
-
-  // ── Image Models ──
-  { id: "gpt-image-2", mode: "image", usdPerImage: { default: 0.04, "1024x1024": 0.04, "1536x1024": 0.08 } },
-  { id: "gpt-image-1", mode: "image", usdPerImage: { default: 0.04, "1024x1024": 0.04 } },
-  // Cursor 那条出图：模型由服务端挑，固定 1024×1024。`nano-banana-2` 是它的老名字，老会话还写着。
-  { id: "cursor-image", mode: "image", usdPerImage: { default: 0.04, "1024x1024": 0.04 } },
-  { id: "nano-banana-2", mode: "image", usdPerImage: { default: 0.04, "1024x1024": 0.04 } },
-  { id: "dall-e-3", mode: "image", usdPerImage: { default: 0.04, "1024x1024": 0.04, "1792x1024": 0.08 } },
-  { id: "dall-e-2", mode: "image", usdPerImage: { default: 0.02, "1024x1024": 0.02 } },
-
-  // ── Routing Fallbacks ──
-  // `auto` 由上游按请求挑模型，自己没有单价：这一行只是不让它掉进 LiteLLM 里某个同前缀的名字，
-  // 价格就是兜底费率，所以同样标成估算。
-  { id: "auto", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.3, cacheWriteUsdPerMtok: 1.25, estimated: true },
-];
+export const CURATED_PRICES: PriceCard[] = (curatedData as unknown as { curated: PriceCard[] }).curated || [];
 
 /** 剥除通道前缀与路由命名空间（如 `cursor/`, `chatgpt/`, `test01/`, `mesh/`）。 */
 export function stripChannelPrefix(modelId: string): string {
@@ -204,105 +73,167 @@ export function stripChannelPrefix(modelId: string): string {
   return slash >= 0 ? modelId.slice(slash + 1) : modelId;
 }
 
-/** 剥除档位后缀（如 `-thinking-max-fast`, `-thinking-high`, `-max`）。 */
+/** 剥除档位与变体后缀（如 `-thinking-max-fast`, `-effort-high`, `-preview`, `-1m`, `-20251101`）。 */
 export function stripTierSuffix(modelId: string): string {
   return modelId
+    .replace(/-202\d{5}$/, "")
+    .replace(/-effort-(?:max|xhigh|high|medium|low)$/, "")
     .replace(/-thinking-max-fast$/, "")
     .replace(/-thinking-max$/, "")
     .replace(/-thinking-high$/, "")
     .replace(/-thinking$/, "")
     .replace(/-max-fast$/, "")
     .replace(/-xhigh$/, "")
-    .replace(/-max$/, "")
+    .replace(/-tiered$/, "")
+    .replace(/-preview$/, "")
+    .replace(/-latest$/, "")
+    .replace(/-1m$/, "")
     .replace(/-high$/, "")
     .replace(/-medium$/, "")
     .replace(/-low$/, "")
     .replace(/-fast$/, "");
 }
 
-// 建立 LiteLLM 目录的索引表
-const rawCards = (catalogData as unknown as { cards: Record<string, PriceCard> }).cards || {};
-const byBareMap = new Map<string, PriceCard>();
-
-for (const [key, card] of Object.entries(rawCards)) {
-  const slash = key.lastIndexOf("/");
-  const bare = (slash >= 0 ? key.slice(slash + 1) : key).toLowerCase().trim();
-  if (!bare) continue;
-  if (!byBareMap.has(bare)) {
-    const pc = { ...(card as PriceCard) };
-    if (pc.mode === "token" && pc.inputUsdPerMtok !== undefined) {
-      if (pc.cacheReadUsdPerMtok === undefined) {
-        pc.cacheReadUsdPerMtok = Number((pc.inputUsdPerMtok * 0.1).toFixed(4));
-      }
-      if (pc.cacheWriteUsdPerMtok === undefined) {
-        pc.cacheWriteUsdPerMtok = pc.inputUsdPerMtok;
-      }
-    }
-    byBareMap.set(bare, pc);
-  }
+/** 统一把小数点转横杠，避免 `claude-sonnet-4.6` / `claude-sonnet-4-6` 因标点差异漏匹配。 */
+function normalizeModelKey(id: string): string {
+  return id.toLowerCase().trim().replace(/\./g, "-");
 }
 
-/**
- * 在两张表里找这个模型的单价；找不到返回 null。
- *
- * 搜索层次：
- * 1. 规范化纯模型名（移除通道前缀）
- * 2. 精确匹配精选表（CURATED_PRICES）
- * 3. 前缀匹配精选表（按最长前缀优先）
- * 4. 剥除档位后缀再匹配精选表
- * 5. 匹配 LiteLLM 全量官方模型库（bare name 或 exact key）
- */
+/** 前缀匹配时要求落在完整边界上，避免 `glm-4` 误命中 `glm-40`。 */
+function matchesPrefixBoundary(candidate: string, prefix: string): boolean {
+  if (!candidate.startsWith(prefix)) return false;
+  if (candidate.length === prefix.length) return true;
+  const next = candidate[prefix.length];
+  return next === "-" || next === "." || next === ":" || next === "_";
+}
+
+function buildBareMap(rawCards: Record<string, PriceCard>): Map<string, PriceCard> {
+  const map = new Map<string, PriceCard>();
+  for (const [key, card] of Object.entries(rawCards)) {
+    const slash = key.lastIndexOf("/");
+    const bare = (slash >= 0 ? key.slice(slash + 1) : key).toLowerCase().trim();
+    if (!bare) continue;
+    if (!map.has(bare)) {
+      const pc = { ...card };
+      if (pc.mode === "token" && pc.inputUsdPerMtok !== undefined) {
+        if (pc.cacheReadUsdPerMtok === undefined) {
+          pc.cacheReadUsdPerMtok = Number((pc.inputUsdPerMtok * 0.1).toFixed(4));
+        }
+        if (pc.cacheWriteUsdPerMtok === undefined) {
+          pc.cacheWriteUsdPerMtok = pc.inputUsdPerMtok;
+        }
+      }
+      map.set(bare, pc);
+    }
+  }
+  return map;
+}
+
+const builtinCards = (catalogData as unknown as { cards: Record<string, PriceCard> }).cards || {};
+const builtinBareMap = buildBareMap(builtinCards);
+
+let activeCurated: PriceCard[] = CURATED_PRICES;
+let activeBareMap: Map<string, PriceCard> = builtinBareMap;
+let activeMeta: { generatedAt: string; source: string; fetchedAtMs: number | null } = {
+  generatedAt: (curatedData as { updatedAt?: string }).updatedAt || (catalogData as { generatedAt?: string }).generatedAt || "",
+  source: "builtin",
+  fetchedAtMs: null,
+};
+
+/** 接收 Rust 侧同步好的云端/缓存价目快照，热替换前端解析索引。 */
+export function applyPricingSnapshot(snapshot: PricingSnapshot | null | undefined): void {
+  if (!snapshot) return;
+  if (Array.isArray(snapshot.curated) && snapshot.curated.length > 0) {
+    activeCurated = snapshot.curated;
+  } else {
+    activeCurated = CURATED_PRICES;
+  }
+  if (snapshot.cards && Object.keys(snapshot.cards).length > 0) {
+    activeBareMap = buildBareMap(snapshot.cards);
+  } else {
+    activeBareMap = builtinBareMap;
+  }
+  activeMeta = {
+    generatedAt: snapshot.generatedAt || activeMeta.generatedAt,
+    source: snapshot.source || "builtin",
+    fetchedAtMs: snapshot.fetchedAtMs ?? null,
+  };
+}
+
+/** 读取当前生效价目的来源与更新日期（供界面悬浮提示展示）。 */
+export function getPricingMeta(): { generatedAt: string; source: string; fetchedAtMs: number | null } {
+  return activeMeta;
+}
+
 function lookupPrice(modelId: string): PriceCard | null {
   if (!modelId) return null;
   const raw = stripChannelPrefix(modelId).toLowerCase().trim();
   if (!raw) return null;
 
-  // 1. 精选表精确匹配
-  for (const c of CURATED_PRICES) {
-    if (c.id.toLowerCase() === raw) return c;
+  const normRaw = normalizeModelKey(raw);
+  const withoutTier = stripTierSuffix(raw);
+  const normWithoutTier = normalizeModelKey(withoutTier);
+
+  // 1. 精选表精确匹配（兼容 `.` 与 `-`）
+  for (const c of activeCurated) {
+    const cid = normalizeModelKey(c.id);
+    if (cid === normRaw) return c;
   }
 
   // 2. 剥除档位后缀后再精确匹配
-  const withoutTier = stripTierSuffix(raw);
-  if (withoutTier !== raw) {
-    for (const c of CURATED_PRICES) {
-      if (c.id.toLowerCase() === withoutTier) return c;
+  if (normWithoutTier !== normRaw) {
+    for (const c of activeCurated) {
+      const cid = normalizeModelKey(c.id);
+      if (cid === normWithoutTier) return c;
     }
   }
 
-  // 3. 最长前缀匹配精选表
+  // 3. 最长边界前缀匹配精选表
   let bestCurated: PriceCard | undefined;
-  for (const c of CURATED_PRICES) {
-    const cid = c.id.toLowerCase();
+  let bestLen = -1;
+  for (const c of activeCurated) {
+    const cid = normalizeModelKey(c.id);
     if (cid === "*") continue;
-    if (raw.startsWith(cid) || withoutTier.startsWith(cid)) {
-      if (!bestCurated || cid.length > bestCurated.id.length) {
+    if (matchesPrefixBoundary(normRaw, cid) || matchesPrefixBoundary(normWithoutTier, cid)) {
+      if (cid.length > bestLen) {
         bestCurated = c;
+        bestLen = cid.length;
       }
     }
   }
   if (bestCurated) return bestCurated;
 
-  // 4. LiteLLM 全量表匹配（裸名或带点换横杠名）
-  const bareHit = byBareMap.get(raw) || byBareMap.get(withoutTier) || byBareMap.get(raw.replace(/\./g, "-"));
+  // 4. LiteLLM 全量表精确匹配
+  const bareHit =
+    activeBareMap.get(raw) ||
+    activeBareMap.get(withoutTier) ||
+    activeBareMap.get(normRaw) ||
+    activeBareMap.get(normWithoutTier);
   if (bareHit) return bareHit;
 
-  // 5. LiteLLM 最长前缀匹配
-  for (const [bare, card] of byBareMap) {
-    if (raw.startsWith(bare)) {
-      return card;
+  // 5. LiteLLM 最长边界前缀匹配
+  let bestLite: PriceCard | undefined;
+  let bestLiteLen = -1;
+  for (const [bare, card] of activeBareMap) {
+    const normBare = normalizeModelKey(bare);
+    if (
+      matchesPrefixBoundary(raw, bare) ||
+      matchesPrefixBoundary(normRaw, normBare) ||
+      matchesPrefixBoundary(normWithoutTier, normBare)
+    ) {
+      if (normBare.length > bestLiteLen) {
+        bestLite = card;
+        bestLiteLen = normBare.length;
+      }
     }
   }
+  if (bestLite) return bestLite;
 
   return null;
 }
 
 /**
  * 解析任意模型 ID 的官方定价；查不到就给兜底估算（`estimated: true`）。
- *
- * 传了 `modality` 时只认同一种计费的结果：出图模型要按张的价、视频要按秒的价。
- * 出图模型查不到就按张估；视频没有可信的默认费率，返回一张没有数字的卡。
- * 不传 `modality` 是老行为：按 token 兜底。
  */
 export function resolveModelPrice(modelId: string, modality?: Modality): PriceCard {
   const hit = lookupPrice(modelId);

@@ -166,28 +166,30 @@ export const PLAYGROUND_VIEWS: PlaygroundViewMeta[] = [
 export interface AccountPlatformMeta {
   id: AccountPlatform;
   label: string;
+  /** 顶栏紧凑显示名；缺省取 `label`。 */
+  shortLabel?: string;
 }
 
 /** 账号页顶部的平台页签。供应商排最后：它是用户自己的 API Key，不是某个平台的订阅号。 */
 export const ACCOUNT_PLATFORMS: AccountPlatformMeta[] = [
-  { id: "cursor", label: "Grok Build 桌面（Cursor）" },
+  { id: "cursor", label: "Grok Build 桌面", shortLabel: "Grok Build" },
   { id: "chatgpt", label: "ChatGPT" },
-  { id: "grok", label: "Grok Build CLI" },
+  { id: "grok", label: "Grok Build CLI", shortLabel: "Grok CLI" },
   { id: "kiro", label: "Kiro" },
   { id: "zcode", label: "ZCode" },
   { id: "qoder", label: "Qoder" },
   { id: "claude", label: "Claude" },
   { id: "antigravity", label: "Antigravity" },
-  { id: "doubao", label: "豆包工作" },
+  { id: "doubao", label: "豆包工作", shortLabel: "豆包" },
   { id: "workbuddy", label: "WorkBuddy" },
-  { id: "copilot", label: "GitHub Copilot" },
+  { id: "copilot", label: "GitHub Copilot", shortLabel: "Copilot" },
   { id: "trae", label: "Trae" },
-  { id: "tabbit", label: "Tabbit 浏览器" },
-  { id: "quick", label: "Amazon Quick" },
-  { id: "kimi-work", label: "Kimi Work" },
-  { id: "minimax-code", label: "MiniMax Code" },
-  { id: "stepcode", label: "阶跃 StepCode" },
-  { id: "catpaw", label: "美团妙手" },
+  { id: "tabbit", label: "Tabbit 浏览器", shortLabel: "Tabbit" },
+  { id: "quick", label: "Amazon Quick", shortLabel: "Quick" },
+  { id: "kimi-work", label: "Kimi Work", shortLabel: "Kimi" },
+  { id: "minimax-code", label: "MiniMax Code", shortLabel: "MiniMax" },
+  { id: "stepcode", label: "阶跃 StepCode", shortLabel: "StepCode" },
+  { id: "catpaw", label: "美团妙手", shortLabel: "妙手" },
   { id: "provider", label: "供应商" },
 ];
 

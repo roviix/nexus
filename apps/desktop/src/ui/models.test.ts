@@ -78,7 +78,7 @@ describe("filterCards", () => {
     expect(vendorRail(groups, { ...ALL, vendor: "anthropic" })).toEqual([
       { vendor: "anthropic", label: "Anthropic", n: 2 },
       { vendor: "openai", label: "OpenAI", n: 2 },
-      { vendor: "cursor", label: "Cursor", n: 1 },
+      { vendor: "cursor", label: "Grok Build", n: 1 },
     ]);
     // 模态 Tab 保持稳定总计，不随次级厂商下拉改变
     expect(modalityRail(groups, { ...ALL, vendor: "openai" })).toEqual([

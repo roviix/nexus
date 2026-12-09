@@ -8,122 +8,39 @@
    颜色只留给状态点。
    ============================================================ */
 
-/* ── 客户端选择条 ──────────────────────────────────────────────────────────
-   一项 = 图标 + 名字 + 一颗状态点。选中的浮起一枚钛白键帽，其余透明、悬停一层雾。
-   窄窗口自动换行，不出横向滚动条。 */
+/* ── 客户端单栏顶栏（复用 .top-rail） ────────────────────────────────────── */
 
-.connect .cstrip {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 2px;
-  margin: 0 0 24px;
+.connect .cstrip-rail {
+  margin-bottom: 20px;
 }
 
-/* Windows WSL 环境切换条：仅在探测到 WSL 发行版时显示，不新增独立概念。 */
-.connect .cenv-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  margin: 0 0 12px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--hair);
-}
-
-.connect .cenv-bar-label {
-  margin-right: 4px;
-  color: var(--color-faint);
-  font-size: 12px;
-}
-
-.connect .cenv-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 10px;
-  border: 1px solid transparent;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--color-muted);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
-}
-
-.connect .cenv-pill:hover:not(.is-active) {
-  background: var(--ti-wash);
-  color: var(--color-ink);
-}
-
-.connect .cenv-pill.is-active {
-  border-color: var(--hair-2);
-  background: var(--ti-face);
-  box-shadow: var(--ti-raise);
-  color: var(--color-ink);
-}
-
-.connect .cenv-pill-count {
-  padding: 0 5px;
-  border-radius: 999px;
-  background: var(--ti-wash);
-  color: var(--color-muted);
-  font-size: 11px;
-  line-height: 16px;
-}
-
-/* 尺寸压到默认窗宽（1240）下八项排得进一行；再窄就换行。 */
 .connect .cstrip-tab {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
   gap: 6px;
-  height: 32px;
-  padding: 0 10px 0 8px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--color-muted);
-  font: inherit;
-  font-size: 12.5px;
-  font-weight: 500;
-  white-space: nowrap;
-  cursor: pointer;
-  transition:
-    background 0.14s ease,
-    box-shadow 0.14s ease,
-    color 0.14s ease;
-}
-
-.connect .cstrip-tab:hover:not(.is-active) {
-  background: var(--ti-wash);
-  color: var(--color-ink);
-}
-
-.connect .cstrip-tab.is-active {
-  background: var(--ti-face);
-  box-shadow: var(--ti-raise);
-  color: var(--color-ink);
 }
 
 .connect .cstrip-glyph {
   display: inline-grid;
   flex: none;
   place-items: center;
-  width: 16px;
-  height: 16px;
-  color: var(--color-faint);
-  font-size: 12px;
-  font-weight: 600;
-  line-height: 1;
+  width: 15px;
+  height: 15px;
+  color: var(--color-ink-2);
 }
 
-.connect .cstrip-tab:hover .cstrip-glyph,
-.connect .cstrip-tab.is-active .cstrip-glyph {
-  color: var(--color-ink-2);
+.connect .cfg-logo {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  color: var(--color-ink);
+}
+
+.connect .csdk-head-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
 }
 
 /* 状态点：只有它上色。「未配置 / 指向别处」是一颗淡灰点，不抢眼。 */

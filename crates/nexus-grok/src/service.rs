@@ -363,15 +363,19 @@ impl GrokService {
         self
     }
 
-    /// 对话模型：静态清单 ∪ 上游目录里的对话模型，静态在前、去重。
+    /// 对话模型：已从上游拉回真实目录（`/v1/models-v2`）时以实测清单为准，避免展示已下架或号无权限的型号；
+    /// 尚未拉取过时回退至静态兜底表。
     pub fn models(&self) -> Vec<String> {
-        let mut out: Vec<String> = GROK_MODELS.iter().map(|m| (*m).to_string()).collect();
+        let mut live: Vec<String> = Vec::new();
         for m in self.manifest() {
-            if m.modality == "chat" && !out.iter().any(|x| x.eq_ignore_ascii_case(&m.id)) {
-                out.push(m.id);
+            if m.modality == "chat" && !live.iter().any(|x| x.eq_ignore_ascii_case(&m.id)) {
+                live.push(m.id);
             }
         }
-        out
+        if !live.is_empty() {
+            return live;
+        }
+        GROK_MODELS.iter().map(|m| (*m).to_string()).collect()
     }
 
     /// 上次从上游拉到的目录；空 = 还没拉过。

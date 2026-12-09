@@ -952,6 +952,13 @@ function platformAccounts(platform: string): Array<Omit<PlatformAccountView, "ch
   const dev = (list: DeviceAccount[]) =>
     list.map((a) => ({ id: a.id, label: a.label || a.email || a.accountRef, enabled: a.enabled, usable: a.enabled && a.status === "active" }));
   switch (platform) {
+    case "cursor":
+      return ACCOUNTS.filter((a) => !a.archivedAt).map((a) => ({
+        id: a.email.trim().toLowerCase(),
+        label: a.email,
+        enabled: true,
+        usable: a.status === "active" && (a.hasRefresh || a.hasAccess),
+      }));
     case "chatgpt":
       return CHATGPT_ACCOUNTS.map((a) => ({ id: a.id, label: a.email ?? a.accountRef, enabled: a.enabled, usable: a.enabled && a.status === "active" }));
     case "grok":
@@ -1728,6 +1735,17 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
     }
     case "gateway_channel_accounts": {
       const platform = String(args?.platform ?? "");
+      if (platform === "cursor") {
+        return delay(
+          platformAccounts("cursor")
+            .map((a) => ({
+              ...a,
+              channels: ROSTER.has(a.id) ? ["cursor"] : [],
+            }))
+            .sort((a, b) => Number(b.channels.length > 0) - Number(a.channels.length > 0) || Number(b.usable) - Number(a.usable)) as T,
+          180,
+        );
+      }
       const store = channelStore();
       return delay(
         platformAccounts(platform).map((a) => ({
@@ -1755,9 +1773,19 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
       return delay(gatewayStatus() as T, 360);
     }
     case "gateway_channel_update": {
+      const patch = (args?.patch ?? {}) as { label?: string | null; members?: string[] | null; multiplierBps?: number | null };
+      if (String(args?.id ?? "").toLowerCase() === "cursor") {
+        if (patch.members) {
+          ROSTER.clear();
+          for (const id of patch.members) {
+            const k = id.trim().toLowerCase();
+            if (k) ROSTER.add(k);
+          }
+        }
+        return delay(gatewayStatus() as T, 300);
+      }
       const ch = channelStore().find((c) => c.id === args?.id);
       if (!ch) throw { code: "invalid_input", message: `没有这条通道：${String(args?.id)}` };
-      const patch = (args?.patch ?? {}) as { label?: string | null; members?: string[] | null; multiplierBps?: number | null };
       if (patch.label?.trim()) ch.label = patch.label.trim();
       if (patch.members) ch.members = membersOf(ch.platform, patch.members);
       if (typeof patch.multiplierBps === "number") ch.multiplierBps = patch.multiplierBps;
@@ -1919,6 +1947,30 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
       return v("nx-local-7f3a9c2e1b");
     case "gateway_models":
       return v(LOCAL_MODELS);
+    case "gateway_pricing_snapshot":
+      return v({
+        schemaVersion: 1,
+        generatedAt: "2026-12-08",
+        source: "builtin",
+        etag: null,
+        fetchedAtMs: null,
+        curatedCount: 110,
+        catalogCount: 6237,
+      });
+    case "gateway_pricing_refresh":
+      return v({
+        status: "not_modified",
+        error: null,
+        snapshot: {
+          schemaVersion: 1,
+          generatedAt: "2026-12-08",
+          source: "builtin",
+          etag: null,
+          fetchedAtMs: Date.now(),
+          curatedCount: 110,
+          catalogCount: 6237,
+        },
+      });
     case "gateway_try": {
       if (!GATEWAY.running) throw { code: "invalid_input", message: "网关没开。", hint: "先在「本地网关」里开启。" };
       const a = args as { requestId: string; model: string; prompt: string };

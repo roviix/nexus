@@ -209,7 +209,9 @@ export function ChatGptDrawer({
   const head = (
     <div className="dr-id">
       <div className="dr-title">
-        <VendorLogo vendor="openai" size={18} />
+        <span className="dr-logo" aria-hidden>
+          <VendorLogo vendor="openai" size={16} />
+        </span>
         <span className="dr-email selectable truncate" title={shown}>
           {shown}
         </span>
@@ -276,15 +278,17 @@ export function ChatGptDrawer({
           <Banner tone="warn" title="上次出错" hint={account.lastError} />
         ) : null}
 
-        <DrawerChannels
-          status={status}
-          platform="chatgpt"
-          platformLabel="ChatGPT"
-          accountId={account.id}
-          enabled={account.enabled}
-          addable={account.enabled && usable}
-          onChanged={statusChanged}
-        />
+        <div className="dr-well">
+          <DrawerChannels
+            status={status}
+            platform="chatgpt"
+            platformLabel="ChatGPT"
+            accountId={account.id}
+            enabled={account.enabled}
+            addable={account.enabled && usable}
+            onChanged={statusChanged}
+          />
+        </div>
 
         <Tabs<Tab> size="sm" value={tab} items={TABS} onChange={setTab} label="账号详情分页" className="cgp-tabs" />
 

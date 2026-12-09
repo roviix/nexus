@@ -235,7 +235,6 @@ export function DeviceDrawer({
     </button>
   ) : null;
 
-  // 「用这个」是次要键：这一屏没有非按不可的那一下，墨色主键留给页面自己的「添加账号」。
   const useKey = !usable ? null : isLive ? (
     <button type="button" className="btn btn-sm dr-cta" disabled title="网关此刻正用着这个号">
       <Icon name="gateway" size={13} />
@@ -244,7 +243,7 @@ export function DeviceDrawer({
   ) : (
     <button
       type="button"
-      className="btn btn-sm btn-soft dr-cta"
+      className="btn btn-sm btn-primary dr-cta"
       disabled={busy !== null || !a.enabled || mine.length === 0}
       title={
         !a.enabled ? "它暂停着：先在页脚启用" : mine.length === 0 ? "先把它放进一条通道" : "让网关在它所在的通道里先用它"
@@ -262,7 +261,9 @@ export function DeviceDrawer({
   const head = (
     <div className="dr-id">
       <div className="dr-title">
-        {logo}
+        <span className="dr-logo" aria-hidden>
+          {logo}
+        </span>
         <span className="dr-email selectable truncate" title={shown}>
           {shown}
         </span>
@@ -323,33 +324,31 @@ export function DeviceDrawer({
     ) : null;
 
   const channels = (
-    <DrawerChannels
-      status={status}
-      platform={platform}
-      platformLabel={platformLabel}
-      accountId={a.id}
-      enabled={a.enabled}
-      addable={a.enabled && usable}
-      onChanged={onStatusChanged}
-    />
+    <div className="dr-well">
+      <DrawerChannels
+        status={status}
+        platform={platform}
+        platformLabel={platformLabel}
+        accountId={a.id}
+        enabled={a.enabled}
+        addable={a.enabled && usable}
+        onChanged={onStatusChanged}
+      />
+    </div>
   );
 
   return (
     <Drawer label={`账号详情 ${shown}`} onClose={onClose} head={head} footer={foot}>
       <div className="dr-body">
         {banner}
+        {channels}
         {config ? (
           <>
-            {channels}
             <Tabs<Tab> size="sm" value={tab} items={TABS} onChange={setTab} label="账号详情分页" className="cgp-tabs" />
             <div className="cgp-pane">{tab === "usage" ? overview(ctx) : config(ctx)}</div>
           </>
         ) : (
-          // 只有一页：通道和下面的分区排在同一列里，之间照样一道发丝线。
-          <div className="cgp-pane">
-            {channels}
-            {overview(ctx)}
-          </div>
+          <div className="cgp-pane">{overview(ctx)}</div>
         )}
       </div>
     </Drawer>

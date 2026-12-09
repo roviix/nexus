@@ -108,6 +108,15 @@ impl GrokUpstream {
         )
     }
 
+    fn scoped_http(&self, url: &str, credential: &Credential) -> Option<reqwest::Client> {
+        url.starts_with("https://").then(|| {
+            crate::outbound::http_client_for_account(&format!(
+                "grok:{}",
+                credential.label.trim().to_ascii_lowercase()
+            ))
+        })
+    }
+
     fn canonical_label(&self, label: &str) -> String {
         if let Some(acc) = &self.accounts {
             if let Ok(list) = acc.list() {
@@ -164,12 +173,7 @@ impl GrokUpstream {
             )
         })?;
         let url = self.chat_url(credential);
-        let scoped = url.starts_with("https://").then(|| {
-            crate::outbound::http_client_for_account(&format!(
-                "grok:{}",
-                credential.label.trim().to_ascii_lowercase()
-            ))
-        });
+        let scoped = self.scoped_http(&url, credential);
         let http = scoped.as_ref().unwrap_or(&self.client);
         let mut req = http.post(url).timeout(self.max_turn).body(payload);
         let headers = if Self::is_api_key(credential) {
@@ -225,16 +229,22 @@ impl GrokUpstream {
             upstream_image_model(&request.model)
         };
         let body = build_image_body(request, &model);
+        let payload = serde_json::to_vec(&body).map_err(|e| {
+            UpstreamError::new(
+                UpstreamKind::BadRequest,
+                400,
+                format!("生图请求体无法序列化：{e}"),
+            )
+        })?;
         let path = if editing {
             "images/edits"
         } else {
             "images/generations"
         };
-        let mut req = self
-            .client
-            .post(self.media_url(path))
-            .timeout(IMAGE_TIMEOUT)
-            .json(&body);
+        let url = self.media_url(path);
+        let scoped = self.scoped_http(&url, credential);
+        let http = scoped.as_ref().unwrap_or(&self.client);
+        let mut req = http.post(url).timeout(IMAGE_TIMEOUT).body(payload);
         for (k, v) in media_headers(
             &credential.access_token,
             !Self::is_api_key(credential),
@@ -343,11 +353,17 @@ impl GrokUpstream {
             VideoOp::Extend => "videos/extensions",
         };
         let body = build_video_body(request);
-        let mut req = self
-            .client
-            .post(self.media_url(path))
-            .timeout(VIDEO_START_TIMEOUT)
-            .json(&body);
+        let payload = serde_json::to_vec(&body).map_err(|e| {
+            UpstreamError::new(
+                UpstreamKind::BadRequest,
+                400,
+                format!("生视频请求体无法序列化：{e}"),
+            )
+        })?;
+        let url = self.media_url(path);
+        let scoped = self.scoped_http(&url, credential);
+        let http = scoped.as_ref().unwrap_or(&self.client);
+        let mut req = http.post(url).timeout(VIDEO_START_TIMEOUT).body(payload);
         for (k, v) in media_headers(
             &credential.access_token,
             !Self::is_api_key(credential),
@@ -396,15 +412,18 @@ impl GrokUpstream {
         credential: &Credential,
         request_id: &str,
     ) -> Result<VideoStatus, UpstreamError> {
-        let mut req = self
-            .client
-            .get(self.media_url(&format!("videos/{request_id}")))
-            .timeout(VIDEO_POLL_TIMEOUT);
+        let url = self.media_url(&format!("videos/{request_id}"));
+        let scoped = self.scoped_http(&url, credential);
+        let http = scoped.as_ref().unwrap_or(&self.client);
+        let mut req = http.get(url).timeout(VIDEO_POLL_TIMEOUT);
         for (k, v) in media_headers(
             &credential.access_token,
             !Self::is_api_key(credential),
             None,
         ) {
+            if k.eq_ignore_ascii_case("content-type") {
+                continue;
+            }
             req = req.header(k, v);
         }
         let res = req.send().await.map_err(|e| {
@@ -1080,7 +1099,7 @@ fn map_media_status(status: u16, text: &str) -> UpstreamError {
             format!("这个号出不了 Imagine 媒体（xAI {status}）：{head}"),
         ),
         429 => UpstreamError::new(UpstreamKind::RateLimit, 429, format!("xAI 429：{head}")),
-        400 | 413 | 422 => UpstreamError::new(
+        400 | 413 | 415 | 422 => UpstreamError::new(
             UpstreamKind::BadRequest,
             400,
             format!("xAI {status}：{head}"),
@@ -1695,5 +1714,112 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("lark grammar"));
+    }
+
+    #[tokio::test]
+    async fn media_requests_send_single_content_type_header_and_none_on_poll() {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+
+        fn ensure_single_json_ct(headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
+            let values: Vec<&str> = headers
+                .get_all("content-type")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .collect();
+            if values != vec!["application/json"] {
+                return Err((
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "Expected request with `Content-Type: application/json`",
+                ));
+            }
+            Ok(())
+        }
+
+        let app = Router::new()
+            .route(
+                "/v1/images/generations",
+                post(|headers: HeaderMap, body: axum::body::Bytes| async move {
+                    if let Err(err) = ensure_single_json_ct(&headers) {
+                        return Err(err);
+                    }
+                    let _: Value = serde_json::from_slice(&body).expect("valid json");
+                    Ok(Json(json!({ "data": [{ "b64_json": "AAAA" }] })))
+                }),
+            )
+            .route(
+                "/v1/videos/generations",
+                post(|headers: HeaderMap, body: axum::body::Bytes| async move {
+                    if let Err(err) = ensure_single_json_ct(&headers) {
+                        return Err(err);
+                    }
+                    let _: Value = serde_json::from_slice(&body).expect("valid json");
+                    Ok(Json(json!({ "request_id": "vid-123" })))
+                }),
+            )
+            .route(
+                "/v1/videos/vid-123",
+                get(|headers: HeaderMap| async move {
+                    assert!(
+                        headers.get("content-type").is_none(),
+                        "GET 轮询不应携带 Content-Type"
+                    );
+                    Json(json!({
+                        "status": "done",
+                        "video": { "url": "https://cdn.x.ai/vid.mp4", "duration": 5, "resolution": "720p" }
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let base = format!("http://{addr}/v1");
+        let up = GrokUpstream::with_bases(base.clone(), base);
+        let cred = Credential {
+            label: "u@example.com".into(),
+            access_token: "oauth-jwt-token".into(),
+            identity: crate::identity::DeviceIdentity::derived("oauth-jwt-token"),
+        };
+
+        let img = up
+            .draw(
+                &cred,
+                &ImageRequest {
+                    model: "grok-imagine-image-2.0".into(),
+                    prompt: "a cute cat".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("single Content-Type passes 415 check");
+        assert_eq!(img.b64, "AAAA");
+
+        let job = up
+            .start_video(
+                &cred,
+                &VideoRequest {
+                    op: Some(VideoOp::Generate),
+                    model: "grok-imagine-video-1.5".into(),
+                    prompt: Some("ocean waves".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("single Content-Type passes video 415 check");
+        assert_eq!(job.request_id, "vid-123");
+
+        let st = up
+            .poll_video(&cred, "vid-123")
+            .await
+            .expect("poll succeeds without Content-Type");
+        assert_eq!(st.status, "done");
+        assert_eq!(st.video_url.as_deref(), Some("https://cdn.x.ai/vid.mp4"));
+
+        server.abort();
     }
 }

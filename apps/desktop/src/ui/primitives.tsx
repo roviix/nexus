@@ -1013,6 +1013,24 @@ const PATHS: Record<string, ReactNode> = {
       <path d="M10 17h4" opacity="0.65" />
     </>
   ),
+  code: (
+    <>
+      <path d="m8.5 8-4 4 4 4" />
+      <path d="m15.5 8 4 4-4 4" />
+      <path d="m13.2 6.5-2.4 11" opacity="0.6" />
+    </>
+  ),
+  device: (
+    <>
+      <rect x="4" y="4" width="6.5" height="6.5" rx="1.4" />
+      <rect x="13.5" y="4" width="6.5" height="6.5" rx="1.4" />
+      <rect x="4" y="13.5" width="6.5" height="6.5" rx="1.4" />
+      <path d="M14 14h2.5v2.5M19.5 14v2.5M14 19.5h5.5" />
+    </>
+  ),
+  bookmark: (
+    <path d="M6.5 4.5h11a1.5 1.5 0 0 1 1.5 1.5v14l-7-4.2L5 20V6a1.5 1.5 0 0 1 1.5-1.5Z" />
+  ),
 };
 
 export function Icon({

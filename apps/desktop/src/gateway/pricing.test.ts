@@ -79,24 +79,69 @@ describe("pricing resolver", () => {
 
   it("matches the billing mode of the card's modality", () => {
     // 查不到的出图模型按张估，而不是拿 token 兜底价去标它。
-    const img = resolveModelPrice("grok/grok-imagine-image", "image");
-    expect(img).toBe(FALLBACK_IMAGE_PRICE);
-    expect(img.mode).toBe("image");
-    expect(img.estimated).toBe(true);
+    const unlistedImg = resolveModelPrice("grok/unlisted-imagine-model", "image");
+    expect(unlistedImg).toBe(FALLBACK_IMAGE_PRICE);
+    expect(unlistedImg.mode).toBe("image");
+    expect(unlistedImg.estimated).toBe(true);
+
+    // grok-imagine-image 已与 Rust 后端价目对齐（$0.04/张）。
+    const grokImg = resolveModelPrice("grok/grok-imagine-image", "image");
+    expect(grokImg.usdPerImage?.default).toBe(0.04);
+    expect(grokImg.estimated).toBeFalsy();
 
     const known = resolveModelPrice("chatgpt/gpt-image-2", "image");
     expect(known.usdPerImage?.default).toBe(0.04);
     expect(known.estimated).toBeFalsy();
 
-    // 视频没有可信的默认费率：不编数字，也不算估算。
-    const video = resolveModelPrice("grok/grok-imagine-video-1.5", "video");
-    expect(video.mode).toBe("video");
-    expect(video.usdPerSecond).toBeUndefined();
-    expect(video.estimated).toBeFalsy();
+    // 已收录的视频模型按秒计费，未收录的返回无数字卡不编造。
+    const grokVideo = resolveModelPrice("grok/grok-imagine-video-1.5", "video");
+    expect(grokVideo.mode).toBe("video");
+    expect(grokVideo.usdPerSecond?.default).toBe(0.05);
+    expect(grokVideo.estimated).toBeFalsy();
+
+    const unlistedVideo = resolveModelPrice("provider/unlisted-video-model", "video");
+    expect(unlistedVideo.mode).toBe("video");
+    expect(unlistedVideo.usdPerSecond).toBeUndefined();
+    expect(unlistedVideo.estimated).toBeFalsy();
 
     expect(resolveModelPrice("chatgpt/gpt-5.4", "chat").inputUsdPerMtok).toBe(1.25);
     expect(resolveModelPrice("chatgpt/gpt-5.4", "chat").estimated).toBeFalsy();
     expect(resolveModelPrice("nano-banana-2", "chat")).toBe(FALLBACK_PRICE);
+  });
+
+  it("normalizes dots/hyphens and covers 2026 & domestic platform models accurately", () => {
+    // 点/横杠互认 + Opus 4.6 官方档位
+    const opus46 = resolveModelPrice("claude/claude-opus-4.6-effort-high", "chat");
+    expect(opus46.estimated).toBeFalsy();
+    expect(opus46.inputUsdPerMtok).toBe(5);
+    expect(opus46.outputUsdPerMtok).toBe(25);
+
+    // 智谱 / MiniMax / StepFun / Kimi / Qwen / 豆包 / DeepSeek V4 不再落入兜底估算
+    for (const [id, expectedIn] of [
+      ["zcode/glm-5.3", 1],
+      ["zcode/glm-5.3-flash", 0.07],
+      ["minimax/minimax-m3", 0.5],
+      ["minimax/minimax-m2.7", 0.3],
+      ["stepcode/step-5", 0.8],
+      ["stepcode/step-3.7-flash", 0.1],
+      ["kimi-work/k3d1-agent", 1.2],
+      ["kimi-work/kimi-k2.7", 0.6],
+      ["qoder/qwen3.8-max", 1.6],
+      ["qoder/qwen3.6-flash", 0.05],
+      ["doubao/doubao-2.1-pro", 0.45],
+      ["doubao/doubao-2.1-lite", 0.08],
+      ["deepseek/deepseek-v3.2", 0.28],
+      ["deepseek/deepseek-v4-pro", 0.55],
+      ["catpaw/longcat-2.0", 0.25],
+      ["workbuddy/hy4-preview", 0.5],
+      ["antigravity/gemini-3.1-pro", 2],
+      ["chatgpt/gpt-4.1", 2],
+      ["chatgpt/gpt-6.2-astra", 5],
+    ] as const) {
+      const p = resolveModelPrice(id, "chat");
+      expect(p.estimated, id).toBeFalsy();
+      expect(p.inputUsdPerMtok, id).toBe(expectedIn);
+    }
   });
 
   it("formats prices cleanly", () => {

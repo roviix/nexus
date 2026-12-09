@@ -68,6 +68,21 @@ pub fn gateway_models(state: State<'_, AppState>) -> Vec<CatalogEntry> {
     state.gateway.catalog()
 }
 
+/// 返回当前生效的模型价目快照（云端热更 / 本地缓存 / 编译内置），保证前端模型页与 Rust 计费 100% 同源。
+#[tauri::command(async)]
+pub fn gateway_pricing_snapshot() -> nexus_gateway::pricing::PricingSnapshot {
+    nexus_gateway::pricing::active_snapshot()
+}
+
+/// 手动从 `https://nexus.roviix.com/v1/catalog/pricing.json` 检查并刷新模型价目（带 ETag 304 省流，失败静默保底）。
+#[tauri::command]
+pub async fn gateway_pricing_refresh(
+    state: State<'_, AppState>,
+) -> Result<nexus_gateway::pricing::PricingSyncOutcome> {
+    let proxy = state.gateway.settings().proxy_url;
+    Ok(nexus_gateway::pricing::sync_remote(&state.db, proxy.as_deref(), true).await)
+}
+
 #[tauri::command]
 pub async fn gateway_start(app: AppHandle, state: State<'_, AppState>) -> Result<GatewayStatus> {
     let proxy = state.gateway.settings().proxy_url;

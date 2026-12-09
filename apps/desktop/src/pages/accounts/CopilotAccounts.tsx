@@ -16,7 +16,6 @@ import type {
 import { gatewayChanged, onGatewayChanged } from "../../relay/gatewayBus";
 import { VendorLogo } from "../../relay/VendorLogo";
 import type { Route } from "../../shell/nav";
-import { confirm } from "../../ui/confirm";
 import { timeAgo } from "../../ui/format";
 import { Banner, Empty, ErrorNote, Icon, Modal, Spinner } from "../../ui/primitives";
 import { Segmented } from "../../ui/Segmented";
@@ -24,10 +23,11 @@ import { toast } from "../../ui/toast";
 import { usageTone } from "../../ui/usage";
 import { AccountsToolbar, type MenuItem, type StatusPillItem } from "./AccountsToolbar";
 import { ChannelChips, ChannelPickRow, initialChannelPick, type ChannelPick } from "./ChannelChips";
-import { loadAutoPlace, placeAndToast, saveAutoPlace } from "./channelPlacement";
+import { channelsOfAccount, loadAutoPlace, placeAndToast, saveAutoPlace } from "./channelPlacement";
 import { eachLimit, SkeletonCards } from "./ChatGptProviderParts";
 import { GatewayCard, type GatewayQuotaRow } from "./GatewayCard";
 import { accountsChanged } from "./platformCounts";
+import { SimpleAccountDrawer } from "./SimpleAccountDrawer";
 import "./acct-device.css";
 
 type ViewFilter = "all" | "ok" | "attention" | "paused";
@@ -81,6 +81,8 @@ export function CopilotAccounts(_props: { tabs: ReactNode; onGo: (r: Route) => v
   const [refreshing, setRefreshing] = useState<Set<string>>(new Set());
   const [bulk, setBulk] = useState(false);
   const [adding, setAdding] = useState(false);
+  const [openId, setOpenId] = useState<string | null>(null);
+  const opened = useMemo(() => (accounts ?? []).find((a) => a.id === openId) ?? null, [accounts, openId]);
 
   const reloadStatus = useCallback(async () => {
     try {
@@ -206,12 +208,6 @@ export function CopilotAccounts(_props: { tabs: ReactNode; onGo: (r: Route) => v
   };
 
   const handleRemove = async (a: CopilotAccount) => {
-    const ok = await confirm(`删除后，客户端走 GitHub Copilot 通道时将不再使用「${a.label}」。`, {
-      title: `删除「${a.label}」？`,
-      okLabel: "删除",
-      danger: true,
-    });
-    if (!ok) return;
     try {
       await copilot.remove(a.id);
       accountsChanged();
@@ -220,6 +216,7 @@ export function CopilotAccounts(_props: { tabs: ReactNode; onGo: (r: Route) => v
       toast.ok(`已删除 ${a.label}`);
     } catch (err) {
       toast.error("删除失败", { detail: err });
+      throw err;
     }
   };
 
@@ -352,7 +349,9 @@ export function CopilotAccounts(_props: { tabs: ReactNode; onGo: (r: Route) => v
                 tone={tone}
                 current={isCurrent}
                 currentLabel="网关在用"
+                highlighted={a.id === openId}
                 dimmed={!a.enabled || needsLogin}
+                onOpen={() => setOpenId(a.id)}
                 rows={rows}
                 kv={kvSummary}
                 blank={
@@ -369,41 +368,65 @@ export function CopilotAccounts(_props: { tabs: ReactNode; onGo: (r: Route) => v
                 onRefresh={() => void refreshOne(a)}
                 stamp={a.lastCheckedAt ? timeAgo(a.lastCheckedAt) : null}
                 chips={
-                  <ChannelChips
-                    status={status}
-                    platform="copilot"
-                    platformLabel="GitHub Copilot"
-                    accountId={a.id}
-                    addable={a.enabled && !needsLogin}
-                    onChanged={async () => {
-                      await reloadStatus();
-                      gatewayChanged();
-                    }}
-                  />
-                }
-                extraActions={
-                  <>
-                    <button
-                      type="button"
-                      className="ti-key is-sm is-quiet"
-                      onClick={() => void handleToggle(a)}
-                    >
-                      {a.enabled ? "暂停" : "启用"}
-                    </button>
-                    <button
-                      type="button"
-                      className="ti-key is-sm is-quiet is-danger"
-                      onClick={() => void handleRemove(a)}
-                    >
-                      删除
-                    </button>
-                  </>
+                  channelsOfAccount(status, "copilot", a.id).length > 0 ? (
+                    <ChannelChips
+                      status={status}
+                      platform="copilot"
+                      platformLabel="GitHub Copilot"
+                      accountId={a.id}
+                      addable={a.enabled && !needsLogin}
+                      onChanged={async () => {
+                        await reloadStatus();
+                        gatewayChanged();
+                      }}
+                    />
+                  ) : undefined
                 }
               />
             );
           })}
         </div>
       )}
+
+      {opened ? (
+        <SimpleAccountDrawer
+          status={status}
+          platform="copilot"
+          platformLabel="GitHub Copilot"
+          accountId={opened.id}
+          title={opened.label}
+          logo={<VendorLogo vendor="github" size={16} />}
+          plan={opened.plan || (opened.githubHost !== "github.com" ? opened.githubHost : "Copilot")}
+          enabled={opened.enabled}
+          usable={opened.status === "active"}
+          problem={opened.lastError}
+          createdAt={opened.createdAt}
+          lastCheckedAt={opened.lastCheckedAt}
+          quotaRows={quotaRowsOf(opened)}
+          quotaEmptyHint={
+            opened.usage?.windows?.some((w) => w.unlimited)
+              ? "当前套餐的对话与补全额度不限次数。"
+              : "点右上角刷新查看高级请求余量。"
+          }
+          fields={[
+            { label: "站点", value: opened.githubHost || "github.com", mono: true },
+            { label: "可用模型", value: `${opened.models.length || 15} 个` },
+          ]}
+          refreshing={refreshing.has(opened.id)}
+          onClose={() => setOpenId(null)}
+          onRefresh={() => refreshOne(opened)}
+          onRelogin={() => {
+            setOpenId(null);
+            setAdding(true);
+          }}
+          onToggle={async () => handleToggle(opened)}
+          onRemove={() => handleRemove(opened)}
+          onStatusChanged={async () => {
+            await reloadStatus();
+            gatewayChanged();
+          }}
+        />
+      ) : null}
 
       {adding ? (
         <CopilotAddModal

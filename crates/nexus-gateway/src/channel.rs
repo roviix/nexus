@@ -34,7 +34,7 @@ pub const CURSOR: ChannelId = "cursor";
 /// Cursor 的标准对话中转为什么是墓碑通道。保留通道 id 与旧路由，不再拿账号逐个撞一个
 /// 已由上游整体关闭的低层入口；账号管理、切号和 CRSR 是独立链路。
 pub const CURSOR_STREAM_UNAVAILABLE_REASON: &str =
-    "Cursor 标准对话中转当前不可用：普通 Cursor 会话与 User API Key 票据无法调用低层 InferenceService/Stream；Grok Bot 只在官方有状态 harness 内验证可用，不能无损承载外部标准请求。账号管理、切号和 CRSR 不受影响，请把客户端路由改到其他通道。";
+    "Grok Build 桌面标准对话中转当前不可用：普通会话与 User API Key 票据无法调用低层 InferenceService/Stream；Grok Bot 只在官方有状态环境中可用，不能无损承载外部标准请求。账号管理、切号与原生直连不受影响，请把客户端路由改到其他通道。";
 pub const CHATGPT: ChannelId = "chatgpt";
 pub const GROK: ChannelId = "grok";
 pub const KIRO: ChannelId = "kiro";
@@ -289,7 +289,7 @@ fn cursor_channel_with_gate(
     Channel {
         id: CURSOR,
         platform: CURSOR,
-        label: "Cursor",
+        label: "Grok Build 桌面",
         vendor: "cursor",
         prefixes: &["cursor/"],
         lane,

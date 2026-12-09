@@ -51,9 +51,15 @@ export interface LocalModel {
   fixedSize?: string | null;
 }
 
+import type { PricingSnapshot, PricingSyncOutcome } from "../gateway/pricing";
+
 export const models = {
-  /** 目录：静态、不联网。 */
+  /** 目录：读取网关各通道已缓存的模型列表，不触发上游风控轮询。 */
   local: () => invoke<LocalModel[]>("gateway_models"),
+  /** 获取 Rust 侧当前生效的价目快照（云端热更 / 本地缓存 / 内置保底）。 */
+  pricingSnapshot: () => invoke<PricingSnapshot>("gateway_pricing_snapshot"),
+  /** 手动向 nexus.roviix.com 检查最新价目（支持 ETag 304，离线时静默保底）。 */
+  refreshPricing: () => invoke<PricingSyncOutcome>("gateway_pricing_refresh"),
 };
 
 // ── 试一下 ──────────────────────────────────────────────────────────────────

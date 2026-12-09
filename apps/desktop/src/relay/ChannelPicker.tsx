@@ -27,7 +27,7 @@ type ToneKey = "live" | "uneven" | "down" | "none" | "off";
  */
 export function routeBlockReason(c: LocalChannel): string | null {
   if (c.unavailableReason) return c.unavailableReason;
-  if (c.id === CURSOR) return "Cursor 标准对话中转当前不可用；账号管理、切号和 Cursor IDE 接入不受影响。客户端路由请改到其他通道。";
+  if (c.id === CURSOR) return "Grok Build 桌面标准对话中转当前不可用；账号管理、切号和原生直连接入不受影响。客户端路由请改到其他通道。";
   return null;
 }
 

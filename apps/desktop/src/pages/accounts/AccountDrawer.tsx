@@ -30,6 +30,7 @@ import { GATEWAY_MEMBERSHIP_LABEL, inGatewayRoster, usePools, type GatewayMember
 import type { Account, AccountUsage, CrsrStatus, KickOutcome, MintedApiKey, SecretKind } from "../../ipc/types";
 import { accounts, crsr, errorText, gateway as gatewayApi, grokbot } from "../../ipc/api";
 import { gatewayChanged } from "../../relay/gatewayBus";
+import { VendorLogo } from "../../relay/VendorLogo";
 import { confirm } from "../../ui/confirm";
 import { Banner, CopyButton, Drawer, Health, Icon, Spinner, Switch } from "../../ui/primitives";
 import { shownEmail, useEmailMask } from "../../ui/privacy";
@@ -153,6 +154,9 @@ export function AccountDrawer({
   const head = (
     <div className="dr-id">
       <div className="dr-title">
+        <span className="dr-logo" aria-hidden>
+          <VendorLogo vendor="cursor" size={16} />
+        </span>
         <span className="dr-email selectable truncate" title={shown}>
           {shown}
         </span>
@@ -252,14 +256,16 @@ export function AccountDrawer({
       <div className="dr-body">
         {account.lastError ? <Banner tone="warn" title="上次操作出了错" hint={account.lastError} /> : null}
 
-        <UsedIn
-          account={account}
-          shown={shown}
-          pools={pools}
-          placement={placement}
-          placementActions={placementActions}
-          onChanged={onReload}
-        />
+        <div className="dr-well">
+          <UsedIn
+            account={account}
+            shown={shown}
+            pools={pools}
+            placement={placement}
+            placementActions={placementActions}
+            onChanged={onReload}
+          />
+        </div>
 
         <Tabs<Tab> size="sm" value={tab} items={tabs} onChange={setTab} label="账号详情分页" className="cdr-tabs" />
 

@@ -292,4 +292,23 @@ describe("laneOf / starved", () => {
     expect(studio?.chatModels).toEqual([`${peerPrefix("家中台式机 (Mac Studio)")}/claude-sonnet-5`]);
     expect(splitModelId("家中台式机-(mac-studio)/claude-sonnet-5", [studio!]).channel).toBe(studio?.id);
   });
+
+  it("populates cursor built-in channel members from candidates and missing and uses unified Grok Build label", () => {
+    const status: GatewayStatus = {
+      ...base,
+      lane: {
+        current: "alice@example.com",
+        candidates: [candidate("Alice@Example.com", { kind: "current" })],
+        missing: ["gone@example.com"],
+        available: [],
+      },
+    };
+    const [cursor] = localChannels(status, []);
+    expect(cursor?.id).toBe("cursor");
+    expect(cursor?.label).toBe("Grok Build 桌面");
+    expect(cursor?.members).toEqual([
+      { id: "alice@example.com", label: "Alice@Example.com" },
+      { id: "gone@example.com", label: "gone@example.com" },
+    ]);
+  });
 });

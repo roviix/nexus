@@ -128,16 +128,12 @@ export function SubKeysSection({
 
   return (
     <div className="sk-wrap">
-      <p className="sk-lead">
-        为朋友、团队伙伴或远端开发机签发独立访问密钥，支持单独设置消费限额、计费倍率与微信对账单结清。
-      </p>
-
       {loading && keys.length === 0 ? (
         <div className="skeleton sk-skel" />
       ) : keys.length === 0 ? (
         <Empty
           icon="key"
-          title="还没有分发子密钥"
+          title="还没有子密钥"
           action={
             <button type="button" className="ti-key is-sm" onClick={() => setCreateOpen(true)}>
               <Icon name="plus" size={13} />
@@ -145,7 +141,7 @@ export function SubKeysSection({
             </button>
           }
         >
-          签发独立密钥后，对方可在任意 OpenAI / Anthropic 客户端或远端 Cursor 中直接接入，互不暴露主口令。
+          签发独立访问密钥，可单独设置消费限额与计费倍率。
         </Empty>
       ) : (
         <section className="sk-card" aria-label="子密钥列表">
@@ -189,8 +185,8 @@ export function SubKeysSection({
                           <button type="button" className="ti-key is-sm is-quiet" onClick={() => void handleReveal(k)} title="复制完整密钥">
                             复制
                           </button>
-                          <button type="button" className="ti-key is-sm is-quiet" onClick={() => setCursorJwtTarget(k)} title="生成远端或本机 Cursor 直连配置">
-                            Cursor 直连
+                          <button type="button" className="ti-key is-sm is-quiet" onClick={() => setCursorJwtTarget(k)} title="生成远端或本机 Grok Build 桌面直连配置">
+                            Grok Build 直连
                           </button>
                           <button type="button" className="ti-key is-sm is-quiet" onClick={() => setStatementKeyId(k.id)}>
                             对账单
@@ -774,7 +770,7 @@ function CursorRemoteConnectModal({
         if (alive) setJwt(token);
       })
       .catch((err) => {
-        toast.error("生成 Cursor 凭证失败", { detail: err });
+        toast.error("生成 Grok Build 凭证失败", { detail: err });
       })
       .finally(() => {
         if (alive) setLoading(false);
@@ -796,7 +792,7 @@ function CursorRemoteConnectModal({
     setLaunching(true);
     try {
       await crsr.directLaunchRemote(endpoint, jwt);
-      toast.ok("已启动本机 Cursor 并连接网关");
+      toast.ok("已启动本机 Grok Build 桌面并连接网关");
       onClose();
     } catch (e) {
       toast.error("启动失败", { detail: e });
@@ -811,20 +807,20 @@ function CursorRemoteConnectModal({
     method === "cli"
       ? "推荐：自动写入凭证并挂载守护垫片"
       : method === "script"
-        ? "免装客户端：在 macOS / Windows / Linux 终端直接注入并拉起 Cursor"
+        ? "免装客户端：在 macOS / Windows / Linux 终端直接注入并拉起 Grok Build 桌面"
         : "仅传递后端地址参数（需已写入凭证）";
 
   return (
     <Modal
-      title={`Cursor 直连 · ${subKey.label}`}
-      subtitle="免修改 Cursor 安装包，通过原生协议直连当前网关号池。"
+      title={`Grok Build 直连 · ${subKey.label}`}
+      subtitle="免修改安装包，通过原生协议直连当前网关号池。"
       onClose={onClose}
       footer={
         <>
           {isTauri ? (
             <button type="button" className="ti-key" disabled={!jwt || launching} onClick={() => void launchDirectly()}>
               {launching ? <Spinner /> : null}
-              {launching ? "正在启动…" : "本机一键启动 Cursor"}
+              {launching ? "正在启动…" : "本机一键启动 Grok Build"}
             </button>
           ) : null}
           <span className="grow" />
@@ -846,7 +842,7 @@ function CursorRemoteConnectModal({
           </span>
           <Segmented
             size="sm"
-            label="Cursor 接入方式"
+            label="Grok Build 接入方式"
             value={method}
             onChange={setMethod}
             items={[

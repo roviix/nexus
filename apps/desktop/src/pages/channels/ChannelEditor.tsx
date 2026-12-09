@@ -65,6 +65,7 @@ export function ChannelEditor({
 }) {
   const editing = target.mode === "edit" ? target.channel : null;
   const isEdit = Boolean(editing);
+  const isBuiltinCursor = editing?.id === "cursor";
   const userChannels = useMemo(() => channels.filter((c) => c.kind !== "mesh" && c.id !== "cursor"), [channels]);
   const others = useMemo(() => userChannels.filter((c) => c.id !== editing?.id), [userChannels, editing]);
   const taken = useMemo(() => others.map((c) => c.id), [others]);
@@ -76,12 +77,15 @@ export function ChannelEditor({
     return { platform: p, label: editing?.label ?? s?.label ?? "", slug: editing?.id ?? s?.slug ?? "" };
   });
   const [platform, setPlatform] = useState<string | null>(init.platform);
+  const [pickingPlatform, setPickingPlatform] = useState<boolean>(() => !init.platform);
+  const [platformFilter, setPlatformFilter] = useState<string>("");
   const [label, setLabel] = useState(init.label);
   const [slug, setSlug] = useState(init.slug);
   // 自己敲过的那一样之后归用户：改选平台时只换掉还是自动起的那几样。
   const [labelEdited, setLabelEdited] = useState(false);
   const [slugEdited, setSlugEdited] = useState(false);
   const [accounts, setAccounts] = useState<PlatformAccountView[] | null>(null);
+  const [accountFilter, setAccountFilter] = useState("");
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [picked, setPicked] = useState<Set<string>>(() => new Set(editing?.members.map((m) => m.id) ?? []));
@@ -117,6 +121,8 @@ export function ChannelEditor({
 
   /** 改选平台：自动起的名字、前缀跟着新平台走，用户敲过的留着；号是各平台各自的，勾选清空重来。 */
   function choose(p: string) {
+    setPickingPlatform(false);
+    setPlatformFilter("");
     if (p === platform) return;
     const s = suggestChannel(p, platformLabel(p), userChannels);
     if (!labelEdited) setLabel(s.label);
@@ -165,13 +171,20 @@ export function ChannelEditor({
     try {
       const multBps = Math.round((multiplier || 1.0) * 10000);
       if (editing) {
-        const name = label.trim() || editing.id;
-        const status = await gatewayApi.updateChannel(editing.id, {
-          label: name,
-          members: [...picked],
-          multiplierBps: multBps,
-        });
-        onDone(status, `已保存「${name}」`);
+        if (isBuiltinCursor) {
+          const status = await gatewayApi.updateChannel(editing.id, {
+            members: [...picked],
+          });
+          onDone(status, `已保存「${editing.label}」`);
+        } else {
+          const name = label.trim() || editing.id;
+          const status = await gatewayApi.updateChannel(editing.id, {
+            label: name,
+            members: [...picked],
+            multiplierBps: multBps,
+          });
+          onDone(status, `已保存「${name}」`);
+        }
       } else {
         const id = normalizeSlug(slug);
         const status = await gatewayApi.createChannel({
@@ -227,6 +240,11 @@ export function ChannelEditor({
   };
 
   const list = accounts ?? [];
+  const filteredList = useMemo(() => {
+    const kw = accountFilter.trim().toLowerCase();
+    if (!kw) return list;
+    return list.filter((a) => a.label.toLowerCase().includes(kw) || a.id.toLowerCase().includes(kw));
+  }, [list, accountFilter]);
   const pickedCount = picked.size;
   const unit = platform === "provider" ? "供应商" : "账号";
   const canSave = !busy && Boolean(platform) && accounts !== null && (editing ? true : !slugError && Boolean(normalizeSlug(slug)));
@@ -243,7 +261,7 @@ export function ChannelEditor({
       subtitle={editing ? undefined : "选一个平台，再挑几个号放进来，它就是一条通道。"}
       footer={
         <>
-          {editing ? (
+          {editing && !isBuiltinCursor ? (
             <button type="button" className="ti-key is-quiet is-danger" disabled={busy} onClick={() => void remove()}>
               <Icon name="trash" size={13} />
               删除通道
@@ -266,71 +284,106 @@ export function ChannelEditor({
               <ChannelLogo id={editing.platform} size={14} />
             </span>
             <span className="chn-editor-platform-name">{platformLabel(editing.platform)}</span>
-            <span className="chn-field-hint">建好后不能换平台</span>
+          </div>
+        ) : platform && !pickingPlatform ? (
+          <div className="chn-editor-platform">
+            <span className="chn-logo is-xs" aria-hidden>
+              <ChannelLogo id={platform} size={14} />
+            </span>
+            <span className="chn-editor-platform-name">{platformLabel(platform)}</span>
+            <button type="button" className="ti-key is-sm is-quiet" onClick={() => setPickingPlatform(true)}>
+              更换平台
+            </button>
           </div>
         ) : (
-          // 一组单选：← / → 在平台之间走（全局方向键认 role=radiogroup），Tab 只停在选中的那一格。
-          <div className="chn-platforms" role="radiogroup" aria-label="平台">
-            {CHANNEL_PLATFORMS.map((p, i) => {
-              const n = userChannels.filter((c) => c.platform === p.id).length;
-              const on = p.id === platform;
-              const first = !platform && i === 0;
-              return (
-                <button
-                  key={p.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={on}
-                  tabIndex={on || first ? 0 : -1}
-                  data-autofocus={first ? "" : undefined}
-                  className={`chn-platform${on ? " is-on" : ""}`}
-                  onClick={() => choose(p.id)}
-                >
-                  <span className="chn-logo is-xs" aria-hidden>
-                    <ChannelLogo id={p.id} size={14} />
-                  </span>
-                  <span className="chn-names">
-                    <span className="chn-platform-name truncate">{p.label}</span>
-                    <span className="chn-platform-meta truncate">{n > 0 ? `已有 ${n} 条` : "还没有通道"}</span>
-                  </span>
+          <div className="chn-platform-picker">
+            <label className="ti-search chn-platform-search">
+              <Icon name="search" size={13} />
+              <input
+                autoFocus
+                value={platformFilter}
+                placeholder="搜索平台…"
+                spellCheck={false}
+                onChange={(e) => setPlatformFilter(e.target.value)}
+              />
+              {platformFilter ? (
+                <button type="button" className="ti-search-x" onClick={() => setPlatformFilter("")} aria-label="清空">
+                  <Icon name="close" size={10} />
                 </button>
-              );
-            })}
+              ) : null}
+            </label>
+            <div className="chn-platforms" role="radiogroup" aria-label="平台">
+              {CHANNEL_PLATFORMS.filter((p) => {
+                const kw = platformFilter.trim().toLowerCase();
+                if (!kw) return true;
+                return (
+                  p.label.toLowerCase().includes(kw) ||
+                  (p.shortLabel?.toLowerCase().includes(kw) ?? false) ||
+                  p.id.toLowerCase().includes(kw)
+                );
+              }).map((p, i) => {
+                const n = userChannels.filter((c) => c.platform === p.id).length;
+                const on = p.id === platform;
+                const first = !platform && i === 0;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={on}
+                    tabIndex={on || first ? 0 : -1}
+                    title={p.label}
+                    className={`chn-platform${on ? " is-on" : ""}`}
+                    onClick={() => choose(p.id)}
+                  >
+                    <span className="chn-logo is-xs" aria-hidden>
+                      <ChannelLogo id={p.id} size={14} />
+                    </span>
+                    <span className="chn-platform-name truncate">{p.shortLabel ?? p.label}</span>
+                    {n > 0 ? <span className="chn-platform-count">{n}</span> : null}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         )}
 
-        {platform ? (
+        {platform && !pickingPlatform ? (
           <div className={`chn-unfold${unfold ? " is-unfolding" : ""}`}>
             <div className="chn-unfold-in">
               <div className="chn-editor-form">
-                <label className="chn-field">
-                  <span className="chn-field-head">
-                    <span className="chn-field-k">名称</span>
-                    <span className="chn-field-hint">只给自己看，随时能改</span>
-                  </span>
-                  <input
-                    className="chn-input"
-                    value={label}
-                    maxLength={40}
-                    placeholder={platformLabel(platform)}
-                    onChange={(e) => {
-                      setLabel(e.target.value);
-                      setLabelEdited(true);
-                    }}
-                  />
-                </label>
+                {!isBuiltinCursor ? (
+                  <label className="chn-field">
+                    <span className="chn-field-head">
+                      <span className="chn-field-k">名称</span>
+                    </span>
+                    <input
+                      className="chn-input"
+                      value={label}
+                      maxLength={40}
+                      placeholder={platformLabel(platform)}
+                      onChange={(e) => {
+                        setLabel(e.target.value);
+                        setLabelEdited(true);
+                      }}
+                    />
+                  </label>
+                ) : null}
 
                 {editing ? (
                   <div className="chn-field">
                     <span className="chn-field-head">
                       <span className="chn-field-k">前缀</span>
-                      <span className="chn-field-hint">建好之后不能改：客户端配置里写的就是它</span>
                     </span>
                     <span className="chn-slug-fixed mono selectable">
                       {editing.id}
                       <span className="chn-slug-tail">/模型名</span>
                     </span>
-                    <PrefixNote slug={editing.id} extra={extraPrefixes} />
+                    {isBuiltinCursor ? (
+                      <span className="chn-field-note">内置原生直通与出图通道，前缀不可更改，也不可删除。</span>
+                    ) : (
+                      <PrefixNote slug={editing.id} extra={extraPrefixes} />
+                    )}
                   </div>
                 ) : (
                   <label className="chn-field">
@@ -405,9 +458,25 @@ export function ChannelEditor({
                       </button>
                     </div>
                   ) : null}
+                  {list.length > 8 ? (
+                    <label className="ti-search chn-platform-search">
+                      <Icon name="search" size={13} />
+                      <input
+                        value={accountFilter}
+                        placeholder={`搜索${unit}…`}
+                        spellCheck={false}
+                        onChange={(e) => setAccountFilter(e.target.value)}
+                      />
+                      {accountFilter ? (
+                        <button type="button" className="ti-search-x" onClick={() => setAccountFilter("")} aria-label="清空">
+                          <Icon name="close" size={10} />
+                        </button>
+                      ) : null}
+                    </label>
+                  ) : null}
                   {list.length + orphans.length > 0 ? (
                     <ul className="chn-picks" aria-label="挑进这条通道的号">
-                      {list.map((a) => {
+                      {filteredList.map((a) => {
                         const st = accountState(a);
                         const elsewhere = channelNames(
                           a.channels.filter((c) => c !== editing?.id),
@@ -451,9 +520,8 @@ export function ChannelEditor({
                   ) : null}
                   {list.length > 0 ? (
                     <span className="chn-field-note">
-                      暂停的号留着但不接请求，到账号页打开就回来；新加的号不会自动进通道。
                       <button type="button" className="linkish" onClick={accountsPage}>
-                        管理 {platformLabel(platform)} {unit}
+                        管理 {platformLabel(platform)} {unit} →
                       </button>
                     </span>
                   ) : null}
@@ -463,48 +531,50 @@ export function ChannelEditor({
                 </div>
 
                 {/* 低频计费配置默认收起：本机自用零打扰，跑付分发按需展开；改过倍率时自动露面。 */}
-                <div className="chn-adv">
-                  <button
-                    type="button"
-                    className="chn-adv-toggle"
-                    aria-expanded={advOpen}
-                    onClick={() => setAdvOpen((v) => !v)}
-                  >
-                    <Icon name="chevron" size={11} className={`chn-adv-chev${advOpen ? " is-open" : ""}`} />
-                    <span>高级选项</span>
-                    <span className="chn-adv-meta">
-                      {Math.abs(multiplier - 1) > 0.001 ? (
-                        <>
-                          计费倍率 <span className="mono">{multiplier.toFixed(2)}×</span>
-                        </>
-                      ) : (
-                        "子密钥跑付倍率"
-                      )}
-                    </span>
-                  </button>
-                  <div className={`fold${advOpen ? " is-open" : ""}`}>
-                    <div className="fold-in">
-                      <label className="chn-field chn-adv-body">
-                        <span className="chn-field-head">
-                          <span className="chn-field-k">通道计费倍率</span>
-                          <span className="chn-field-hint">仅对分发子密钥跑付对账生效，本机自用不计费</span>
-                        </span>
-                        <div className="chn-mult-row">
-                          <input
-                            type="number"
-                            step="0.05"
-                            min="0.1"
-                            max="100"
-                            className="chn-input chn-mult-input mono"
-                            value={multiplier}
-                            onChange={(e) => setMultiplier(parseFloat(e.target.value) || 1.0)}
-                          />
-                          <span className="chn-mult-unit">×</span>
-                        </div>
-                      </label>
+                {!isBuiltinCursor ? (
+                  <div className="chn-adv">
+                    <button
+                      type="button"
+                      className="chn-adv-toggle"
+                      aria-expanded={advOpen}
+                      onClick={() => setAdvOpen((v) => !v)}
+                    >
+                      <Icon name="chevron" size={11} className={`chn-adv-chev${advOpen ? " is-open" : ""}`} />
+                      <span>高级选项</span>
+                      <span className="chn-adv-meta">
+                        {Math.abs(multiplier - 1) > 0.001 ? (
+                          <>
+                            计费倍率 <span className="mono">{multiplier.toFixed(2)}×</span>
+                          </>
+                        ) : (
+                          "子密钥跑付倍率"
+                        )}
+                      </span>
+                    </button>
+                    <div className={`fold${advOpen ? " is-open" : ""}`}>
+                      <div className="fold-in">
+                        <label className="chn-field chn-adv-body">
+                          <span className="chn-field-head">
+                            <span className="chn-field-k">通道计费倍率</span>
+                            <span className="chn-field-hint">仅对分发子密钥跑付对账生效，本机自用不计费</span>
+                          </span>
+                          <div className="chn-mult-row">
+                            <input
+                              type="number"
+                              step="0.05"
+                              min="0.1"
+                              max="100"
+                              className="chn-input chn-mult-input mono"
+                              value={multiplier}
+                              onChange={(e) => setMultiplier(parseFloat(e.target.value) || 1.0)}
+                            />
+                            <span className="chn-mult-unit">×</span>
+                          </div>
+                        </label>
+                      </div>
                     </div>
                   </div>
-                </div>
+                ) : null}
 
                 {error ? <p className="chn-dialog-err">{error}</p> : null}
               </div>

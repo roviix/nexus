@@ -27,6 +27,7 @@ import { Mark } from "../ui/Mark";
 import { IS_WEB_ADMIN, logoutWebAdmin } from "../ui/platform";
 import { Banner, Empty, ErrorNote, Health, Icon, Modal, Opt, Spinner, Switch } from "../ui/primitives";
 import { shownEmail, useEmailMask } from "../ui/privacy";
+import { readRemembered, writeRemembered } from "../ui/rememberTab";
 import { Segmented } from "../ui/Segmented";
 import { toast } from "../ui/toast";
 import { Appearance } from "./settings/Appearance";
@@ -48,11 +49,22 @@ export function setCachedAppStatus(next: AppStatus | null): void {
   if (next) cachedAppStatus = next;
 }
 
+const SETTINGS_TAB_KEY = "settings.tab";
+const VALID_SETTINGS_TABS = new Set<string>(SETTINGS_TABS.map((t) => t.id));
+
+function isSettingsTab(v: string): v is SettingsTab {
+  return VALID_SETTINGS_TABS.has(v);
+}
+
 export function SettingsPage({ route, onGo }: { route: Route; onGo: (r: Route) => void }) {
-  const tab: SettingsTab = route.tab ?? "general";
+  const tab: SettingsTab = route.tab ?? readRemembered(SETTINGS_TAB_KEY, isSettingsTab) ?? "general";
   const [status, setStatus] = useState<AppStatus | null>(() => cachedAppStatus);
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (route.tab) writeRemembered(SETTINGS_TAB_KEY, route.tab);
+  }, [route.tab]);
   // 权限提在页面这一层：页签上的角标和页签里的清单是同一份数据。
   const perms = usePermissions();
   const pending = pendingItems(perms.report);
@@ -88,7 +100,10 @@ export function SettingsPage({ route, onGo }: { route: Route; onGo: (r: Route) =
     }
   };
 
-  const goTab = (t: SettingsTab) => onGo(go("settings", { tab: t }));
+  const goTab = (t: SettingsTab) => {
+    writeRemembered(SETTINGS_TAB_KEY, t);
+    onGo(go("settings", { tab: t }));
+  };
 
   if (!status) {
     return (

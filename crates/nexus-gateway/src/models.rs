@@ -244,7 +244,7 @@ fn vendor_of(id: &str) -> (&'static str, &'static str) {
     } else if id.starts_with("grok-") {
         ("xai", "xAI")
     } else {
-        ("cursor", "Cursor")
+        ("cursor", "Grok Build")
     }
 }
 

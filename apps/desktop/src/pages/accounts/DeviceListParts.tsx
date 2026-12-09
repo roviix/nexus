@@ -474,17 +474,18 @@ export function useDevicePage(opts: DevicePageOptions) {
     }
   }
 
-  /** 卡片末行左边：它在哪几条通道里；一条都没进、又能出流量时是「+ 放进通道」。 */
-  const chips = (a: DeviceAccount) => (
-    <ChannelChips
-      status={status}
-      platform={platform}
-      platformLabel={title}
-      accountId={a.id}
-      addable={a.enabled && deviceUsable(a)}
-      onChanged={reloadStatus}
-    />
-  );
+  /** 卡片末行左边：只在已加入通道时展示通道小标；未入通道不留空行，放入通道统一在抽屉操作。 */
+  const chips = (a: DeviceAccount) =>
+    channelsOfAccount(status, platform, a.id).length > 0 ? (
+      <ChannelChips
+        status={status}
+        platform={platform}
+        platformLabel={title}
+        accountId={a.id}
+        addable={a.enabled && deviceUsable(a)}
+        onChanged={reloadStatus}
+      />
+    ) : undefined;
 
   return {
     platform,

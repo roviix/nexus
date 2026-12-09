@@ -60,6 +60,20 @@ const PATHS: Record<string, string> = {
   // 美团妙手猫爪标
   meituan:
     "M7.5 5.5a2 2 0 1 1 0 4 2 2 0 0 1 0-4zm9 0a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM4.5 10a1.8 1.8 0 1 1 0 3.6 1.8 1.8 0 0 1 0-3.6zm15 0a1.8 1.8 0 1 1 0 3.6 1.8 1.8 0 0 1 0-3.6zM12 11c2.8 0 5 2.2 5 4.8 0 1.8-1.3 3.2-3 3.2-.8 0-1.4-.3-2-.3s-1.2.3-2 .3c-1.7 0-3-1.4-3-3.2 0-2.6 2.2-4.8 5-4.8z",
+  // 通义千问 / Qwen Code 六角星芒标
+  alibaba:
+    "M12 2.4 15.1 7.8l6.1.9-4.4 4.3 1 6.1L12 16.2 6.2 19.1l1-6.1-4.4-4.3 6.1-.9L12 2.4zm0 5.4a4.2 4.2 0 1 0 0 8.4 4.2 4.2 0 0 0 0-8.4z",
+  qwen:
+    "M12 2.4 15.1 7.8l6.1.9-4.4 4.3 1 6.1L12 16.2 6.2 19.1l1-6.1-4.4-4.3 6.1-.9L12 2.4zm0 5.4a4.2 4.2 0 1 0 0 8.4 4.2 4.2 0 0 0 0-8.4z",
+  // Zed 几何双框 Z 标
+  zed:
+    "M4 4h16v3.2L10.1 16.8H20V20H4v-3.2L13.9 7.2H4V4zm3.2 4.6h3.6l-3.6 3.6V8.6zm9.6 6.8h-3.6l3.6-3.6v3.6z",
+  // OpenCode 终端方框提示符标
+  opencode:
+    "M4.5 4.5h15a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2v-11a2 2 0 0 1 2-2zm2.7 4.1L11 12l-3.8 3.4 1.5 1.6L14.2 12 8.7 7l-1.5 1.6zm5.8 6.4h4.5v2H13v-2z",
+  // Pi Coding Agent 几何 π 标
+  pi:
+    "M4 5.5h16v2.8h-2.8v7.1c0 .9.4 1.4 1.2 1.4.4 0 .8-.1 1.2-.3l.5 2.4c-.7.3-1.5.5-2.4.5-2.2 0-3.5-1.2-3.5-3.6V8.3H9.9v10.9H6.9V8.3H4V5.5z",
 };
 
 const MESH = new Set<string>(["mesh", "nexus-mesh"]);
@@ -80,8 +94,28 @@ const BRAND: Record<string, string> = {
   minimax: "#F43F5E",
   stepfun: "#2563EB",
   meituan: "#F59E0B",
+  alibaba: "#615CED",
+  qwen: "#615CED",
+  zed: "#3B82F6",
+  opencode: "#14B8A6",
+  pi: "#EC4899",
   // 我们自己的：跟主题的品牌色走（亮色里薄荷在白底上看不见，得是翠绿）。
   cursor: "var(--accent)",
+};
+
+const CLIENT_VENDORS: Record<string, ModelVendor> = {
+  cursor: "cursor",
+  claude: "anthropic",
+  codex: "openai",
+  gemini: "google",
+  opencode: "opencode",
+  zed: "zed",
+  qwen: "qwen",
+  grok: "xai",
+  workbuddy: "tencent",
+  kimi: "moonshot",
+  pi: "pi",
+  dsh: "deepseek",
 };
 
 export function VendorLogo({ vendor, size = 14, mono, className }: { vendor: ModelVendor; size?: number; mono?: boolean; className?: string }) {
@@ -92,4 +126,12 @@ export function VendorLogo({ vendor, size = 14, mono, className }: { vendor: Mod
       <path d={PATHS[vendor] ?? NEUTRAL} />
     </svg>
   );
+}
+
+/** 客户端标识：接入页顶栏、面板与通道卡底栏共用。 */
+export function ClientLogo({ id, size = 14, mono, className }: { id: string; size?: number; mono?: boolean; className?: string }) {
+  if (id === "other") return <Icon name="code" size={size} className={className} style={{ flex: "none" }} />;
+  const vendor = CLIENT_VENDORS[id];
+  if (vendor) return <VendorLogo vendor={vendor} size={size} mono={mono} className={className} />;
+  return <Icon name="code" size={size} className={className} style={{ flex: "none" }} />;
 }

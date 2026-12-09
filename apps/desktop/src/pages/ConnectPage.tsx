@@ -16,8 +16,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { channelOfModel, defaultChannelId, isChannelId, localChannels, modelsOf, splitModelId, type LocalChannel, type LocalChannelId } from "../gateway/channels";
 import { connect as connectApi, errorText, gateway as gatewayApi, meshGetStatus, crsr as crsrApi, accounts as accountsApi, type ConnectTool } from "../ipc/api";
-import type { LocalModel, ModelVendor } from "../ipc/models";
+import type { LocalModel } from "../ipc/models";
 import type { Account, ClientRoute, ClientState, ConnectTest, CrsrStatus, DirectTakeoverStatus, GatewayStatus, MeshPeer, MeshStatus, WslDistroInfo } from "../ipc/types";
+import { Popover } from "./accounts/Popover";
 import { planLabel } from "../ui/usage";
 import { ChannelSelect, routeBlockReason } from "../relay/ChannelPicker";
 import { gatewayChanged, setGatewayRunning } from "../relay/gatewayBus";
@@ -54,7 +55,7 @@ import {
   type Protocol,
 } from "../relay/snippets";
 import { useRelay } from "../relay/useRelay";
-import { VendorLogo } from "../relay/VendorLogo";
+import { ClientLogo } from "../relay/VendorLogo";
 import { CLIENT_IDS, go, type ClientId, type Route } from "../shell/nav";
 import { ShellIcon } from "../shell/ShellIcon";
 import { confirm } from "../ui/confirm";
@@ -65,6 +66,7 @@ import { Segmented } from "../ui/Segmented";
 import { Select, type SelectOption } from "../ui/Select";
 import { T } from "../ui/terms";
 import { toast } from "../ui/toast";
+import { readRemembered, writeRemembered } from "../ui/rememberTab";
 import { fmtMs } from "../ui/traffic";
 import "./connect/connect.css";
 
@@ -73,27 +75,29 @@ type Pane = ClientId | "other";
 interface ClientMeta {
   id: ClientId;
   label: string;
+  shortLabel?: string;
   /** 它对网关讲哪种方言。 */
   dialect: string;
   file: string;
-  vendor?: ModelVendor;
-  glyph: string;
 }
 
 const CLIENTS: Record<ClientId, ClientMeta> = {
-  cursor: { id: "cursor", label: "Cursor IDE", dialect: "Connect-RPC", file: "cursor-agent-host/dist/main.js", vendor: "cursor", glyph: "⌘" },
-  claude: { id: "claude", label: "Claude Code", dialect: "Anthropic", file: ".claude/settings.json", vendor: "anthropic", glyph: "C" },
-  codex: { id: "codex", label: "Codex CLI", dialect: "Responses", file: ".codex/config.toml", vendor: "openai", glyph: "≥" },
-  gemini: { id: "gemini", label: "Gemini CLI", dialect: "Gemini", file: ".gemini/settings.json", vendor: "google", glyph: "✦" },
-  opencode: { id: "opencode", label: "OpenCode", dialect: "OpenAI", file: ".config/opencode/opencode.json", glyph: "○" },
-  zed: { id: "zed", label: "Zed", dialect: "Ollama", file: ".config/zed/settings.json", glyph: "Z" },
-  qwen: { id: "qwen", label: "Qwen Code", dialect: "OpenAI", file: ".qwen/settings.json", glyph: "Q" },
-  grok: { id: "grok", label: "Grok CLI", dialect: "Responses", file: ".grok/config.toml", vendor: "xai", glyph: "G" },
-  workbuddy: { id: "workbuddy", label: "WorkBuddy", dialect: "OpenAI", file: ".workbuddy/models.json", vendor: "tencent", glyph: "W" },
-  kimi: { id: "kimi", label: "Kimi CLI", dialect: "Anthropic", file: ".kimi/config.toml", vendor: "moonshot", glyph: "K" },
-  pi: { id: "pi", label: "Pi", dialect: "OpenAI", file: ".pi/agent/models.json", glyph: "π" },
-  dsh: { id: "dsh", label: "DeepSeek Harness", dialect: "OpenAI", file: ".dsh/profiles/web/cordis.patch.yml", glyph: "D" },
+  cursor: { id: "cursor", label: "Grok Build 桌面", shortLabel: "Grok Build", dialect: "Connect-RPC", file: "cursor-agent-host/dist/main.js" },
+  claude: { id: "claude", label: "Claude Code", dialect: "Anthropic", file: ".claude/settings.json" },
+  codex: { id: "codex", label: "Codex CLI", shortLabel: "Codex", dialect: "Responses", file: ".codex/config.toml" },
+  gemini: { id: "gemini", label: "Gemini CLI", shortLabel: "Gemini", dialect: "Gemini", file: ".gemini/settings.json" },
+  opencode: { id: "opencode", label: "OpenCode", dialect: "OpenAI", file: ".config/opencode/opencode.json" },
+  zed: { id: "zed", label: "Zed", dialect: "Ollama", file: ".config/zed/settings.json" },
+  qwen: { id: "qwen", label: "Qwen Code", shortLabel: "Qwen", dialect: "OpenAI", file: ".qwen/settings.json" },
+  grok: { id: "grok", label: "Grok Build CLI", shortLabel: "Grok CLI", dialect: "Responses", file: ".grok/config.toml" },
+  workbuddy: { id: "workbuddy", label: "WorkBuddy", dialect: "OpenAI", file: ".workbuddy/models.json" },
+  kimi: { id: "kimi", label: "Kimi CLI", shortLabel: "Kimi", dialect: "Anthropic", file: ".kimi/config.toml" },
+  pi: { id: "pi", label: "Pi", dialect: "OpenAI", file: ".pi/agent/models.json" },
+  dsh: { id: "dsh", label: "DeepSeek Harness", shortLabel: "DeepSeek", dialect: "OpenAI", file: ".dsh/profiles/web/cordis.patch.yml" },
 };
+
+const MAX_INLINE_CLIENTS = 5;
+const HOST_ENV = "__host__";
 
 /**
  * 每个客户端第一次配时的默认模型：Claude Code 优先 Claude 旗舰，Codex 系优先 GPT。
@@ -221,6 +225,13 @@ let cachedDirectStatus: DirectTakeoverStatus | null = null;
 let cachedConnectCursorAccounts: Account[] = [];
 let cachedConnectCustomModels: string[] = [];
 
+const CONNECT_PANE_KEY = "connect.pane";
+const VALID_CONNECT_PANES = new Set<string>([...CLIENT_IDS, "other"]);
+
+function isConnectPane(v: string): v is Pane {
+  return VALID_CONNECT_PANES.has(v);
+}
+
 export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) => void }) {
   const relay = useRelay({ catalogs: true });
   const [meshStatus, setMeshStatus] = useState<MeshStatus | null>(() => cachedConnectMesh);
@@ -229,9 +240,16 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
   const [wslName, setWslName] = useState<string | null>(null);
   const [states, setStates] = useState<ClientState[] | null>(() => cachedConnectStates);
   const [stateError, setStateError] = useState<string | null>(null);
-  const [pane, setPane] = useState<Pane>(route.client ?? "claude");
-  const [showUninstalled, setShowUninstalled] = useState(false);
+  const [pane, setPane] = useState<Pane>(() => {
+    if (route.client) return route.client;
+    const saved = readRemembered(CONNECT_PANE_KEY, isConnectPane);
+    if (saved) return IS_WEB_ADMIN && saved === "cursor" ? "claude" : saved;
+    return "claude";
+  });
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [clientQuery, setClientQuery] = useState("");
   const [starting, setStarting] = useState(false);
+  const moreBtn = useRef<HTMLButtonElement | null>(null);
 
   const activeWsl = useMemo(
     () => (wslName ? wslDistros.find((d) => d.name === wslName) ?? null : null),
@@ -239,7 +257,10 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
   );
 
   useEffect(() => {
-    if (route.client) setPane(route.client);
+    if (route.client) {
+      setPane(route.client);
+      writeRemembered(CONNECT_PANE_KEY, route.client);
+    }
   }, [route.client]);
 
   useEffect(() => {
@@ -270,14 +291,16 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
         targetDistro ? Promise.resolve(null) : crsrApi.directStatus().catch(() => null),
         IS_WEB_ADMIN ? Promise.resolve([] as WslDistroInfo[]) : connectApi.wslDistros().catch(() => [] as WslDistroInfo[]),
       ]);
+      const safeStates = Array.isArray(cStates) ? cStates : [];
+      const safeDistros = Array.isArray(distros) ? distros : [];
       if (!targetDistro) {
-        cachedConnectStates = cStates;
+        cachedConnectStates = safeStates;
         cachedCursorStatus = cStatus;
         cachedDirectStatus = dStatus;
       }
-      cachedWslDistros = distros;
-      setStates(cStates);
-      setWslDistros(distros);
+      cachedWslDistros = safeDistros;
+      setStates(safeStates);
+      setWslDistros(safeDistros);
       if (!targetDistro) {
         setCursorStatus(cStatus);
         setDirectStatus(dStatus);
@@ -335,24 +358,63 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
     [byTool, cursorStatus?.cursorVersion, cursorStatus?.installed, directStatus?.attachedToGateway, directStatus?.cursorRunning, relay.gateway?.routes],
   );
 
-  const { primaryClients, hiddenClients } = useMemo(() => {
-    if (states == null || IS_WEB_ADMIN) {
-      return { primaryClients: availableClients, hiddenClients: [] as ClientId[] };
-    }
-    const present = availableClients.filter((id) => isClientPresent(id));
-    if (present.length === 0 || present.length === availableClients.length) {
-      return { primaryClients: availableClients, hiddenClients: [] as ClientId[] };
-    }
-    const primary = showUninstalled
-      ? availableClients
-      : availableClients.filter((id) => isClientPresent(id) || id === pane);
-    const hidden = showUninstalled ? [] : availableClients.filter((id) => !primary.includes(id));
-    return { primaryClients: primary, hiddenClients: hidden };
-  }, [availableClients, isClientPresent, pane, showUninstalled, states]);
+  const lookOf = useCallback(
+    (id: ClientId): TabLook => {
+      const saved = relay.gateway?.routes?.[id] ?? null;
+      return id === "cursor" ? cursorLook(cursorStatus, directStatus, saved) : clientLook(byTool.get(id), saved);
+    },
+    [byTool, cursorStatus, directStatus, relay.gateway?.routes],
+  );
 
-  // 未显式指定客户端时，默认落在第一款本机已装的工具上。
+  const inlinePanes = useMemo<Pane[]>(() => {
+    const ordered: ClientId[] = [];
+    const push = (id: ClientId) => {
+      if (!ordered.includes(id)) ordered.push(id);
+    };
+    for (const id of availableClients) {
+      if (lookOf(id).tone !== "flat") push(id);
+    }
+    for (const id of availableClients) {
+      if (isClientPresent(id)) push(id);
+    }
+    for (const id of availableClients) {
+      push(id);
+    }
+    const base: Pane[] = ordered.slice(0, MAX_INLINE_CLIENTS);
+    if (base.includes(pane)) return base;
+    return [...base.slice(0, MAX_INLINE_CLIENTS - 1), pane];
+  }, [availableClients, isClientPresent, lookOf, pane]);
+
+  const inlineSet = useMemo(() => new Set<Pane>(inlinePanes), [inlinePanes]);
+  const extraConnectedCount = useMemo(
+    () => availableClients.filter((id) => !inlineSet.has(id) && lookOf(id).tone === "ok").length,
+    [availableClients, inlineSet, lookOf],
+  );
+
+  const popClients = useMemo(() => {
+    const kw = clientQuery.trim().toLowerCase();
+    const pool = kw ? availableClients : availableClients.filter((id) => !inlineSet.has(id));
+    if (!kw) return pool;
+    return pool.filter((id) => {
+      const m = CLIENTS[id];
+      return (
+        m.label.toLowerCase().includes(kw) ||
+        (m.shortLabel?.toLowerCase().includes(kw) ?? false) ||
+        id.toLowerCase().includes(kw)
+      );
+    });
+  }, [availableClients, clientQuery, inlineSet]);
+
+  const showOtherInPop = useMemo(() => {
+    const kw = clientQuery.trim().toLowerCase();
+    if (!kw) return !inlineSet.has("other");
+    return "其他客户端 / sdk cline curl openai anthropic".includes(kw);
+  }, [clientQuery, inlineSet]);
+
+  // 未显式指定客户端且没有记住上次选择时，默认落在第一款本机已装的工具上。
   useEffect(() => {
     if (route.client || states == null || IS_WEB_ADMIN) return;
+    if (readRemembered(CONNECT_PANE_KEY, isConnectPane)) return;
     if (pane !== "other" && !isClientPresent(pane)) {
       const firstInstalled = availableClients.find((id) => isClientPresent(id));
       if (firstInstalled) setPane(firstInstalled);
@@ -378,11 +440,65 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
   }
 
   const choose = (p: Pane) => {
+    writeRemembered(CONNECT_PANE_KEY, p);
     setPane(p);
     onGo(go("connect", p === "other" ? {} : { client: p }));
   };
 
   const loading = states == null;
+
+  const wslOptions = useMemo<SelectOption[]>(
+    () => [
+      { value: HOST_ENV, label: "本机 Windows" },
+      ...(wslDistros ?? []).map((d) => ({
+        value: d.name,
+        label: `WSL · ${d.name}`,
+        meta: d.installedCount > 0 ? d.installedCount : undefined,
+        hint: `WSL ${d.version} · ${d.homeLinux}`,
+      })),
+    ],
+    [wslDistros],
+  );
+
+  const popInstalled = popClients.filter((id) => isClientPresent(id));
+  const popUninstalled = popClients.filter((id) => !isClientPresent(id));
+  const isSearchingClient = clientQuery.trim().length > 0;
+
+  const renderPopClient = (id: ClientId) => {
+    const meta = CLIENTS[id];
+    const look = lookOf(id);
+    const present = isClientPresent(id);
+    const on = pane === id;
+    return (
+      <button
+        key={id}
+        type="button"
+        role="menuitem"
+        className={`rail-pop-opt${on ? " is-on" : ""}`}
+        onClick={() => {
+          setMoreOpen(false);
+          setClientQuery("");
+          choose(id);
+        }}
+      >
+        <span className="rail-pop-ico">
+          <ClientLogo id={id} size={15} />
+        </span>
+        <span className="rail-pop-name truncate">{meta.label}</span>
+        <span className="rail-pop-meta">
+          {look.tone !== "flat" ? (
+            <>
+              <span className={`cstrip-dot is-${look.tone}`} aria-hidden />
+              <span>{look.label}</span>
+            </>
+          ) : !present ? (
+            <span>未安装</span>
+          ) : null}
+        </span>
+        {on ? <Icon name="check" size={12} className="sel-check" /> : null}
+      </button>
+    );
+  };
 
   return (
     <div className="connect">
@@ -401,107 +517,204 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
       ) : null}
       {stateError ? <Banner tone="bad" title="读不出客户端配置" hint={stateError} /> : null}
 
-      {/* Windows WSL 自动发现切换条：仅在机器上探到 WSL 发行版时显示。 */}
-      {wslDistros.length > 0 ? (
-        <div className="cenv-bar" role="group" aria-label="运行环境">
-          <span className="cenv-bar-label">环境</span>
+      {/* 单栏顶栏：左侧常用 / 已接入客户端（带矢量图标与状态点）+ 更多工具浮层；右侧环境切换、扫码与刷新。 */}
+      <div className="top-rail cstrip-rail" data-tauri-drag-region>
+        <div className="top-rail-nav" role="tablist" aria-label="客户端">
+          {inlinePanes.map((item) => {
+            if (item === "other") {
+              return (
+                <ClientTab
+                  key="other"
+                  label="其他 / SDK"
+                  fullLabel="其他客户端 / SDK"
+                  logo={<ClientLogo id="other" size={14} />}
+                  hint="Cline、cURL、OpenAI / Anthropic SDK"
+                  active={pane === "other"}
+                  onPick={() => choose("other")}
+                />
+              );
+            }
+            const meta = CLIENTS[item];
+            return (
+              <ClientTab
+                key={item}
+                label={meta.shortLabel ?? meta.label}
+                fullLabel={meta.label}
+                logo={<ClientLogo id={item} size={14} />}
+                look={lookOf(item)}
+                loading={loading}
+                active={pane === item}
+                onPick={() => choose(item)}
+              />
+            );
+          })}
+
+          <button
+            ref={moreBtn}
+            type="button"
+            className={`ti-tab top-rail-more${moreOpen ? " is-open" : ""}`}
+            aria-haspopup="menu"
+            aria-expanded={moreOpen}
+            onClick={() => {
+              setMoreOpen((v) => !v);
+              if (moreOpen) setClientQuery("");
+            }}
+          >
+            <span>更多</span>
+            {extraConnectedCount > 0 ? <span className="ti-tab-n">+{extraConnectedCount}</span> : null}
+            <Icon name="chevron" size={11} className="top-rail-chev" />
+          </button>
+
+          <Popover
+            anchor={moreBtn}
+            open={moreOpen}
+            onClose={() => {
+              setMoreOpen(false);
+              setClientQuery("");
+            }}
+            align="start"
+            width={244}
+            label="更多客户端"
+          >
+            <div className="rail-pop">
+              <label className="ti-search rail-pop-search">
+                <Icon name="search" size={13} />
+                <input
+                  autoFocus
+                  value={clientQuery}
+                  placeholder="搜索客户端或 SDK…"
+                  spellCheck={false}
+                  onChange={(e) => setClientQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape" && clientQuery) {
+                      e.preventDefault();
+                      setClientQuery("");
+                    } else if (e.key === "Enter") {
+                      e.preventDefault();
+                      const first = popClients[0] ?? (showOtherInPop ? "other" : null);
+                      if (first) {
+                        setMoreOpen(false);
+                        setClientQuery("");
+                        choose(first);
+                      }
+                    }
+                  }}
+                />
+                {clientQuery ? (
+                  <button type="button" className="ti-search-x" onClick={() => setClientQuery("")} aria-label="清空">
+                    <Icon name="close" size={10} />
+                  </button>
+                ) : null}
+              </label>
+
+              <div className="rail-pop-list" role="menu">
+                {popClients.length === 0 && !showOtherInPop ? (
+                  <div className="rail-pop-empty">没有匹配的客户端</div>
+                ) : isSearchingClient ? (
+                  <>
+                    {popClients.map(renderPopClient)}
+                    {showOtherInPop ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className={`rail-pop-opt${pane === "other" ? " is-on" : ""}`}
+                        onClick={() => {
+                          setMoreOpen(false);
+                          setClientQuery("");
+                          choose("other");
+                        }}
+                      >
+                        <span className="rail-pop-ico">
+                          <ClientLogo id="other" size={15} />
+                        </span>
+                        <span className="rail-pop-name truncate">其他客户端 / SDK</span>
+                        <span className="rail-pop-meta">Cline / cURL</span>
+                      </button>
+                    ) : null}
+                  </>
+                ) : (
+                  <>
+                    {popInstalled.length > 0 ? (
+                      <>
+                        <div className="rail-pop-group">已检测到</div>
+                        {popInstalled.map(renderPopClient)}
+                      </>
+                    ) : null}
+                    {popUninstalled.length > 0 ? (
+                      <>
+                        {popInstalled.length > 0 ? <div className="rail-pop-sep" /> : null}
+                        <div className="rail-pop-group">未安装</div>
+                        {popUninstalled.map(renderPopClient)}
+                      </>
+                    ) : null}
+                    {showOtherInPop ? (
+                      <>
+                        {popClients.length > 0 ? <div className="rail-pop-sep" /> : null}
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className={`rail-pop-opt${pane === "other" ? " is-on" : ""}`}
+                          onClick={() => {
+                            setMoreOpen(false);
+                            setClientQuery("");
+                            choose("other");
+                          }}
+                        >
+                          <span className="rail-pop-ico">
+                            <ClientLogo id="other" size={15} />
+                          </span>
+                          <span className="rail-pop-name truncate">其他客户端 / SDK</span>
+                          <span className="rail-pop-meta">Cline / cURL</span>
+                        </button>
+                      </>
+                    ) : null}
+                  </>
+                )}
+              </div>
+            </div>
+          </Popover>
+        </div>
+
+        <div className="top-rail-tools">
+          {(wslDistros?.length ?? 0) > 0 ? (
+            <Select
+              value={activeWsl?.name ?? HOST_ENV}
+              options={wslOptions}
+              onChange={(v) => pickWsl(v === HOST_ENV ? null : v)}
+              label="运行环境"
+              align="end"
+              popWidth={184}
+            />
+          ) : null}
           <button
             type="button"
-            className={`cenv-pill${activeWsl === null ? " is-active" : ""}`}
-            onClick={() => pickWsl(null)}
+            className="ti-key"
+            onClick={() => setQrOpen(true)}
+            title="手机或平板扫码接入"
           >
-            本机 Windows
+            <Icon name="device" size={13} />
+            <span>扫码接入</span>
           </button>
-          {wslDistros.map((d) => (
-            <button
-              key={d.name}
-              type="button"
-              className={`cenv-pill${activeWsl?.name === d.name ? " is-active" : ""}`}
-              onClick={() => pickWsl(d.name)}
-              title={`WSL ${d.version} · ${d.homeLinux} · 网关地址 ${d.gatewayUrl}`}
-            >
-              <span>WSL · {d.name}</span>
-              {d.installedCount > 0 ? (
-                <span className="cenv-pill-count">{d.installedCount}</span>
-              ) : null}
-            </button>
-          ))}
+          <button
+            type="button"
+            className="ti-key is-icon tip-end"
+            onClick={() => void reloadAll()}
+            disabled={relay.loading}
+            aria-label="刷新"
+            data-tip="刷新"
+          >
+            <Icon name="refresh" size={14} className={relay.loading ? "is-spinning" : undefined} />
+          </button>
         </div>
-      ) : null}
+      </div>
 
       {activeWsl && activeWsl.needsLanBind && !activeWsl.lanBindReady ? (
         <Banner
           tone="warn"
           title={`WSL · ${activeWsl.name} 使用默认 NAT 网络`}
-          hint={`WSL 里的工具将通过 ${activeWsl.gatewayUrl} 访问本机网关；点「一键接入」时会自动开启 0.0.0.0 监听，无需手动改网络。`}
+          hint={`点「一键接入」时会自动开启局域网监听供 WSL（${activeWsl.gatewayUrl}）访问。`}
         />
       ) : null}
-
-      {/* 客户端选择条：优先摆本机已装的工具，未装的收拢可展开；右侧带刷新按钮。 */}
-      <div className="cstrip" role="tablist" aria-label="客户端">
-        {primaryClients.map((id) => {
-          const meta = CLIENTS[id];
-          const saved = relay.gateway?.routes?.[id] ?? null;
-          const look = id === "cursor" ? cursorLook(cursorStatus, directStatus, saved) : clientLook(byTool.get(id), saved);
-          return (
-            <ClientTab
-              key={id}
-              label={meta.label}
-              glyph={meta.vendor ? <VendorLogo vendor={meta.vendor} size={14} mono={pane !== id} /> : <span className="mono">{meta.glyph}</span>}
-              look={look}
-              loading={loading}
-              active={pane === id}
-              onPick={() => choose(id)}
-            />
-          );
-        })}
-        <ClientTab
-          label="其他客户端 / SDK"
-          glyph={<span className="mono">{"{}"}</span>}
-          hint="Cline、cURL、OpenAI / Anthropic SDK"
-          active={pane === "other"}
-          onPick={() => choose("other")}
-        />
-        {hiddenClients.length > 0 ? (
-          <button
-            type="button"
-            className="ti-key is-quiet"
-            onClick={() => setShowUninstalled(true)}
-            title={`展开未在本机检测到的 ${hiddenClients.length} 款工具`}
-          >
-            <span>未装工具 ({hiddenClients.length})</span>
-          </button>
-        ) : showUninstalled ? (
-          <button
-            type="button"
-            className="ti-key is-quiet"
-            onClick={() => setShowUninstalled(false)}
-            title="只保留本机已安装的工具"
-          >
-            <span>收起未装</span>
-          </button>
-        ) : null}
-        <span className="grow" />
-        <button
-          type="button"
-          className="ti-key is-quiet"
-          onClick={() => setQrOpen(true)}
-          title="手机或平板扫码接入"
-        >
-          <Icon name="device" size={13} />
-          <span>扫码接入</span>
-        </button>
-        <button
-          type="button"
-          className="ti-key is-icon tip-end"
-          onClick={() => void reloadAll()}
-          disabled={relay.loading}
-          aria-label="刷新"
-          data-tip="刷新"
-        >
-          <Icon name="refresh" size={14} className={relay.loading ? "is-spinning" : undefined} />
-        </button>
-      </div>
 
       {pane === "other" ? (
         <OtherClients gateway={relay.gateway} local={relay.local} channels={channels} peers={peers} onGo={onGo} />
@@ -594,7 +807,8 @@ function clientLook(state: ClientState | undefined, saved: ClientRoute | null): 
 
 function ClientTab({
   label,
-  glyph,
+  fullLabel,
+  logo,
   look,
   hint,
   loading,
@@ -602,7 +816,8 @@ function ClientTab({
   onPick,
 }: {
   label: string;
-  glyph: ReactNode;
+  fullLabel?: string;
+  logo: ReactNode;
   look?: TabLook;
   /** 没有状态的那一项（其他客户端）悬停时说什么。 */
   hint?: string;
@@ -610,7 +825,8 @@ function ClientTab({
   active: boolean;
   onPick: () => void;
 }) {
-  const title = loading ? `${label} · 读取中…` : [label, look?.label ?? hint, look?.detail].filter(Boolean).join(" · ");
+  const baseName = fullLabel ?? label;
+  const title = loading ? `${baseName} · 读取中…` : [baseName, look?.label ?? hint, look?.detail].filter(Boolean).join(" · ");
   return (
     <button
       type="button"
@@ -619,11 +835,11 @@ function ClientTab({
       aria-label={title}
       tabIndex={active ? 0 : -1}
       title={title}
-      className={`cstrip-tab${active ? " is-active" : ""}`}
+      className={`ti-tab cstrip-tab${active ? " is-active" : ""}`}
       onClick={onPick}
     >
       <span className="cstrip-glyph" aria-hidden>
-        {glyph}
+        {logo}
       </span>
       <span className="cstrip-name">{label}</span>
       {look?.env && !loading ? <span className="cstrip-env" title="有环境变量会架空这份配置" aria-hidden /> : null}
@@ -888,26 +1104,24 @@ function ClientPanel({
   }
 
   const gatewayPort = gateway.running ? Number(gateway.running.addr.split(":").pop()) : gateway.settings.port;
-  /** 头部那一句：此刻最该知道的一件事。操作的结果走 toast，不在这里留。 */
+  /** 仅在需要处理或未保存时出提示；常态已接入或默认待接入时保持安静，不重复状态标签与右侧文件路径。 */
   const hint: { text: string; bad?: boolean } | null = noChannels
-    ? { text: "先建一条能接对话的通道" }
+    ? { text: "先新建一条可用通道" }
     : routeBlocked
-      ? { text: "路由里有不可用的通道，改好才能保存", bad: true }
+      ? { text: "路由里有不可用的通道，切换后保存", bad: true }
       : health === "stale"
         ? state?.portOk === false
-          ? { text: `配置里的端口和网关的（${gatewayPort}）对不上，点「修复接入」重写`, bad: true }
+          ? { text: `配置端口与网关（${gatewayPort}）不一致，点「修复接入」更新`, bad: true }
           : state?.keyOk === false
-            ? { text: "配置里的口令和网关的不一致，请求会被拒，点「修复接入」重写", bad: true }
-            : { text: "配置已过时，点「修复接入」重新写一遍", bad: true }
+            ? { text: "配置口令与网关不一致，点「修复接入」更新", bad: true }
+            : { text: "配置已过期，点「修复接入」更新", bad: true }
         : health === "legacy"
-          ? { text: `旧版接入走全局默认通道（${channelLabel(defaultChannelId(gateway, channels))}），点「升级接入」改成按这里的路由走` }
+          ? { text: `旧版全局接入（${channelLabel(defaultChannelId(gateway, channels))}），点「升级接入」启用独立路由` }
           : health === "other"
-            ? { text: `现在指向 ${hostOf(state?.baseUrl)}；接入前会先备份原文件，断开接入时恢复` }
-            : health === "none"
-              ? { text: `一键接入会写入 ${wsl ? `${wsl.homeLinux}/${meta.file}` : homePath(meta.file)}` }
-              : dirty
-                ? { text: "有未保存的改动，保存后下一条请求就按新的走" }
-                : { text: "换通道、换模型即时生效，不用重启客户端" };
+            ? { text: `当前指向 ${hostOf(state?.baseUrl)}` }
+            : dirty
+              ? { text: "路由有未保存的改动" }
+              : null;
 
   /** 通道下面那一条：为什么不行、下一步按哪个。同一处最多一条。 */
   const routeNote = noChannels ? (
@@ -952,6 +1166,9 @@ function ClientPanel({
       <div className="cfg">
         <header className="cfg-head">
           <div className="cfg-identity">
+            <span className="cfg-logo" aria-hidden>
+              <ClientLogo id={client} size={17} />
+            </span>
             <strong className="cfg-client">{meta.label}</strong>
             <span className="cfg-state">
               <span className={`ctile-dot is-${HEALTH_TEXT[health].tone}`} aria-hidden />
@@ -965,7 +1182,7 @@ function ClientPanel({
           </div>
           <div className="cfg-acts">
             {state?.revertible || live ? (
-              <button type="button" className="ti-key is-sm is-quiet is-danger" disabled={busy} onClick={() => void revert()} data-tip="按接入前的备份恢复；Nexus 建的文件会删掉">
+              <button type="button" className="ti-key is-sm is-quiet is-danger" disabled={busy} onClick={() => void revert()} data-tip="恢复接入前的原配置">
                 {T.disconnect}
               </button>
             ) : null}
@@ -985,22 +1202,13 @@ function ClientPanel({
                 {busy ? <Spinner /> : null}
                 {primary}
               </button>
-            ) : (
-              <span className="cfg-synced-pill">
-                <Icon name="check" size={12} />
-                已同步
-              </span>
-            )}
+            ) : null}
           </div>
         </header>
 
         <div className="cpanel-workbench">
-          {/* 左栏：路由 */}
+          {/* 左栏：通道与模型路由 */}
           <div className="cpanel-editor">
-            <div className="cpanel-section-title">
-              <span>路由</span>
-            </div>
-
             <div className="croute-v-flow">
               <div className="croute-v-item">
                 <div className="croute-v-head">
@@ -1027,7 +1235,7 @@ function ClientPanel({
                   <ModelPicker
                     value={draft.model}
                     options={options}
-                    placeholder={inChannel.length ? "选一个模型，或直接输入 id" : "这条通道还没有可用的模型，先去添加号"}
+                    placeholder={inChannel.length ? "选一个模型，或直接输入 id" : "该通道暂无可用模型"}
                     onChange={(v) => setDraft((d) => ({ ...d, model: v }))}
                   />
                 </div>
@@ -1046,12 +1254,8 @@ function ClientPanel({
             </div>
           </div>
 
-          {/* 右栏：写进去的配置，测一下的结果也落在这里（只此一处）。 */}
+          {/* 右栏：配置文件预览与连通测试结果 */}
           <div className="cpanel-inspector">
-            <div className="cpanel-section-title">
-              <span>配置</span>
-            </div>
-
             {test ? <TestResult test={test} channelLabel={channelLabel} /> : null}
 
             {state?.env.length ? <EnvWarnings env={state.env} /> : null}
@@ -1464,7 +1668,7 @@ function BaseAccountPicker({
   if (!active.length) {
     return (
       <p className="cfg-empty-line">
-        号池里还没有可用的 Cursor 账号。
+        号池里还没有可用的 Grok Build 桌面账号。
         <button type="button" className="linkish" onClick={onGoAccounts}>
           去添加
         </button>
@@ -1607,9 +1811,9 @@ function CursorClientPanel({
    * Mesh 节点的模型只从 Mesh 那一组出：节点本身也是一条通道，按通道再列一遍就成了两份。
    */
   const sourceOptions: SelectOption[] = useMemo(() => {
-    const native = "Cursor 原生直通";
+    const native = "Grok Build 原生直通";
     const opts: SelectOption[] = [
-      { value: "cursor:local", label: "本机 Cursor 号池", group: native },
+      { value: "cursor:local", label: "本机 Grok Build 桌面号池", group: native },
       ...meshCursorPeers.map((p) => ({
         value: `cursor:mesh:${p.node_id}`,
         label: `Mesh · ${p.device_name}`,
@@ -1655,16 +1859,16 @@ function CursorClientPanel({
         } catch {}
       }
       await refreshCustomModels();
-      toast.ok(`已把「${cursorDisplayName}」加入 Cursor`, { detail: "在 Cursor 里 Reload Window 后就能在模型列表里选。" });
+      toast.ok(`已把「${cursorDisplayName}」加入 Grok Build`, { detail: "在 Grok Build 桌面端 Reload Window 后就能在模型列表里选。" });
     } catch (e) {
-      toast.error("加入 Cursor 失败", { detail: e });
+      toast.error("加入 Grok Build 失败", { detail: e });
     } finally {
       setSyncingModel(false);
     }
   }
 
   async function handleApply() {
-    const verb = isLive ? "保存" : "接管并启动 Cursor";
+    const verb = isLive ? "保存" : "接管并启动 Grok Build";
     setBusy(true);
     setTestResult(null);
     try {
@@ -1696,9 +1900,9 @@ function CursorClientPanel({
         await crsrApi.directLaunch();
       }
       gatewayChanged();
-      toast.ok(isLive ? "路由已更新，下一轮对话立即生效" : "已以零补丁模式接管 Cursor");
+      toast.ok(isLive ? "路由已更新，下一轮对话立即生效" : "已以零补丁模式接管 Grok Build");
       if (syncError) {
-        toast.error(`「${cursorDisplayName}」没能加入 Cursor 的模型列表`, {
+        toast.error(`「${cursorDisplayName}」没能加入 Grok Build 的模型列表`, {
           detail: syncError,
           action: { label: "重试", onClick: () => void handleSyncCustomModel() },
         });
@@ -1712,8 +1916,8 @@ function CursorClientPanel({
   }
 
   async function handleRevert() {
-    const ok = await confirm("Cursor 将恢复官方直连，请求不再经过本地网关。", {
-      title: "断开 Cursor IDE 的接入？",
+    const ok = await confirm("Grok Build 桌面端将恢复官方直连，请求不再经过本地网关。", {
+      title: "断开 Grok Build 桌面的接入？",
       okLabel: T.disconnect,
       danger: true,
     });
@@ -1730,7 +1934,7 @@ function CursorClientPanel({
       }
       await gatewayApi.setRoute("cursor", null);
       gatewayChanged();
-      toast.ok("已断开 Cursor IDE 的接入", { detail: "Cursor 已恢复官方直连。" });
+      toast.ok("已断开 Grok Build 桌面的接入", { detail: "已恢复官方直连。" });
       await onChanged();
     } catch (e) {
       toast.error("断开接入失败", { detail: e });
@@ -1770,7 +1974,7 @@ function CursorClientPanel({
     setTesting(true);
     setTestResult(null);
     const start = performance.now();
-    const target = isSelectedMock ? `扩展模型 ${bareModel} · 官方模型直通` : "Cursor 原生号池";
+    const target = isSelectedMock ? `扩展模型 ${bareModel} · 官方模型直通` : "Grok Build 桌面号池";
     try {
       const probeEndpoint = `http://127.0.0.1:${gatewayPort}/cursor/route/aiserver.v1.InferenceService/Stream`;
       const res = await fetch(probeEndpoint, {
@@ -1789,33 +1993,35 @@ function CursorClientPanel({
     }
   }
 
-  const primaryBtn = !isLive ? "接管并启动 Cursor" : dirty ? "保存路由" : null;
+  const primaryBtn = !isLive ? "接管并启动 Grok Build" : dirty ? "保存路由" : null;
 
   const stateLook = cursorLook(status, direct, savedRoute);
-  const hint = !isLive
-    ? "免修改安装包，升级 Cursor 不失效；点击右侧即可拉起并接管"
-    : dirty
-      ? "有未保存的路由改动，保存后下一轮对话立即生效"
-      : isSelectedMock
-        ? `官方模型照常直通；选「${cursorDisplayName}」时由 Nexus 转给${targetChannelLabel ? ` ${targetChannelLabel}` : "对应通道"}`
-        : isSelectedMeshCursor
-          ? "算力来自远端共享设备的 Cursor 号池（端到端加密）"
-          : "请求经本机 Cursor 号池自动调度与接力";
+  const hint = dirty
+    ? "路由有未保存的改动"
+    : isLive && isSelectedMock
+      ? `选中「${cursorDisplayName}」时转交${targetChannelLabel ? ` ${targetChannelLabel}` : "对应通道"}`
+      : isLive && isSelectedMeshCursor
+        ? "当前连接远端共享号池"
+        : null;
 
   return (
     <section className="connect-section">
       <div className="cfg">
-        {/* 与其他客户端同一副头部 */}
         <header className="cfg-head">
           <div className="cfg-identity">
-            <strong className="cfg-client">Cursor IDE</strong>
+            <span className="cfg-logo" aria-hidden>
+              <ClientLogo id="cursor" size={17} />
+            </span>
+            <strong className="cfg-client">Grok Build 桌面</strong>
             <span className="cfg-state">
               <span className={`ctile-dot is-${stateLook.tone}`} aria-hidden />
               {stateLook.label}
             </span>
-            <span className="cfg-hint truncate" title={hint}>
-              {hint}
-            </span>
+            {hint ? (
+              <span className="cfg-hint truncate" title={hint}>
+                {hint}
+              </span>
+            ) : null}
           </div>
 
           <div className="cfg-acts">
@@ -1835,12 +2041,7 @@ function CursorClientPanel({
                 {busy ? <Spinner /> : null}
                 {primaryBtn}
               </button>
-            ) : (
-              <span className="cfg-synced-pill">
-                <Icon name="check" size={12} />
-                已同步
-              </span>
-            )}
+            ) : null}
           </div>
         </header>
 
@@ -1848,8 +2049,8 @@ function CursorClientPanel({
           {direct?.http2DisabledInSettings ? (
             <Banner
               tone="warn"
-              title="检测到 Cursor 设置里关闭了 HTTP/2"
-              hint="点「零补丁接管 Cursor」时会自动把 cursor.general.disableHttp2 恢复为 false，确保原生双向流正常。"
+              title="检测到 Grok Build 桌面设置里关闭了 HTTP/2"
+              hint="点「接管并启动 Grok Build」时会自动把 cursor.general.disableHttp2 恢复为 false，确保原生双向流正常。"
             />
           ) : null}
 
@@ -1862,7 +2063,7 @@ function CursorClientPanel({
                 value={selectedSource}
                 options={sourceOptions}
                 onChange={setSelectedSource}
-                label="Cursor 模型"
+                label="Grok Build 桌面模型"
                 searchable
                 searchPlaceholder="搜索模型或通道"
                 className="is-block"
@@ -1870,7 +2071,7 @@ function CursorClientPanel({
               {isSelectedMock && cursorDisplayName ? (
                 <div className="ccur-pickline">
                   <span>
-                    在 Cursor 里选 <code className="mono">{cursorDisplayName}</code>
+                    在 Grok Build 桌面里选 <code className="mono">{cursorDisplayName}</code>
                   </span>
                   <button type="button" className="btn btn-xs btn-quiet" onClick={() => void copyModelName()}>
                     {copiedModel ? <Icon name="check" size={12} /> : <Icon name="copy" size={12} />}
@@ -1879,12 +2080,12 @@ function CursorClientPanel({
                   {isModelSynced ? (
                     <span className="ccur-synced">
                       <span className="ctile-dot is-ok" aria-hidden />
-                      已在 Cursor 模型列表
+                      已在模型列表
                     </span>
                   ) : (
                     <button type="button" className="btn btn-xs" disabled={syncingModel || busy} onClick={() => void handleSyncCustomModel()}>
                       {syncingModel ? <Spinner /> : null}
-                      加入 Cursor
+                      加入模型列表
                     </button>
                   )}
                 </div>
@@ -1949,23 +2150,26 @@ function OtherClients({ gateway, local, channels, peers, onGo }: { gateway: Gate
       <div className="cfg">
         <header className="cfg-head">
           <div className="cfg-identity">
-            <strong className="cfg-client">其他客户端 / SDK</strong>
-            <span className="cfg-proto">OpenAI / Anthropic 兼容</span>
-            <span className="cfg-hint truncate">
-              不带通道前缀的模型名走默认通道
-              <button type="button" className="linkish" onClick={() => onGo(go("channels"))}>
-                {defaultLocal?.label ?? "未设置"}
-              </button>
-              {defaultLocal?.unavailableReason ? "，它现在不可用" : ""}
+            <span className="cfg-logo" aria-hidden>
+              <ClientLogo id="other" size={17} />
             </span>
+            <strong className="cfg-client">其他客户端 / SDK</strong>
+            {defaultLocal?.unavailableReason ? (
+              <span className="cfg-hint is-bad truncate">
+                默认通道「{defaultLocal.label}」当前不可用，
+                <button type="button" className="linkish" onClick={() => onGo(go("channels"))}>
+                  去更换
+                </button>
+              </span>
+            ) : null}
+          </div>
+          <div className="cfg-acts">
+            <KeyToggle visible={k.visible} onToggle={k.toggle} />
           </div>
         </header>
         <div className="cpanel-workbench">
-          {/* 左栏：通道、模型与协议选择 */}
+          {/* 左栏：通道、模型与接入方式 */}
           <div className="cpanel-editor">
-            <div className="cpanel-section-title">
-              <span>路由</span>
-            </div>
             <div className="croute-v-flow">
               <div className="croute-v-item">
                 <div className="croute-v-head">
@@ -1986,59 +2190,24 @@ function OtherClients({ gateway, local, channels, peers, onGo }: { gateway: Gate
 
               <div className="croute-v-item">
                 <div className="croute-v-head">
-                  <span className="croute-v-title">客户端</span>
+                  <span className="croute-v-title">接入方式</span>
                 </div>
                 <Segmented
                   size="sm"
-                  label="客户端"
+                  label="接入方式"
                   value={kind}
                   items={[
-                    { value: "cline", label: "Cline / 兼容客户端" },
+                    { value: "cline", label: "兼容客户端" },
                     { value: "sdk", label: "SDK / cURL" },
                   ]}
                   onChange={setKind}
                 />
               </div>
-
-              {kind === "sdk" ? (
-                <>
-                  <div className="croute-v-item">
-                    <div className="croute-v-head">
-                      <span className="croute-v-title">协议</span>
-                    </div>
-                    <Segmented
-                      size="sm"
-                      label="协议"
-                      value={protocol}
-                      items={(Object.keys(PROTOCOL_INFO) as Protocol[]).map((p) => ({ value: p, label: PROTOCOL_INFO[p].label }))}
-                      onChange={setProtocol}
-                    />
-                  </div>
-
-                  <div className="croute-v-item">
-                    <div className="croute-v-head">
-                      <span className="croute-v-title">语言 / 工具</span>
-                    </div>
-                    <Segmented
-                      size="sm"
-                      label="语言 / 工具"
-                      value={lang}
-                      items={(Object.keys(LANG_LABEL) as Lang[]).map((l) => ({ value: l, label: LANG_LABEL[l] }))}
-                      onChange={setLang}
-                    />
-                  </div>
-                </>
-              ) : null}
             </div>
           </div>
 
-          {/* 右栏：生成的配置与代码 */}
+          {/* 右栏：连接参数或代码块（协议与语言直接收进代码块头部） */}
           <div className="cpanel-inspector">
-            <div className="cpanel-section-title">
-              <span>配置</span>
-              <KeyToggle visible={k.visible} onToggle={k.toggle} />
-            </div>
-
             {kind === "cline" ? (
               <div className="stack-tight stack" style={{ gap: 10 }}>
                 {clineFields(ep, keyText, model).map((f, i) => (
@@ -2050,10 +2219,29 @@ function OtherClients({ gateway, local, channels, peers, onGo }: { gateway: Gate
                 <FieldRow label="Base URL" value={protocolBase(protocol, ep)} copied={copied === "sdk-base"} onCopy={() => copyWith("sdk-base", () => protocolBase(protocol, ep))} />
                 <ConfigBlock
                   title={lang === "curl" ? shellLabel() : lang === "python" ? "python" : "javascript"}
-                  format={LANG_LABEL[lang]}
+                  format=""
                   code={sdkSnippet(lang, protocol, ep, keyText, model)}
                   copied={copied === "sdk"}
                   onCopy={() => copyWith("sdk", (key) => sdkSnippet(lang, protocol, ep, key, model))}
+                  extraAction={
+                    <div className="csdk-head-controls">
+                      <Select<Protocol>
+                        size="sm"
+                        label="接口协议"
+                        value={protocol}
+                        options={(Object.keys(PROTOCOL_INFO) as Protocol[]).map((p) => ({ value: p, label: PROTOCOL_INFO[p].label }))}
+                        onChange={setProtocol}
+                        popWidth={136}
+                      />
+                      <Segmented<Lang>
+                        size="sm"
+                        label="语言"
+                        value={lang}
+                        items={(Object.keys(LANG_LABEL) as Lang[]).map((l) => ({ value: l, label: LANG_LABEL[l] }))}
+                        onChange={setLang}
+                      />
+                    </div>
+                  }
                 />
               </div>
             )}
@@ -2092,7 +2280,7 @@ function ConfigBlock({
           {directory ? <span className="codeblock-directory">{directory}</span> : null}
           <span className="codeblock-name">{name}</span>
         </span>
-        <span className="codeblock-format">{format}</span>
+        {format ? <span className="codeblock-format">{format}</span> : null}
         {extraAction}
         <button type="button" className={`btn btn-sm btn-quiet codeblock-copy${copied ? " is-done" : ""}`} onClick={onCopy} title="复制时带上真实的访问口令">
           <Icon name={copied ? "check" : "copy"} size={13} />

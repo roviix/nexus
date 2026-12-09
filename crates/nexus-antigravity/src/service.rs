@@ -1175,12 +1175,13 @@ impl AntigravityService {
         Ok(())
     }
 
-    /// 汇总对外暴露的对话模型目录：精选旗舰目录 + 当前活跃账号 `fetchAvailableModels` 实测可用模型并集。
+    /// 汇总对外暴露的对话模型目录：
+    /// - 当活跃账号已同步过 `fetchAvailableModels`（本身即查额度接口，不产生额外上游请求）时，
+    ///   严格以账号真实返回的可调用模型集合为准（保留匹配到真实底座的静态档位变体顺序 + 新发现型号），
+    ///   避免免费号或受限号在模型页虚列调不通的 3P / 前沿模型；
+    /// - 尚未有任何账号同步过目录时，回退至静态精选兜底表。
     pub fn active_catalog_models(&self) -> Vec<String> {
-        let mut out: Vec<String> = crate::protocol::ANTIGRAVITY_MODELS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
+        let mut live: Vec<String> = Vec::new();
         if let Ok(accounts) = self.accounts.list() {
             for acc in accounts {
                 if !acc.enabled || acc.status != AntigravityStatus::Active {
@@ -1199,13 +1200,33 @@ impl AntigravityService {
                     {
                         continue;
                     }
-                    if !out
-                        .iter()
-                        .any(|existing| existing.eq_ignore_ascii_case(mid))
-                    {
-                        out.push(mid.to_string());
+                    if !live.iter().any(|existing| existing.eq_ignore_ascii_case(mid)) {
+                        live.push(mid.to_string());
                     }
                 }
+            }
+        }
+        if live.is_empty() {
+            return crate::protocol::ANTIGRAVITY_MODELS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+        }
+        // 账号已拿回真实可用清单：先按精选顺序保留账号确实具备权限的型号（含映射到同底座的档位变体），
+        // 再把上游新出、尚未收录进静态表的真实型号追加进来。
+        let has_live = |id: &str| {
+            let mapped = crate::protocol::upstream_model(id);
+            live.iter()
+                .any(|m| m.eq_ignore_ascii_case(id) || m.eq_ignore_ascii_case(&mapped))
+        };
+        let mut out: Vec<String> = crate::protocol::ANTIGRAVITY_MODELS
+            .iter()
+            .filter(|m| has_live(m))
+            .map(|s| (*s).to_string())
+            .collect();
+        for mid in live {
+            if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&mid)) {
+                out.push(mid);
             }
         }
         out

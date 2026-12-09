@@ -220,7 +220,9 @@ pub fn run() {
 
             let initial_proxy = state.gateway.settings().proxy_url;
             nexus_playground::set_outbound_proxy(initial_proxy.clone());
-            nexus_grokbot::set_outbound_proxy(initial_proxy);
+            nexus_grokbot::set_outbound_proxy(initial_proxy.clone());
+            // 先同步加载本地持久化的云端价目缓存，再在后台静默检查云端更新（12h TTL + ETag）。
+            nexus_gateway::pricing::init_from_db(&state.db);
 
             // 网关默认关着；只有用户在设置里开了「随应用启动」才自动起。
             let gateway = state.gateway.clone();
@@ -249,6 +251,16 @@ pub fn run() {
                     }
                 });
             }
+            let db_for_pricing = db.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                let _ = nexus_gateway::pricing::sync_remote(
+                    &db_for_pricing,
+                    initial_proxy.as_deref(),
+                    false,
+                )
+                .await;
+            });
             tauri::async_runtime::spawn(async move {
                 mesh.ensure_worker_started().await;
             });
@@ -427,6 +439,8 @@ pub fn run() {
             commands::gateway::gateway_usage,
             commands::gateway::gateway_recent_usage,
             commands::gateway::gateway_models,
+            commands::gateway::gateway_pricing_snapshot,
+            commands::gateway::gateway_pricing_refresh,
             commands::gateway::gateway_try,
             commands::gateway::gateway_start,
             commands::gateway::gateway_stop,

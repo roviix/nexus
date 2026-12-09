@@ -9,107 +9,46 @@
  *
  * 两处放号走的是同一个 `placeAndToast`，说的话也一样。
  */
-import { useRef, useState } from "react";
 import type { GatewayStatus } from "../../ipc/types";
 import { channelsOfPlatform } from "../../gateway/channels";
-import { Icon, Spinner } from "../../ui/primitives";
+import { Icon } from "../../ui/primitives";
 import { Select } from "../../ui/Select";
-import { channelsOfAccount, isCurrentIn, NEW_CHANNEL, placeAndToast, placementOptions } from "./channelPlacement";
-import { MenuList, Popover } from "./Popover";
+import { channelsOfAccount, isCurrentIn, NEW_CHANNEL, placementOptions } from "./channelPlacement";
 import "./accounts.css";
 
 export function ChannelChips({
   status,
   platform,
-  platformLabel,
+  platformLabel: _platformLabel,
   accountId,
-  addable = true,
-  unit = "个号",
-  onChanged,
+  addable: _addable = true,
+  unit: _unit = "个号",
+  onChanged: _onChanged,
 }: {
   /** 页面已经拉着的网关状态。每张卡各拉一份太贵，所以由页面传进来。 */
   status: GatewayStatus | null;
   platform: string;
-  /** 平台名（「Kiro」）：自动新建通道时说给用户听。 */
   platformLabel: string;
   accountId: string;
-  /** 这个号此刻能不能出流量。停用、掉登录、失效的号不给「放进通道」：放进去也接不了请求。 */
   addable?: boolean;
   unit?: string;
   onChanged?: () => void | Promise<void>;
 }) {
-  const anchor = useRef<HTMLButtonElement | null>(null);
-  const [picking, setPicking] = useState(false);
-  const [busy, setBusy] = useState(false);
   if (!status) return null;
   const mine = channelsOfAccount(status, platform, accountId);
-  const all = channelsOfPlatform(status, platform);
-
-  async function place(target: string) {
-    setBusy(true);
-    try {
-      await placeAndToast({ status, platform, accountIds: [accountId], target, unit, onChanged });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  if (mine.length > 0) {
-    return (
-      <span className="acct-chips" aria-label="所在通道">
-        {mine.map((c) => {
-          const live = isCurrentIn(c, accountId);
-          return (
-            <span key={c.id} className="use-chip" title={live ? `网关正在「${c.label}」里用它（${c.id}/）` : `在「${c.label}」通道里（${c.id}/）`}>
-              {live ? <i className="use-chip-dot" aria-hidden /> : <Icon name="channels" size={10} />}
-              <span className="truncate">{c.label}</span>
-            </span>
-          );
-        })}
-      </span>
-    );
-  }
-
-  if (!addable) return null;
-
-  const tip =
-    all.length === 0
-      ? `还没有 ${platformLabel} 通道：新建一条并放进去`
-      : all.length === 1
-        ? `放进「${all[0]!.label}」通道，网关才会用它`
-        : "选一条通道放进去，网关才会用它";
+  if (mine.length === 0) return null;
 
   return (
-    <span className="acct-chips">
-      <button
-        ref={anchor}
-        type="button"
-        className="use-chip is-add"
-        disabled={busy}
-        title={tip}
-        aria-haspopup={all.length > 1 ? "menu" : undefined}
-        aria-expanded={all.length > 1 ? picking : undefined}
-        onClick={() => {
-          if (all.length > 1) setPicking((v) => !v);
-          else void place(all[0]?.id ?? NEW_CHANNEL);
-        }}
-      >
-        {busy ? <Spinner /> : <Icon name="plus" size={10} />}
-        放进通道
-      </button>
-      {all.length > 1 ? (
-        <Popover anchor={anchor} open={picking} onClose={() => setPicking(false)} label="放进哪条通道" role="menu" align="start" width={240}>
-          <MenuList
-            onClose={() => setPicking(false)}
-            items={all.map((c) => ({
-              label: c.label,
-              hint: `${c.id}/ · ${c.members.length} ${unit}`,
-              icon: "channels",
-              onSelect: () => void place(c.id),
-            }))}
-          />
-        </Popover>
-      ) : null}
+    <span className="acct-chips" aria-label="所在通道">
+      {mine.map((c) => {
+        const live = isCurrentIn(c, accountId);
+        return (
+          <span key={c.id} className="use-chip" title={live ? `网关正在「${c.label}」里用它（${c.id}/）` : `在「${c.label}」通道里（${c.id}/）`}>
+            {live ? <i className="use-chip-dot" aria-hidden /> : <Icon name="channels" size={10} />}
+            <span className="truncate">{c.label}</span>
+          </span>
+        );
+      })}
     </span>
   );
 }

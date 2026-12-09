@@ -1087,6 +1087,9 @@ impl GatewayService {
     /// 这个平台的全部号（不论开关），带上「它此刻能不能用、已经在哪几条通道里」。
     pub fn channel_accounts(&self, platform_id: &str) -> Result<Vec<PlatformAccountView>> {
         let platform_id = platform_id.trim().to_ascii_lowercase();
+        if platform_id == channel::CURSOR {
+            return self.cursor_channel_accounts();
+        }
         let rows = self.platform_accounts(&platform_id)?;
         let stored = self.store.list();
         Ok(rows
@@ -1103,6 +1106,77 @@ impl GatewayService {
                 usable,
             })
             .collect())
+    }
+
+    /// 内置 Grok Build 桌面（`cursor`）通道的可选号：托管账号库里未归档的号，外加当前桌面端已登录的号。
+    /// `id` 统一用小写邮箱，与 `gateway.members`（[`Roster`]）的主键保持一致。
+    fn cursor_channel_accounts(&self) -> Result<Vec<PlatformAccountView>> {
+        let snap = self.lane().snapshot();
+        let mut usable_set: std::collections::HashSet<String> = snap
+            .candidates
+            .iter()
+            .map(|c| c.label.trim().to_ascii_lowercase())
+            .chain(
+                snap.available
+                    .iter()
+                    .map(|a| a.label.trim().to_ascii_lowercase()),
+            )
+            .collect();
+
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for a in self.accounts.repo.list()? {
+            let key = a.email.trim().to_ascii_lowercase();
+            if key.is_empty() || !seen.insert(key.clone()) {
+                continue;
+            }
+            let in_pool = self.roster.contains(&key);
+            let usable = usable_set.contains(&key);
+            out.push(PlatformAccountView {
+                id: key,
+                label: a.email,
+                enabled: true,
+                usable,
+                channels: if in_pool {
+                    vec![channel::CURSOR.to_string()]
+                } else {
+                    Vec::new()
+                },
+            });
+        }
+        for label in snap
+            .candidates
+            .into_iter()
+            .map(|c| c.label)
+            .chain(snap.available.into_iter().map(|a| a.label))
+        {
+            let key = label.trim().to_ascii_lowercase();
+            if key.is_empty() || !seen.insert(key.clone()) {
+                continue;
+            }
+            usable_set.insert(key.clone());
+            let in_pool = self.roster.contains(&key);
+            out.push(PlatformAccountView {
+                id: key,
+                label,
+                enabled: true,
+                usable: true,
+                channels: if in_pool {
+                    vec![channel::CURSOR.to_string()]
+                } else {
+                    Vec::new()
+                },
+            });
+        }
+        // 已选中的号排最前，其次可用号，再按邮箱排，方便在大量账号里快速核对通道成员。
+        out.sort_by(|a, b| {
+            let a_in = !a.channels.is_empty();
+            let b_in = !b.channels.is_empty();
+            b_in.cmp(&a_in)
+                .then_with(|| b.usable.cmp(&a.usable))
+                .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+        });
+        Ok(out)
     }
 
     /// 平台的号 + 能不能用。
@@ -1226,8 +1300,18 @@ impl GatewayService {
     }
 
     /// 改名、换成员、改计费倍率。前缀不能改：客户端配置里写的就是它。
+    /// 内置 Grok Build 桌面（`cursor`）通道同样通过这里整份更新成员（底层落在 `gateway.members`）。
     pub fn update_channel(&self, id: &str, patch: ChannelPatch) -> Result<GatewayStatus> {
         let id = id.trim().to_ascii_lowercase();
+        if id == channel::CURSOR {
+            if let Some(ids) = patch.members.as_deref() {
+                let removed = self.roster.replace(ids)?;
+                for gone in removed {
+                    self.lane().forget(&gone);
+                }
+            }
+            return self.status();
+        }
         let ch = self
             .store
             .get(&id)
@@ -2478,6 +2562,64 @@ mod tests {
             reg.resolve("provider/m", Capability::Chat).channel.id,
             "provider"
         );
+    }
+
+    #[test]
+    fn cursor_builtin_channel_lists_accounts_and_updates_roster_members() {
+        let p = parts();
+        let svc = build(&p);
+        p.accounts
+            .repo
+            .upsert(nexus_accounts::NewAccount {
+                email: "alice@example.com".into(),
+                refresh_token: Some("rt-alice".into()),
+                access_token: None,
+                cursor_password: None,
+                email_password: None,
+                recovery_email: None,
+                api_key: None,
+                note: None,
+                source: None,
+                tags: Vec::new(),
+            })
+            .unwrap();
+        p.accounts
+            .repo
+            .upsert(nexus_accounts::NewAccount {
+                email: "bob@example.com".into(),
+                refresh_token: Some("rt-bob".into()),
+                access_token: None,
+                cursor_password: None,
+                email_password: None,
+                recovery_email: None,
+                api_key: None,
+                note: None,
+                source: None,
+                tags: Vec::new(),
+            })
+            .unwrap();
+
+        svc.enroll(&["alice@example.com".into()]).unwrap();
+        let list = svc.channel_accounts("cursor").unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "alice@example.com");
+        assert_eq!(list[0].channels, vec!["cursor".to_string()]);
+        assert_eq!(list[1].id, "bob@example.com");
+        assert!(list[1].channels.is_empty());
+
+        svc.update_channel(
+            "cursor",
+            ChannelPatch {
+                members: Some(vec!["bob@example.com".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let after = svc.channel_accounts("cursor").unwrap();
+        assert_eq!(after[0].id, "bob@example.com");
+        assert_eq!(after[0].channels, vec!["cursor".to_string()]);
+        assert_eq!(after[1].id, "alice@example.com");
+        assert!(after[1].channels.is_empty());
     }
 
     #[tokio::test]

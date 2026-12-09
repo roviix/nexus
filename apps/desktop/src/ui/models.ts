@@ -33,7 +33,7 @@ export const VENDOR_LABEL: Record<string, string> = {
   aws: "Amazon",
   kiro: "Amazon",
   qoder: "Qoder",
-  cursor: "Cursor",
+  cursor: "Grok Build",
   moonshot: "Moonshot",
   zhipu: "智谱",
   bytedance: "字节",
@@ -167,9 +167,9 @@ export function formatModelName(raw: string): string {
     "gemini-3.1-flash-lite": "Gemini 3.1 Flash Lite",
     "gemini-3.1-flash-image": "Gemini 3.1 Flash Image",
     "gemini-image": "Gemini Image",
-    // Cursor 的出图：背后哪个模型由服务端挑，名字里不挂具体型号。
-    "cursor-image": "Cursor 出图",
-    "nano-banana-2": "Cursor 出图",
+    // Grok Build 桌面的出图：背后哪个模型由服务端挑，名字里不挂具体型号。
+    "cursor-image": "Grok Build 出图",
+    "nano-banana-2": "Grok Build 出图",
     "gemini-2.5-pro": "Gemini 2.5 Pro",
     "gemini-2.5-flash": "Gemini 2.5 Flash",
     "gemini-2.5-flash-lite": "Gemini 2.5 Flash Lite",
@@ -192,8 +192,8 @@ export function formatModelName(raw: string): string {
     "grok-2-vision-1212": "Grok 2 Vision",
     "grok-beta": "Grok Beta",
     "grok-vision-beta": "Grok Vision Beta",
-    "cursor-small": "Cursor Small",
-    auto: "Cursor Auto",
+    "cursor-small": "Grok Build Small",
+    auto: "Grok Build Auto",
   };
 
   if (map[lower]) return map[lower];
@@ -415,6 +415,8 @@ export const ALL_SOURCES = "all";
 export interface SourceInput {
   id: string;
   label: string;
+  /** 通道所属平台 id（用于渲染平台图标）。 */
+  platform?: string;
   mesh?: boolean;
   /** 非空 = 这条通道此刻不可用（Cursor 的标准对话中转被上游关了）：不进「全部」，页签排到分隔线后面。 */
   unavailable?: string | null;
